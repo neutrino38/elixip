@@ -43,6 +43,9 @@ the day a second backend (LDAP, HTTP, Diameter) is actually asked for:
 
 ## Call control: `queue()`
 
+> Call queues are now designed in [DESIGN-ACD.md](DESIGN-ACD.md) and planned in
+> [acd-plan.md](acd-plan.md), which take precedence over what follows.
+
 `call()` shipped in 1.5.0; `queue()` — the ACD verb — is not built. Both are
 written in FSL on top of the B2BUA primitives (`b2bua_forward/3`,
 `b2bua_try_next/0`, `b2bua_cancel_forward/0`,
@@ -59,10 +62,6 @@ objects they name (the `chan_pjsip` model). `elixip2` holds none of them.
   `dialog_state`), and availability (published by the client with PUBLISH: login
   / logout). The queue holds its own state: distribution policy, penalty, wrap-up,
   last call taken. `Kelix.Mod.Queue` implements `SIP.B2bua.TargetProvider`.
-- **`queue_log`** — Asterisk's format, one line per queue event (ENTERQUEUE,
-  CONNECT, COMPLETECALLER, ABANDON, RINGNOANSWER…), derived from the hunt progress
-  events (`:serial_attempting`, `:serial_not_reachable`, `:serial_connected`,
-  `:serial_waiting`).
 
 ## registrar en mémoire & haute disponibilité — *futur*
 
