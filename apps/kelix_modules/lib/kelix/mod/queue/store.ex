@@ -6,10 +6,10 @@ defmodule Kelix.Mod.Queue.Store do
 
   One JSON file (`/var/lib/kelixip/queues.json` by default), read once at start
   and rewritten whole on every change. It holds definitions, members and a
-  member's `autopause` flag — **no runtime state**: no login, no waiting call,
-  no counter, no wrap-up timer. The encoder names the fields it writes, one by
-  one, so a field added to the struct is absent from the file until someone
-  decides it belongs there.
+  member's `autopause` and `autologin` flags — **no runtime state**: no login,
+  no waiting call, no counter, no wrap-up timer. The encoder names the fields
+  it writes, one by one, so a field added to the struct is absent from the
+  file until someone decides it belongs there.
 
   **Atomic on write** — a sibling `.tmp` then a rename in the same directory — so
   a node killed mid-save loses the last change and never the file.
@@ -62,8 +62,8 @@ defmodule Kelix.Mod.Queue.Store do
     q
     |> Map.from_struct()
     |> Map.update(:members, [], fn members ->
-      for %Member{aor: aor, autopaused: autopaused} <- members,
-          do: %{"aor" => aor, "autopaused" => autopaused}
+      for %Member{aor: aor, autopaused: autopaused, autologin: autologin} <- members,
+          do: %{"aor" => aor, "autopaused" => autopaused, "autologin" => autologin}
     end)
   end
 
@@ -119,7 +119,7 @@ defmodule Kelix.Mod.Queue.Store do
   defp decode_members(list) when is_list(list) do
     Enum.reduce_while(list, {:ok, []}, fn
       %{"aor" => aor} = row, {:ok, acc} ->
-        case Member.parse(aor) do
+        case Member.parse(aor, row) do
           {:ok, member} ->
             autopaused = row["autopaused"] == true
             {:cont, {:ok, acc ++ [%Member{member | autopaused: autopaused}]}}

@@ -101,8 +101,10 @@ Three different things decide whether an agent can take a call.
 
 **Membership** is declared by an operator, and kept in the state file.
 
-**Login** is the agent's: a live subscription to the queue (§5). It is runtime
-state. A restart logs every agent out until its terminal subscribes again.
+**Login** is the agent's, in the mode its membership declares (§5): a live
+subscription to the queue — or, for a member with `autologin: true`, a live
+registration. It is runtime state. A restart logs every agent out until its
+terminal subscribes again — or registers again.
 
 **Availability** is read, never declared to the queue:
 
@@ -224,7 +226,7 @@ name = "acd.example.com"
 
   [[domain.presence]]
   event-package = "presence"
-  subscribe     = "acd-agent-subscribe.exs"
+  subscribe     = "subscribe-agent.exs"
 ```
 
 - A queue and a user never share a name: `support@acd.example.com` is a queue,
@@ -265,8 +267,11 @@ What the dedicated domain costs:
 | `autopause` | `false` | pause an agent who lets a call ring out |
 | `announce` | 0 | seconds between two announcements; 0 is none |
 
-A member is `%{aor:, autopaused:}`: a full AOR, `alice@example.com`, on a
-domain this node serves. The members of one queue may be on several domains.
+A member is `%{aor:, autopaused:, autologin:}`: a full AOR, `alice@example.com`,
+on a domain this node serves, the queue's own `autopaused` flag, and its login
+mode — `autologin: true` means register = login (`register-agent.exs`),
+`false` (the default) means login by SUBSCRIBE (`subscribe-agent.exs`).
+The members of one queue may be on several domains.
 
 **`round_robin`**: the member after the last one offered a call, in member
 order.
@@ -294,11 +299,15 @@ call terminates. It applies to queue calls only.
 @spec peer(%SIP.Context{}, String.t()) ::
         {:ok, %SIP.B2bua.Peer{}} | {:error, :unknown_queue | :empty | :down | :timeout}
 
-@spec agent_login(%SIP.Context{}, queue :: String.t(), aor :: %SIP.Uri{}) ::
-        :ok | {:error, :unknown_queue | :not_a_member | :down | :timeout}
+@spec agent_login(%SIP.Context{}, aor :: %SIP.Uri{}, keyword()) ::
+        :ok | {:error, :unknown_queue | :not_a_member | :autologin | :down | :timeout}
 
-@spec agent_logout(%SIP.Context{}, queue :: String.t(), aor :: %SIP.Uri{}) :: :ok
+@spec agent_logout(%SIP.Context{}, aor :: %SIP.Uri{}, keyword()) :: :ok | {:error, :down | :timeout}
 ```
+
+`agent_login/3` and `agent_logout/3` are ONE function called by both login
+scenarios: `register-agent.exs` calls them without `queue:` (the REGISTER
+vector), `subscribe-agent.exs` with `queue: "support"` (the SUBSCRIBE vector).
 
 The peer carries `provider: {Kelix.Mod.Queue, server}`, `fork: :serial` and
 `notify_progress: true`. The script reads the hunt through the progress events
@@ -313,17 +322,29 @@ Event: presence
 ```
 
 which is what a terminal sends when the queue is added to its contacts.
-`acd-agent-subscribe.exs` handles it:
+`subscribe-agent.exs` handles it:
 
 1. it authenticates the subscriber, on the realm of the agent's domain and not
    of the ACD domain. The AOR logged in is the one the digest proved, never a
    `From` or a `P-Asserted-Identity`;
-2. it calls `agent_login/3`; a subscriber who is not a member is refused;
-3. it calls `agent_logout/3` when the subscription ends: `Expires: 0`, expiry,
-   a dead flow.
+2. it calls `agent_login(sip_ctx, aor, queue: "support")`; a subscriber who is
+   not a member is refused, and so is a member declared `autologin`
+   (`{:error, :autologin}`);
+3. it calls `agent_logout(sip_ctx, aor, queue: "support")` when the
+   subscription ends: `Expires: 0`, expiry, a dead flow.
 
 The lifetime of the login is the lifetime of the subscription. A terminal that
 disappears is logged out when its subscription expires.
+
+**Autologin.** A member declared `autologin: true` logs in by registering: the
+users' domain runs `register-agent.exs` (registrar-chat.exs plus the login
+hooks), which calls the SAME `agent_login(sip_ctx, aor)` — without `queue:` —
+after each 200 OK that leaves the AOR registered, and `agent_logout(sip_ctx, aor)`
+on an un-REGISTER, a lost connection or a lapsed registration. The module applies
+the register vector only to the members declared autologin — for anyone else it
+answers `:ok` and does nothing — and the SUBSCRIBE vector only to the members
+without the flag. The lifetime of the login is then the lifetime of the
+registration.
 
 The queue states its own presence with `Kelix.Mod.Presence.report/5`, so the
 agent's NOTIFY carries a document: `open` while the queue exists.
@@ -336,7 +357,7 @@ kelictl queue queue.list [domain]
 kelictl queue queue.show acd.example.com support
 kelictl queue queue.update acd.example.com support wrapup=10
 kelictl queue queue.delete acd.example.com support
-kelictl queue member.add acd.example.com support alice@example.com
+kelictl queue member.add acd.example.com support alice@example.com [autologin=true]
 kelictl queue member.rm acd.example.com support alice@example.com
 kelictl queue member.unpause acd.example.com support alice@example.com
 ```

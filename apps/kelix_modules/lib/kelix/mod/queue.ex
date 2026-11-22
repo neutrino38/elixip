@@ -8,8 +8,13 @@ defmodule Kelix.Mod.Queue do
   store and the control surface, one `Kelix.Mod.Queue.Server` process per
   queue; lot A4 made this module the queues' `SIP.B2bua.TargetProvider` —
   `peer/2` hands the script a peer whose hunt the queue drives, `next_target/3`
-  and `attempt_ended/3` are the callbacks the framework calls on it. The agent
-  login lands in A5.
+  and `attempt_ended/3` are the callbacks the framework calls on it. Lot A5
+  added the agent login: ONE `agent_login` / `agent_logout` function, called by
+  both login scenarios — `register-agent.exs` on the REGISTER vector,
+  `subscribe-agent.exs` on the SUBSCRIBE vector (with `queue:`) — the mode each
+  member declares with its `autologin` flag deciding which vector applies —
+  and the queues' own presence, reported with `Kelix.Mod.Presence.report/4`, so
+  the agent's NOTIFY on its login SUBSCRIBE carries a document.
 
   ## Configuration
 
@@ -40,6 +45,7 @@ defmodule Kelix.Mod.Queue do
   @behaviour SIP.B2bua.TargetProvider
   require Logger
 
+  alias Kelix.Mod.Presence
   alias Kelix.Mod.Queue.{Agents, Definition, Member, Server, Store}
 
   @servers Kelix.Mod.Queue.Servers
@@ -48,6 +54,7 @@ defmodule Kelix.Mod.Queue do
   @config_keys ~w(module queue_file poll_ms)
   @default_poll_ms 1000
   @required_modules ~w(registrar presence dialog_state)
+  @presence_retry_ms 1_000
 
   # ── Kelix.Module behaviour ───────────────────────────────────────────────────
 
@@ -112,9 +119,16 @@ defmodule Kelix.Mod.Queue do
   end
 
   @impl Kelix.Module
-  # The script interface: `peer/2` (lot A4), `agent_login/3` and `agent_logout/3`
-  # (lot A5).
-  def describe(), do: %{version: "1.0", exports: [peer: 2]}
+  # The script interface: `peer/2` (lot A4), the agent login (lot A5) — ONE
+  # `agent_login` / `agent_logout` function, called by both login scenarios:
+  # `register-agent.exs` (the REGISTER vector) and `subscribe-agent.exs` (the
+  # SUBSCRIBE vector, with `queue:`).
+  def describe() do
+    %{
+      version: "1.0",
+      exports: [peer: 2, agent_login: 2, agent_login: 3, agent_logout: 2, agent_logout: 3]
+    }
+  end
 
   @queue_path "/queues/:domain/:slug"
 
@@ -154,7 +168,7 @@ defmodule Kelix.Mod.Queue do
           kind: :detail,
           fields:
             ~w(domain slug strategy ring_timeout wrapup max_wait join_empty retry autopause announce),
-          nested: %{"members" => %{columns: ~w(aor autopaused)}}
+          nested: %{"members" => %{columns: ~w(aor autopaused autologin)}}
         },
         help: "Show one queue: its definition and its members"
       },
@@ -181,7 +195,14 @@ defmodule Kelix.Mod.Queue do
         rw: :w,
         args:
           key_args ++
-            [%{name: "aor", required: true, help: "user@domain, on a domain this node serves"}],
+            [
+              %{name: "aor", required: true, help: "user@domain, on a domain this node serves"},
+              %{
+                name: "autologin",
+                required: false,
+                help: "true: a REGISTER logs the agent in; false (default): login by SUBSCRIBE"
+              }
+            ],
         help: "Add a member (agent) to a queue"
       },
       %{
@@ -261,6 +282,93 @@ defmodule Kelix.Mod.Queue do
     end
   end
 
+  # ── agent login (lot A5) ─────────────────────────────────────────────────────
+
+  @doc """
+  Log one agent in — the ONE login function of the ACD, called by both login
+  scenarios (design §5): `register-agent.exs` after each 200 OK that leaves the
+  AOR registered, `subscribe-agent.exs` once the digest proved the subscriber:
+
+      Kelix.Mod.Queue.agent_login(sip_ctx, %SIP.Uri{userpart: "alice", domain: "example.com"})
+      Kelix.Mod.Queue.agent_login(sip_ctx, aor, queue: "support")
+
+  Which vector applies is the member's `autologin` flag, not the caller's:
+
+    * `queue: slug` (the SUBSCRIBE vector, `subscribe-agent.exs`) — the queue
+      must exist on the context's domain and the AOR be a member of it with
+      `autologin: false`. `:ok` when the login is set; `{:error, :unknown_queue}`,
+      `{:error, :not_a_member}`, `{:error, :autologin}` (that member's login is
+      its REGISTER) otherwise;
+    * no `queue:` (the REGISTER vector, `register-agent.exs`) — register =
+      login, applied when at least one queue declares the AOR an autologin
+      member. `:ok` when it is none — that script runs for every user of the
+      domain, and most users are not agents.
+
+  The AOR logged in is always the one proved — by the REGISTER's `To`, by the
+  digest — never a `From` or a `P-Asserted-Identity`. Plus the facade errors
+  `:down` / `:timeout`.
+  """
+  @spec agent_login(map(), %SIP.Uri{} | String.t(), keyword()) ::
+          :ok
+          | {:error, :unknown_queue | :not_a_member | :autologin | :bad_aor | :down | :timeout}
+  def agent_login(ctx, aor, opts \\ []) when is_map(ctx) and is_list(opts) do
+    with aor when is_binary(aor) <- aor_string(aor) do
+      case Keyword.get(opts, :queue) do
+        nil ->
+          Kelix.Module.safe_call(__MODULE__, {:agent_login_register, aor})
+
+        queue when is_binary(queue) ->
+          Kelix.Module.safe_call(
+            __MODULE__,
+            {:agent_login, normalize_name(Map.get(ctx, :domain)), normalize_name(queue), aor}
+          )
+
+        other ->
+          {:error, "queue must be a string, got #{inspect(other)}"}
+      end
+    else
+      _ -> {:error, :bad_aor}
+    end
+  end
+
+  @doc """
+  Log one agent out — the counterpart of `agent_login/3`, called by the same
+  two scenarios: `subscribe-agent.exs` when the subscription ends (`Expires: 0`,
+  expiry, a dead flow — seen as `:subscription_terminated`), `register-agent.exs`
+  on an un-REGISTER or when the registration is lost. Idempotent: `:ok`
+  whatever the queues hold, and a no-op for a member whose login is the other
+  vector's.
+  """
+  @spec agent_logout(map(), %SIP.Uri{} | String.t(), keyword()) ::
+          :ok | {:error, :down | :timeout}
+  def agent_logout(ctx, aor, opts \\ []) when is_map(ctx) and is_list(opts) do
+    with aor when is_binary(aor) <- aor_string(aor) do
+      case Keyword.get(opts, :queue) do
+        nil ->
+          Kelix.Module.safe_call(__MODULE__, {:agent_logout_register, aor})
+
+        queue when is_binary(queue) ->
+          Kelix.Module.safe_call(
+            __MODULE__,
+            {:agent_logout, normalize_name(Map.get(ctx, :domain)), normalize_name(queue), aor}
+          )
+
+        other ->
+          {:error, "queue must be a string, got #{inspect(other)}"}
+      end
+    else
+      _ -> {:error, :bad_aor}
+    end
+  end
+
+  # A `%SIP.Uri{}` or an already-string AOR, as the agents table keys them.
+  defp aor_string(%SIP.Uri{userpart: user, domain: domain})
+       when is_binary(user) and is_binary(domain),
+       do: Agents.normalize("#{user}@#{domain}")
+
+  defp aor_string(aor) when is_binary(aor), do: Agents.normalize(aor)
+  defp aor_string(_other), do: nil
+
   # ── SIP.B2bua.TargetProvider (the queue drives the hunt, decision 1) ─────────
 
   @impl SIP.B2bua.TargetProvider
@@ -292,7 +400,9 @@ defmodule Kelix.Mod.Queue do
       poll_ms: Map.get(config, "poll_ms", @default_poll_ms),
       queues: %{},
       # {domain, slug} => the queue server's pid
-      servers: %{}
+      servers: %{},
+      # monitor of the presence module, for the queues' own reports (lot A5)
+      presence_mon: nil
     }
 
     {:ok, sync(state, %{state | queues: queues})}
@@ -342,6 +452,135 @@ defmodule Kelix.Mod.Queue do
      state |> sync(new_state) |> persist()}
   end
 
+  # ── agent login (lot A5) ─────────────────────────────────────────────────────
+
+  # The SUBSCRIBE path: the queue names the agent, and the member's mode must
+  # be the SUBSCRIBE one — a member declared autologin logs in by REGISTER.
+  def handle_call({:agent_login, domain, slug, aor}, _from, state) do
+    case Map.get(state.queues, {domain, slug}) do
+      nil ->
+        {:reply, {:error, :unknown_queue}, state}
+
+      %Definition{} = queue ->
+        case Enum.find(queue.members, &(&1.aor == aor)) do
+          nil ->
+            {:reply, {:error, :not_a_member}, state}
+
+          %Member{autologin: true} ->
+            {:reply, {:error, :autologin}, state}
+
+          %Member{} ->
+            {:reply, subscribe_login_reply(Agents.login(aor)), state}
+        end
+    end
+  end
+
+  def handle_call({:agent_logout, domain, slug, aor}, _from, state) do
+    reply =
+      case Map.get(state.queues, {domain, slug}) do
+        %Definition{} = queue ->
+          case Enum.find(queue.members, &(&1.aor == aor)) do
+            # an autologin member's login is its REGISTER's: a SUBSCRIBE ending
+            # does not log it out
+            %Member{autologin: false} -> Agents.logout(aor)
+            _other -> :ok
+          end
+
+        nil ->
+          :ok
+      end
+
+    {:reply, reply, state}
+  end
+
+  # The REGISTER path (register = login): applies when at least one queue
+  # declares the AOR an autologin member. For anyone else this is a no-op —
+  # register-agent.exs runs for every user of the domain.
+  def handle_call({:agent_login_register, aor}, _from, state) do
+    reply =
+      if autologin_member?(state, aor), do: Agents.login(aor), else: :ok
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:agent_logout_register, aor}, _from, state) do
+    reply =
+      if autologin_member?(state, aor), do: Agents.logout(aor), else: :ok
+
+    {:reply, reply, state}
+  end
+
+  defp subscribe_login_reply(:ok), do: :ok
+  defp subscribe_login_reply({:error, :unknown_member}), do: {:error, :not_a_member}
+  defp subscribe_login_reply({:error, reason}), do: {:error, reason}
+
+  defp autologin_member?(state, aor) do
+    Enum.any?(state.queues, fn {_key, queue} ->
+      Enum.any?(queue.members, &(&1.aor == aor and &1.autologin))
+    end)
+  end
+
+  # ── the queues' own presence (lot A5) ────────────────────────────────────────
+
+  @impl GenServer
+  # presence restarted: every report went with it — say the queues again
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{presence_mon: ref} = state) do
+    {:noreply, state |> Map.put(:presence_mon, nil) |> report_presence()}
+  end
+
+  # presence not up yet, or a report refused: try again shortly
+  def handle_info(:report_presence, state), do: {:noreply, report_presence(state)}
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  defp ensure_presence_mon(%{presence_mon: nil} = state) do
+    case Process.whereis(Presence) do
+      nil -> state
+      pid -> %{state | presence_mon: Process.monitor(pid)}
+    end
+  end
+
+  defp ensure_presence_mon(state), do: state
+
+  # The queues state their presence on the queue module's authority: open
+  # while the queue exists, so the agent's NOTIFY on its login SUBSCRIBE
+  # carries a document, and ends noresource when the queue is deleted.
+  defp report_presence(state) do
+    state = ensure_presence_mon(state)
+    results = Enum.map(Map.keys(state.queues), &report_queue(&1, :open))
+
+    if Enum.all?(results, &(&1 == :ok)) do
+      state
+    else
+      Process.send_after(self(), :report_presence, @presence_retry_ms)
+      state
+    end
+  end
+
+  defp report_queue({domain, slug}, :open) do
+    doc = SIP.Presence.Doc.new("sip:#{slug}@#{domain}", :open)
+    report_queue({domain, slug}, doc)
+  end
+
+  defp report_queue({domain, slug}, doc) do
+    case Presence.report(domain, slug, :queue, doc) do
+      :ok ->
+        :ok
+
+      {:error, :down} ->
+        # not up (yet): retried by :report_presence, silently
+        {:error, :down}
+
+      {:error, reason} ->
+        Logger.warning(
+          module: __MODULE__,
+          message: "presence of queue #{slug}@#{domain} not reported (#{inspect(reason)})"
+        )
+
+        {:error, reason}
+    end
+  end
+
   # ── commands ─────────────────────────────────────────────────────────────────
 
   defp control("queue.create", args, state) do
@@ -382,7 +621,7 @@ defmodule Kelix.Mod.Queue do
 
   defp control("member.add", args, state) do
     with {:ok, queue} <- fetch(state, args),
-         {:ok, member} <- Member.parse(args["aor"]),
+         {:ok, member} <- Member.parse(args["aor"], args),
          :ok <- known_domain(Member.domain(member)),
          :ok <- member_absent(queue, member) do
       queue = %Definition{queue | members: Enum.uniq(queue.members ++ [member])}
@@ -498,27 +737,34 @@ defmodule Kelix.Mod.Queue do
 
     new = %{new | servers: Map.drop(new.servers, gone)}
 
-    Enum.reduce(changed, new, fn key, acc ->
-      queue = Map.fetch!(new.queues, key)
+    new =
+      Enum.reduce(changed, new, fn key, acc ->
+        queue = Map.fetch!(new.queues, key)
 
-      case Server.whereis(key) do
-        nil ->
-          spec =
-            Supervisor.child_spec(
-              {Server, key: key, definition: queue, poll_ms: new.poll_ms},
-              restart: :temporary
-            )
+        case Server.whereis(key) do
+          nil ->
+            spec =
+              Supervisor.child_spec(
+                {Server, key: key, definition: queue, poll_ms: new.poll_ms},
+                restart: :temporary
+              )
 
-          case DynamicSupervisor.start_child(@children, spec) do
-            {:ok, pid} -> %{acc | servers: Map.put(acc.servers, key, pid)}
-            _ -> acc
-          end
+            case DynamicSupervisor.start_child(@children, spec) do
+              {:ok, pid} -> %{acc | servers: Map.put(acc.servers, key, pid)}
+              _ -> acc
+            end
 
-        pid when is_pid(pid) ->
-          Server.update(key, queue, new.poll_ms)
-          %{acc | servers: Map.put(acc.servers, key, pid)}
-      end
-    end)
+          pid when is_pid(pid) ->
+            Server.update(key, queue, new.poll_ms)
+            %{acc | servers: Map.put(acc.servers, key, pid)}
+        end
+      end)
+
+    # The queues state their presence (lot A5): the deleted ones withdraw
+    # theirs, the living ones say open — again, so a presence that came up
+    # after this module hears them too.
+    Enum.each(gone, &report_queue(&1, nil))
+    report_presence(new)
   end
 
   # ── persistence ──────────────────────────────────────────────────────────────

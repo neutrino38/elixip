@@ -51,9 +51,11 @@ Each item is the first step of the lot that needs it.
 2. **The targets of an AOR, without a request that names it** (kelixip). The
    queue chooses `alice@example.com`; the caller's request names the queue. The
    registrar has no lookup by AOR for a B2BUA peer. Lots A1 and A4.
-3. **Knowing that a subscription ended.** The module must learn the end of a
-   login: `Expires: 0`, expiry, a dead flow. Not read yet where the script sees
-   it. Lot A5.
+3. **Knowing that a subscription ended.** Answered in lot A5: the notifier
+   dialog hands the script exactly one `:subscription_terminated` event —
+   `Expires: 0`, expiry, its own end all take that path — plus
+   `{:dialog_terminated, _, :transport_down}` for a dead flow, as
+   `presence-subscribe.exs` already handles them.
 4. **Forwarding a call that already has its own media is not proven**
    (framework). The waiting prompt needs the inbound leg answered `183` with a
    media connection, a player on it, then a forward that reuses this connection
@@ -148,22 +150,33 @@ frees its place and its reservation; an agent in two queues is offered one call.
 ### A5 — agent login
 
 - First, item 3 of §2: where the end of a subscription is seen.
-- The ACD domain block: `acd.exs` for calls, `acd-agent-subscribe.exs` for the
+- The ACD domain block: `acd.exs` for calls, `subscribe-agent.exs` for the
   `presence` package.
-- `Kelix.Mod.Queue.agent_login/3` and `agent_logout/3`.
+- ONE login function of the ACD module, `Kelix.Mod.Queue.agent_login/3` and
+  `agent_logout/3` (opts: `queue:`), called by BOTH login scenarios.
 - The queue states its presence with `Kelix.Mod.Presence.report/5`.
-- `acd-agent-subscribe.exs`: authenticates the subscriber on the realm of its
-  own domain (`AuthDb.SBB.authenticate(realm: …)`), refuses a subscriber who is not a member, logs
-  the proven AOR in, and logs it out when the subscription ends.
+- `subscribe-agent.exs`: authenticates the subscriber on the realm of its
+  own domain (`AuthDb.SBB.authenticate(realm: :from_domain, code: 401)`), refuses a subscriber who is not a member, logs
+  the proven AOR in with `agent_login(ctx, aor, queue: slug)`, and logs it out
+  with `agent_logout(ctx, aor, queue: slug)` when the subscription ends.
+- **The autologin mode**: a member flag `autologin` (default `false` = login by
+  SUBSCRIBE) says that a REGISTER is the login. `register-agent.exs` on the
+  users' domain is `registrar-chat.exs` plus the SAME function called on the
+  register vector — `agent_login(ctx, aor)` after each 200 OK that leaves the
+  AOR registered, `agent_logout(ctx, aor)` on an un-REGISTER, a lost
+  connection or a lapsed registration; the module applies that vector only to
+  the members declared autologin.
 - The wiring in `domains.toml.example`.
 - The login is runtime state: a restart logs every agent out until its terminal
-  subscribes again.
+  subscribes again — or registers again, when autologin.
 
 Proves: a member who subscribes is offered calls; one who lets the subscription
 expire is not; a subscriber who is not a member is refused; an identity carried
 by `P-Asserted-Identity` alone is not accepted; an agent of `example.com` is
 challenged on the realm `example.com` for a SUBSCRIBE sent to
-`acd.example.com`.
+`acd.example.com`. In autologin mode: a member who registers is offered calls;
+one whose registration lapses — or who un-REGISTERs — is not; a member without
+the flag is not logged in by its REGISTER.
 
 To check during the lot: that Linphone subscribes to a contact on another
 domain through its registered connection, and what it does when refused.

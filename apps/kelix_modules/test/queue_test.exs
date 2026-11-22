@@ -114,13 +114,21 @@ defmodule Kelix.Mod.QueueTest do
       {:ok, _} = support()
 
       assert {:ok, q} =
-               control("queue.update", %{"domain" => @acd_domain, "slug" => "support", "wrapup" => "10"})
+               control("queue.update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "support",
+                 "wrapup" => "10"
+               })
 
       assert q.wrapup == 10
       assert q.ring_timeout == 15
 
       assert {:error, :not_found} =
-               control("queue.update", %{"domain" => @acd_domain, "slug" => "ghost", "wrapup" => "10"})
+               control("queue.update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "ghost",
+                 "wrapup" => "10"
+               })
 
       assert {:ok, %{deleted: true}} =
                control("queue.delete", %{"domain" => @acd_domain, "slug" => "support"})
@@ -149,12 +157,62 @@ defmodule Kelix.Mod.QueueTest do
       assert msg =~ "aor"
 
       assert {:error, :not_found} =
-               control("member.add", %{"domain" => @acd_domain, "slug" => "ghost", "aor" => "alice@example.com"})
+               control("member.add", %{
+                 "domain" => @acd_domain,
+                 "slug" => "ghost",
+                 "aor" => "alice@example.com"
+               })
 
       rm = %{"domain" => @acd_domain, "slug" => "support", "aor" => "alice@example.com"}
       assert {:ok, q} = control("member.rm", rm)
       assert q.members == []
       assert {:error, :not_found} = control("member.rm", rm)
+    end
+
+    test "the autologin flag: register = login when true, login by SUBSCRIBE when false (the default)" do
+      add = %{"domain" => @acd_domain, "slug" => "support", "aor" => "alice@example.com"}
+
+      # no flag: login by SUBSCRIBE
+      assert {:ok, q} = control("member.add", add)
+      assert [%{aor: "alice@example.com", autologin: false}] = q.members
+
+      # kelictl's strings and the API's booleans are read the same
+      assert {:ok, _} = control("queue.create", %{"domain" => @acd_domain, "slug" => "sales"})
+
+      assert {:ok, q} =
+               control("member.add", %{
+                 "domain" => @acd_domain,
+                 "slug" => "sales",
+                 "aor" => "alice@example.com",
+                 "autologin" => "true"
+               })
+
+      assert [%{aor: "alice@example.com", autologin: true}] = q.members
+
+      assert {:ok, q} =
+               control("member.add", %{
+                 "domain" => @acd_domain,
+                 "slug" => "sales",
+                 "aor" => "bob@example.com",
+                 "autologin" => true
+               })
+
+      assert [
+               %{aor: "alice@example.com", autologin: true},
+               %{aor: "bob@example.com", autologin: true}
+             ] =
+               Enum.sort_by(q.members, & &1.aor)
+
+      # a value that is not a boolean is refused
+      assert {:error, msg} =
+               control("member.add", %{
+                 "domain" => @acd_domain,
+                 "slug" => "sales",
+                 "aor" => "carol@example.com",
+                 "autologin" => "yes"
+               })
+
+      assert msg =~ "autologin"
     end
   end
 
@@ -217,12 +275,13 @@ defmodule Kelix.Mod.QueueTest do
         end
 
       on_exit(fn ->
-        for {m, entry} <- saved, entry != nil,
+        for {m, entry} <- saved,
+            entry != nil,
             do: Kelix.ModuleRegistry.register(m, entry.module, entry.config)
       end)
 
       for m <- ["registrar", "presence", "dialog_state"],
-        do: Kelix.ModuleRegistry.unregister(m)
+          do: Kelix.ModuleRegistry.unregister(m)
 
       assert {:error, {:missing_module, "registrar"}} = Queue.validate_config(%{})
     end
@@ -250,7 +309,8 @@ defmodule Kelix.Mod.QueueTest do
              ] = Queue.queues(@acd_domain)
 
       # and the queue's own process is back, under {domain, slug}
-      assert %Definition{slug: "support"} = Kelix.Mod.Queue.Server.definition({@acd_domain, "support"})
+      assert %Definition{slug: "support"} =
+               Kelix.Mod.Queue.Server.definition({@acd_domain, "support"})
     end
 
     @tag content: "{ not json"
@@ -259,8 +319,7 @@ defmodule Kelix.Mod.QueueTest do
       assert File.read!(path) == "{ not json"
     end
 
-    @tag content:
-           ~s({"version": 1, "queues": [
+    @tag content: ~s({"version": 1, "queues": [
              {"domain": "acd.example.com", "slug": "support", "strategy": "round_robin", "members": [{"aor": "alice@example.com"}]},
              {"domain": "acd.example.com", "slug": "bad", "strategy": "sideways"}]})
     test "one bad row does not cost the others" do
@@ -290,7 +349,8 @@ defmodule Kelix.Mod.QueueTest do
         control("member.add", %{
           "domain" => @acd_domain,
           "slug" => "support",
-          "aor" => "alice@example.com"
+          "aor" => "alice@example.com",
+          "autologin" => "true"
         })
 
       assert {:ok, [q]} = Store.load(path)
@@ -302,7 +362,7 @@ defmodule Kelix.Mod.QueueTest do
       assert q.retry == 3
       assert q.autopause == true
       assert q.announce == 30
-      assert [%{aor: "alice@example.com", autopaused: false}] = q.members
+      assert [%{aor: "alice@example.com", autopaused: false, autologin: true}] = q.members
     end
   end
 
@@ -376,7 +436,12 @@ defmodule Kelix.Mod.QueueTest do
     end
 
     test "the queue resource tree: create 201 + Location, conflicts, list, show, members, delete" do
-      conn = post_json("/modules/queue/queues", %{domain: @acd_domain, slug: "support", ring_timeout: 20})
+      conn =
+        post_json("/modules/queue/queues", %{
+          domain: @acd_domain,
+          slug: "support",
+          ring_timeout: 20
+        })
 
       assert conn.status == 201
       assert get_resp_header(conn, "location") == ["/modules/queue/queues/#{@acd_domain}/support"]
@@ -384,7 +449,9 @@ defmodule Kelix.Mod.QueueTest do
       assert result(conn)["ring_timeout"] == 20
 
       # same declaration again: 409; a domain the node does not serve: 400
-      assert post_json("/modules/queue/queues", %{domain: @acd_domain, slug: "support"}).status == 409
+      assert post_json("/modules/queue/queues", %{domain: @acd_domain, slug: "support"}).status ==
+               409
+
       assert post_json("/modules/queue/queues", %{domain: "nope.com", slug: "x"}).status == 400
 
       list = call(conn(:get, "/modules/queue/queues"))
@@ -396,15 +463,37 @@ defmodule Kelix.Mod.QueueTest do
       assert result(show)["strategy"] == "longest_idle"
 
       member =
-        post_json("/modules/queue/queues/#{@acd_domain}/support/members", %{aor: "alice@example.com"})
+        post_json("/modules/queue/queues/#{@acd_domain}/support/members", %{
+          aor: "alice@example.com"
+        })
 
       assert member.status == 200
       assert [%{"aor" => "alice@example.com"}] = result(member)["members"]
 
-      assert post_json("/modules/queue/queues/#{@acd_domain}/support/members", %{aor: "alice@example.com"}).status ==
+      # the autologin flag rides the API too
+      bob =
+        post_json("/modules/queue/queues/#{@acd_domain}/support/members", %{
+          aor: "bob@example.com",
+          autologin: true
+        })
+
+      assert bob.status == 200
+
+      show2 = call(conn(:get, "/modules/queue/queues/#{@acd_domain}/support"))
+
+      assert %{"aor" => "bob@example.com", "autologin" => true} =
+               Enum.find(result(show2)["members"], &(&1["aor"] == "bob@example.com"))
+
+      assert post_json("/modules/queue/queues/#{@acd_domain}/support/members", %{
+               aor: "alice@example.com"
+             }).status ==
                409
 
-      gone = call(conn(:delete, "/modules/queue/queues/#{@acd_domain}/support/members/alice@example.com"))
+      gone =
+        call(
+          conn(:delete, "/modules/queue/queues/#{@acd_domain}/support/members/alice@example.com")
+        )
+
       assert gone.status == 200
 
       assert call(conn(:get, "/modules/queue/queues/#{@acd_domain}/ghost")).status == 404

@@ -1,19 +1,52 @@
 defmodule Kelix.Mod.Queue.Member do
   @moduledoc """
   One member (agent) of a queue: a full AOR on a domain this node serves —
-  `alice@example.com` — plus the queue's own `autopaused` flag, the only
-  per-member state that lives in the state file (design
-  `docs/design/DESIGN-ACD.md` §4, decision 6). Login, presence, call occupancy
-  and wrap-up are runtime state and never reach it.
+  `alice@example.com` — plus two flags that live in the state file (design
+  `docs/design/DESIGN-ACD.md` §4, decision 6):
+
+    * `autopaused` — the queue's own pause flag;
+    * `autologin` — the agent's login mode (lot A5): when `true` a REGISTER
+      logs the agent in (register = login, `register-agent.exs`); when `false`
+      (the default) the login is the SUBSCRIBE to the queue
+      (`subscribe-agent.exs`).
+
+  Login, presence, call occupancy and wrap-up are runtime state and never
+  reach the file.
   """
 
-  defstruct aor: nil, autopaused: false
+  defstruct aor: nil, autopaused: false, autologin: false
 
-  @type t :: %__MODULE__{aor: String.t(), autopaused: boolean()}
+  @type t :: %__MODULE__{aor: String.t(), autopaused: boolean(), autologin: boolean()}
 
-  @doc "Parse `user@domain` as kelictl (a string) and the API (JSON) give it. Downcased."
-  @spec parse(term()) :: {:ok, t()} | {:error, String.t()}
-  def parse(value) when is_binary(value) do
+  @doc """
+  Parse `user@domain` as kelictl (a string) and the API (JSON) give it.
+  Downcased. `fields` may carry `"autologin"` (a boolean, or `"true"` /
+  `"false"` from kelictl) to set the agent's login mode; absent leaves the
+  default, login by SUBSCRIBE.
+  """
+  @spec parse(term(), map()) :: {:ok, t()} | {:error, String.t()}
+  def parse(value, fields \\ %{}) when is_map(fields) do
+    with {:ok, %__MODULE__{} = member} <- parse_aor(value) do
+      case Map.fetch(fields, "autologin") do
+        :error ->
+          {:ok, member}
+
+        {:ok, v} when is_boolean(v) ->
+          {:ok, %{member | autologin: v}}
+
+        {:ok, "true"} ->
+          {:ok, %{member | autologin: true}}
+
+        {:ok, "false"} ->
+          {:ok, %{member | autologin: false}}
+
+        {:ok, v} ->
+          {:error, "autologin must be true or false, got #{inspect(v)}"}
+      end
+    end
+  end
+
+  defp parse_aor(value) when is_binary(value) do
     case String.split(String.trim(value), "@") do
       [user, host] when user != "" and host != "" ->
         {:ok, %__MODULE__{aor: String.downcase(String.trim(value))}}
@@ -23,7 +56,7 @@ defmodule Kelix.Mod.Queue.Member do
     end
   end
 
-  def parse(other), do: {:error, "aor must be user@domain, got #{inspect(other)}"}
+  defp parse_aor(other), do: {:error, "aor must be user@domain, got #{inspect(other)}"}
 
   @doc "The member's own domain, read off its AOR."
   @spec domain(t()) :: String.t()
@@ -96,7 +129,8 @@ defmodule Kelix.Mod.Queue.Definition do
     q
     |> Map.from_struct()
     |> Map.update(:members, [], fn members ->
-      for %Member{} = m <- members, do: %{aor: m.aor, autopaused: m.autopaused}
+      for %Member{} = m <- members,
+          do: %{aor: m.aor, autopaused: m.autopaused, autologin: m.autologin}
     end)
   end
 
@@ -155,7 +189,8 @@ defmodule Kelix.Mod.Queue.Definition do
 
   defp put_pos_int(q, args, key), do: put_int(q, args, key, &(&1 > 0), "a positive integer")
 
-  defp put_non_neg_int(q, args, key), do: put_int(q, args, key, &(&1 >= 0), "a non-negative integer")
+  defp put_non_neg_int(q, args, key),
+    do: put_int(q, args, key, &(&1 >= 0), "a non-negative integer")
 
   defp put_int(q, args, key, accept, what) do
     case fetch(args, key) do
@@ -163,12 +198,16 @@ defmodule Kelix.Mod.Queue.Definition do
         {:ok, q}
 
       {:ok, v} when is_integer(v) ->
-        if accept.(v), do: {:ok, Map.put(q, field(key), v)}, else: {:error, "#{key} must be #{what}, got #{inspect(v)}"}
+        if accept.(v),
+          do: {:ok, Map.put(q, field(key), v)},
+          else: {:error, "#{key} must be #{what}, got #{inspect(v)}"}
 
       {:ok, v} when is_binary(v) ->
         case Integer.parse(String.trim(v)) do
           {n, ""} ->
-            if accept.(n), do: {:ok, Map.put(q, field(key), n)}, else: {:error, "#{key} must be #{what}, got #{inspect(v)}"}
+            if accept.(n),
+              do: {:ok, Map.put(q, field(key), n)},
+              else: {:error, "#{key} must be #{what}, got #{inspect(v)}"}
 
           _ ->
             {:error, "#{key} must be #{what}, got #{inspect(v)}"}
