@@ -218,6 +218,93 @@ defmodule SIP.Test.B2bua.Provider do
     assert B2bua.ring_timeout(ctx) == 15_000
   end
 
+  # Lot A1: a provider may hand out a rung — several URIs dialled together as
+  # branches of the same request — and name the AOR each attempt is for.
+  test "a rung of two is dialled together on one dialog, and the first 2xx wins", %{ctx: ctx} do
+    _a = peer!("rung1a")
+    _b = peer!("rung1b")
+    {peer, _q} = queue_peer([{:ok, [target("rung1a"), target("rung1b")]}], notify_progress: true)
+
+    ctx = B2bua.do_create_leg(ctx, inbound_invite(), peer, false)
+    assert ctx.lasterr == :ok
+
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, first}}, 2_000
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, second}}, 2_000
+    assert first.ruri.domain == "rung1a.example.com"
+    assert second.ruri.domain == "rung1b.example.com"
+
+    # One dialog, one request, two branches of it.
+    leg = B2bua.outbound_leg(ctx)
+    assert %Leg{} = leg
+    assert [{tid1, u1}, {tid2, u2}] = leg.branches
+    assert u1.domain == "rung1a.example.com"
+    assert u2.domain == "rung1b.example.com"
+    assert leg.target == u1
+    assert leg.initial_trans == tid1
+    assert_receive {:outbound, {:serial_attempting, attempted, _at}}, 2_000
+    assert attempted.domain == "rung1a.example.com"
+
+    # The second branch answers 200: it becomes the leg — the URI spoken about
+    # from now on is the one that answered.
+    B2bua.note_event({:outbound, {200, %{response: 200}, tid2, self()}})
+    ctx = B2bua.do_relay_reply(ctx, %{method: false, response: 200, reason: "OK", body: []})
+
+    leg = B2bua.outbound_leg(ctx)
+    assert leg.target == u2
+    assert leg.initial_trans == tid2
+    assert leg.branches == [{tid2, u2}]
+  end
+
+  test "the leg is stamped with the AOR of each attempt; no aor: clears the stamp", %{ctx: ctx} do
+    _a = peer!("aor1a")
+    _b = peer!("aor1b")
+    alice = %SIP.Uri{scheme: "sip:", userpart: "alice", domain: "example.com"}
+    bob = %SIP.Uri{scheme: "sip:", userpart: "bob", domain: "example.com"}
+
+    {peer, _q} =
+      queue_peer([
+        {:ok, target("aor1a"), [aor: alice]},
+        {:ok, target("aor1b"), [aor: bob]},
+        {:ok, target("aor1a")}
+      ])
+
+    ctx = B2bua.do_create_leg(ctx, inbound_invite(), peer, false)
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, _}}, 2_000
+    leg = B2bua.outbound_leg(ctx)
+    assert SIP.Dialog.info(leg.dialogpid).remote_aor == alice
+
+    # The first attempt is refused: the second is armed, stamped with bob's AOR.
+    ctx = relay_final(ctx, 486)
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, second}}, 2_000
+    assert second.ruri.domain == "aor1b.example.com"
+    leg = B2bua.outbound_leg(ctx)
+    assert SIP.Dialog.info(leg.dialogpid).remote_aor == bob
+
+    # Refused again; the third attempt carries no aor:, the stamp is cleared.
+    ctx = relay_final(ctx, 486)
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, _}}, 2_000
+    leg = B2bua.outbound_leg(ctx)
+    assert SIP.Dialog.info(leg.dialogpid).remote_aor == nil
+  end
+
+  test "for a rung, the reported URI is the first one when no branch answered", %{ctx: ctx} do
+    _a = peer!("rung2a")
+    _b = peer!("rung2b")
+    _c = peer!("rung2c")
+    {peer, q} = queue_peer([{:ok, [target("rung2a"), target("rung2b")]}, {:ok, target("rung2c")}])
+
+    ctx = B2bua.do_create_leg(ctx, inbound_invite(), peer, false)
+    # both branches of the rung are dialled
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, _}}, 2_000
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, _}}, 2_000
+
+    ctx = B2bua.do_try_next(ctx)
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, next}}, 2_000
+    assert next.ruri.domain == "rung2c.example.com"
+    assert [{:no_answer, uri}] = FakeQueue.outcomes(q)
+    assert uri.domain == "rung2a.example.com"
+  end
+
   describe "the reservation is always released" do
     test "when the caller gives up while queued", %{ctx: ctx} do
       {peer, q} = queue_peer([{:wait, 5_000}])

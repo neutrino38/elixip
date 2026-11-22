@@ -524,9 +524,14 @@ defmodule SIP.Dialog do
   end or resolved its bindings, never a header read off the dialog. From then
   on the dialog's call state is pushed to `SIP.Dialog.Events` subscribers,
   starting with its current one. Also an option of `start_dialog/5`.
+
+  `nil` clears the stamp: the dialog stops being reported under any AOR. A hunt
+  whose targets belong to different AORs uses this between attempts — each
+  attempt replaces the previous stamp.
   """
-  @spec set_remote_aor(pid(), SIP.Uri.t()) :: :ok
-  def set_remote_aor(dialog_pid, %SIP.Uri{} = aor) when is_pid(dialog_pid) do
+  @spec set_remote_aor(pid(), SIP.Uri.t() | nil) :: :ok
+  def set_remote_aor(dialog_pid, aor)
+      when is_pid(dialog_pid) and (is_nil(aor) or is_struct(aor, SIP.Uri)) do
     GenServer.call(dialog_pid, {:set_remote_aor, aor})
   end
 

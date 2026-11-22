@@ -99,9 +99,10 @@ defmodule SIP.Dialog.Events do
 
   @doc """
   Stamp the dialog with the AOR its far end is proven to be, and push its current
-  state so the subscriber starts from where the call is.
+  state so the subscriber starts from where the call is. `nil` clears the stamp:
+  the dialog is no longer reported under any AOR.
   """
-  def stamp(state, %SIP.Uri{} = aor) do
+  def stamp(state, aor) when is_nil(aor) or is_struct(aor, SIP.Uri) do
     state
     |> Map.put(:remote_aor, aor)
     |> dispatch()

@@ -1617,7 +1617,8 @@ defmodule SIP.DialogImpl do
     {:reply, {state.fromtag, state.callid, state.totag}, state}
   end
 
-  def handle_call({:set_remote_aor, %SIP.Uri{} = aor}, _from, state) do
+  def handle_call({:set_remote_aor, aor}, _from, state)
+      when is_nil(aor) or is_struct(aor, SIP.Uri) do
     {:reply, :ok, SIP.Dialog.Events.stamp(state, aor)}
   end
 
