@@ -209,7 +209,7 @@ defmodule Kelix.ControlAPIDomainsTest do
                    "name" => "first.example",
                    "version" => version(),
                    "stopped" => 0,
-                   "purged" => %{"presence" => "not_loaded", "registrar" => "not_loaded"}
+                   "purged" => %{"presence" => "not_loaded", "queue" => "not_loaded", "registrar" => "not_loaded"}
                  }
         end)
 

@@ -1295,7 +1295,7 @@ defmodule Kelix.Control do
   end
 
   defp purge_domain(name) do
-    Map.new(["registrar", "presence"], fn module ->
+    Map.new(["registrar", "presence", "queue"], fn module ->
       {module, Kelix.ModuleRegistry.facade(module, :purge_domain, [name], :not_loaded)}
     end)
   end

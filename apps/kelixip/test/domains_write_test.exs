@@ -188,8 +188,8 @@ defmodule Kelix.DomainsWriteTest do
         assert {:ok, %{name: "second.example", stopped: 0, purged: purged}} =
                  Control.delete_domain("Second.Example", actor: "alice")
 
-        # no registrar or presence module in this app: nothing held, nothing to purge
-        assert purged == %{"registrar" => :not_loaded, "presence" => :not_loaded}
+        # no registrar, presence or queue module in this app: nothing held, nothing to purge
+        assert purged == %{"registrar" => :not_loaded, "presence" => :not_loaded, "queue" => :not_loaded}
       end)
 
       assert names() == ["first.example"]
