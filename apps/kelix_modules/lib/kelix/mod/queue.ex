@@ -122,11 +122,21 @@ defmodule Kelix.Mod.Queue do
   # The script interface: `peer/2` (lot A4), the agent login (lot A5) — ONE
   # `agent_login` / `agent_logout` function, called by both login scenarios:
   # `register-agent.exs` (the REGISTER vector) and `subscribe-agent.exs` (the
-  # SUBSCRIBE vector, with `queue:`).
+  # SUBSCRIBE vector, with `queue:`) — and the live view (lot A7):
+  # `subscribe_queues/2` / `unsubscribe_queues/2`, reached through
+  # `Kelix.Control.subscribe_queues/2`.
   def describe() do
     %{
       version: "1.0",
-      exports: [peer: 2, agent_login: 2, agent_login: 3, agent_logout: 2, agent_logout: 3]
+      exports: [
+        peer: 2,
+        agent_login: 2,
+        agent_login: 3,
+        agent_logout: 2,
+        agent_logout: 3,
+        subscribe_queues: 2,
+        unsubscribe_queues: 2
+      ]
     }
   end
 
@@ -369,6 +379,28 @@ defmodule Kelix.Mod.Queue do
   defp aor_string(aor) when is_binary(aor), do: Agents.normalize(aor)
   defp aor_string(_other), do: nil
 
+  # ── the live view (lot A7) ───────────────────────────────────────────────────
+
+  @doc """
+  Subscribe `pid` to the queues of `domain` as they change — kelescope's live
+  queue view, through `Kelix.Control.subscribe_queues/2`. Answers
+  `{:ok, %{owner: pid, queues: rows}}`, one row per queue as `queue.show` renders
+  it plus each member's live `state` and the `waiting` calls with their
+  `position` and `wait`; `pid` then receives `{:kelix_queues, domain, {:upsert, row}}`
+  (a whole row, never a diff) at each member state change and each call entering
+  or leaving, and `{:kelix_queues, domain, {:remove, slug}}` when a queue is
+  deleted. Plus the facade errors `:down` / `:timeout`.
+  """
+  @spec subscribe_queues(pid(), String.t()) ::
+          {:ok, %{owner: pid(), queues: [map]}} | {:error, :down | :timeout}
+  def subscribe_queues(pid, domain) when is_pid(pid) and is_binary(domain),
+    do: Kelix.Module.safe_call(__MODULE__, {:subscribe_queues, String.downcase(domain), pid})
+
+  @doc "Stop a subscription started by `subscribe_queues/2`."
+  @spec unsubscribe_queues(pid(), String.t()) :: :ok | {:error, :down | :timeout}
+  def unsubscribe_queues(pid, domain) when is_pid(pid) and is_binary(domain),
+    do: Kelix.Module.safe_call(__MODULE__, {:unsubscribe_queues, String.downcase(domain), pid})
+
   # ── SIP.B2bua.TargetProvider (the queue drives the hunt, decision 1) ─────────
 
   @impl SIP.B2bua.TargetProvider
@@ -402,7 +434,9 @@ defmodule Kelix.Mod.Queue do
       # {domain, slug} => the queue server's pid
       servers: %{},
       # monitor of the presence module, for the queues' own reports (lot A5)
-      presence_mon: nil
+      presence_mon: nil,
+      # the live-view subscribers (lot A7): pid => %{mon: ref, domains: MapSet}
+      subs: %{}
     }
 
     {:ok, sync(state, %{state | queues: queues})}
@@ -415,10 +449,57 @@ defmodule Kelix.Mod.Queue do
 
   def handle_call({:control, command, args}, _from, state) do
     case control(command, args, state) do
-      {:ok, result, new_state} -> {:reply, {:ok, result}, state |> sync(new_state) |> persist()}
-      {:ok, result} -> {:reply, {:ok, result}, state}
-      {:error, _} = error -> {:reply, error, state}
+      {:ok, result, new_state} ->
+        new_state = state |> sync(new_state) |> persist()
+        {:reply, {:ok, result}, push_queue_changes(state, new_state)}
+
+      {:ok, result} ->
+        {:reply, {:ok, result}, state}
+
+      {:error, _} = error ->
+        {:reply, error, state}
     end
+  end
+
+  # ── the live view (lot A7): subscribers and the push ─────────────────────────
+
+  def handle_call({:subscribe_queues, domain, pid}, _from, state) when is_pid(pid) do
+    mon = Process.monitor(pid)
+
+    subs =
+      Map.update(state.subs, pid, %{mon: mon, domains: MapSet.new([domain])}, fn sub ->
+        %{sub | mon: mon, domains: MapSet.put(sub.domains, domain)}
+      end)
+
+    state = %{state | subs: subs}
+
+    rows =
+      state.queues
+      |> Enum.filter(fn {{d, _slug}, _q} -> d == domain end)
+      |> Enum.sort_by(fn {{_d, slug}, _q} -> slug end)
+      |> Enum.map(fn {key, _q} -> row_of(state, key) end)
+
+    {:reply, {:ok, %{owner: self(), queues: rows}}, state}
+  end
+
+  def handle_call({:unsubscribe_queues, domain, pid}, _from, state) when is_pid(pid) do
+    state =
+      case Map.get(state.subs, pid) do
+        nil ->
+          state
+
+        %{mon: mon, domains: domains} = sub ->
+          domains = MapSet.delete(domains, domain)
+
+          if MapSet.size(domains) == 0 do
+            Process.demonitor(mon, [:flush])
+            %{state | subs: Map.delete(state.subs, pid)}
+          else
+            put_in(state.subs[pid], %{sub | domains: domains})
+          end
+      end
+
+    {:reply, :ok, state}
   end
 
   def handle_call({:purge_domain, domain}, _from, state) do
@@ -523,9 +604,35 @@ defmodule Kelix.Mod.Queue do
   # ── the queues' own presence (lot A5) ────────────────────────────────────────
 
   @impl GenServer
-  # presence restarted: every report went with it — say the queues again
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{presence_mon: ref} = state) do
-    {:noreply, state |> Map.put(:presence_mon, nil) |> report_presence()}
+  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+    cond do
+      # a live-view subscriber went away (lot A7): its subscription ends with it
+      match?(%{mon: ^ref}, Map.get(state.subs, pid)) ->
+        {:noreply, %{state | subs: Map.delete(state.subs, pid)}}
+
+      # presence restarted: every report went with it — say the queues again
+      state.presence_mon == ref ->
+        {:noreply, state |> Map.put(:presence_mon, nil) |> report_presence()}
+
+      true ->
+        {:noreply, state}
+    end
+  end
+
+  # a member's row changed (login, presence, dialogs): push the row of every
+  # queue it belongs to
+  def handle_info({:agent_changed, aor}, state) do
+    state.queues
+    |> Enum.filter(fn {_key, queue} -> Enum.any?(queue.members, &(&1.aor == aor)) end)
+    |> Enum.each(fn {key, _queue} -> push_upsert(state, key) end)
+
+    {:noreply, state}
+  end
+
+  # a queue's waiting calls changed (a call entered or left): push its row
+  def handle_info({:queue_changed, key}, state) do
+    if Map.has_key?(state.queues, key), do: push_upsert(state, key)
+    {:noreply, state}
   end
 
   # presence not up yet, or a report refused: try again shortly
@@ -765,6 +872,53 @@ defmodule Kelix.Mod.Queue do
     # after this module hears them too.
     Enum.each(gone, &report_queue(&1, nil))
     report_presence(new)
+  end
+
+  # ── the live-view push (lot A7) ─────────────────────────────────────────────
+
+  # After a control command: the queues gone push `:remove`, the ones added or
+  # changed push their whole row.
+  defp push_queue_changes(old, new) do
+    gone = Map.keys(old.queues) -- Map.keys(new.queues)
+    changed = for {key, queue} <- new.queues, Map.get(old.queues, key) != queue, do: key
+
+    Enum.each(gone, &push_remove(new, &1))
+    Enum.each(changed, &push_upsert(new, &1))
+    new
+  end
+
+  defp push_upsert(state, key), do: push_to_subs(state, elem(key, 0), {:upsert, row_of(state, key)})
+  defp push_remove(state, {domain, slug}), do: push_to_subs(state, domain, {:remove, slug})
+
+  # The row of one queue: the server's when it runs (it holds the waiting
+  # calls), the definition's plus the agents table's otherwise.
+  defp row_of(state, key) do
+    case Server.whereis(key) do
+      nil -> base_row(Map.fetch!(state.queues, key))
+      _pid -> Server.row(key)
+    end
+  end
+
+  defp base_row(%Definition{} = queue) do
+    members =
+      for member <- queue.members do
+        %{
+          aor: member.aor,
+          autopaused: member.autopaused,
+          autologin: member.autologin,
+          state: Agents.state(member.aor)
+        }
+      end
+
+    queue |> Definition.public() |> Map.merge(%{members: members, waiting: []})
+  end
+
+  defp push_to_subs(state, domain, event) do
+    for {pid, %{domains: domains}} <- state.subs, MapSet.member?(domains, domain) do
+      send(pid, {:kelix_queues, domain, event})
+    end
+
+    :ok
   end
 
   # ── persistence ──────────────────────────────────────────────────────────────

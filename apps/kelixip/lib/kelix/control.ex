@@ -275,6 +275,54 @@ defmodule Kelix.Control do
     do: safe(fn -> Kelix.ModuleRegistry.facade("dialog_state", fun, args, default) end, default)
 
   @doc """
+  Subscribe `pid` to the queues of a served (ACD) domain as they change
+  (kelescope's live queue view) — the model of `subscribe_dialogs/2`, answered
+  by the queue module, and an empty list when it is not loaded: no queue can
+  exist without it, so nothing is missed.
+
+  `domain` is matched the way inbound traffic is — name and aliases,
+  case-insensitively. Returns the queues as they stand, one row per queue as
+  `queue.show` renders it plus each member's live `state` (`available`,
+  `ringing`, `on_call`, `wrapup`, `paused`, `absent`, `logged_out`) and the
+  `waiting` calls with their `position` and `wait`. `pid` then receives
+  `{:kelix_queues, domain, {:upsert, row}}` (`domain` the canonical name) at each
+  member state change and each call entering or leaving the queue — a row is
+  whole, never a diff — and `{:kelix_queues, domain, {:remove, slug}}` when the
+  queue is deleted. No polling needed.
+
+  `owner` is the process holding the subscription — monitor it and re-subscribe
+  on `:DOWN`, or a module restart stops the push silently. `owner: nil` with an
+  empty list is the answer when the queue module is not loaded.
+  """
+  @spec subscribe_queues(pid(), String.t()) ::
+          {:ok, %{domain: String.t(), owner: pid() | nil, queues: [map]}} | {:error, :not_found}
+  def subscribe_queues(pid, domain) when is_binary(domain) do
+    with {:ok, name} <- resolve_domain(domain) do
+      case queue_facade(:subscribe_queues, [pid, name], {:ok, %{owner: nil, queues: []}}) do
+        {:ok, %{owner: owner, queues: rows}} when is_list(rows) ->
+          {:ok, %{domain: name, owner: owner, queues: rows}}
+
+        _down ->
+          {:ok, %{domain: name, owner: nil, queues: []}}
+      end
+    end
+  end
+
+  @doc "Stop a subscription started by `subscribe_queues/2`."
+  @spec unsubscribe_queues(pid(), String.t()) :: :ok
+  def unsubscribe_queues(pid, domain) when is_binary(domain) do
+    case resolve_domain(domain) do
+      {:ok, name} -> queue_facade(:unsubscribe_queues, [pid, name], :ok)
+      {:error, _} -> :ok
+    end
+
+    :ok
+  end
+
+  defp queue_facade(fun, args, default),
+    do: safe(fn -> Kelix.ModuleRegistry.facade("queue", fun, args, default) end, default)
+
+  @doc """
   Subscribe `pid` to the conference list as it changes (kelescope's conferencing
   page). Returns the current list;
   `pid` then receives `{:kelix_conferences, {:upsert, conf_row}}` and

@@ -246,14 +246,16 @@ defmodule Kelix.Mod.Queue.Agents do
     {:reply, :ok, reconcile(state)}
   end
 
+  # login/logout/set_wrapup go through update_member/3 so a real change also
+  # notifies the queue service, which pushes the rows of the queues the member
+  # belongs to (lot A7).
   def handle_call({:login, aor}, _from, state) do
     case :ets.lookup(@table, aor) do
       [] ->
         {:reply, {:error, :unknown_member}, state}
 
-      [{^aor, row}] ->
-        :ets.insert(@table, {aor, %{row | logged_in: true}})
-        {:reply, :ok, state}
+      [{^aor, _row}] ->
+        {:reply, :ok, update_member(state, aor, logged_in: true)}
     end
   end
 
@@ -262,9 +264,8 @@ defmodule Kelix.Mod.Queue.Agents do
       [] ->
         {:reply, :ok, state}
 
-      [{^aor, row}] ->
-        :ets.insert(@table, {aor, %{row | logged_in: false}})
-        {:reply, :ok, state}
+      [{^aor, _row}] ->
+        {:reply, :ok, update_member(state, aor, logged_in: false)}
     end
   end
 
@@ -273,9 +274,8 @@ defmodule Kelix.Mod.Queue.Agents do
       [] ->
         {:reply, :ok, state}
 
-      [{^aor, row}] ->
-        :ets.insert(@table, {aor, %{row | wrapup_until: ts}})
-        {:reply, :ok, state}
+      [{^aor, _row}] ->
+        {:reply, :ok, update_member(state, aor, wrapup_until: ts)}
     end
   end
 
@@ -617,11 +617,29 @@ defmodule Kelix.Mod.Queue.Agents do
   defp update_member(state, aor, changes) do
     case :ets.lookup(@table, aor) do
       [{^aor, row}] ->
-        :ets.insert(@table, {aor, Map.merge(row, Map.new(changes))})
+        new_row = Map.merge(row, Map.new(changes))
+
+        # a real change only: the queue service pushes the row of every queue
+        # this member belongs to (lot A7), and a no-change update must not flood
+        # the subscribers
+        if new_row != row do
+          :ets.insert(@table, {aor, new_row})
+          notify_queue_service(aor)
+        end
+
         state
 
       [] ->
         state
+    end
+  end
+
+  # The queue service (`Kelix.Mod.Queue`) folds member changes into the rows it
+  # pushes to its subscribers; absent in a bare unit test of this table.
+  defp notify_queue_service(aor) do
+    case Process.whereis(Kelix.Mod.Queue) do
+      nil -> :ok
+      pid -> send(pid, {:agent_changed, aor})
     end
   end
 

@@ -83,6 +83,19 @@ defmodule Kelix.Mod.Queue.Server do
     end
   end
 
+  @doc """
+  The whole row of the queue — what `queue.show` renders, plus each member's
+  live `state` and the `waiting` calls with their `position` and `wait` — the
+  row `subscribe_queues/2` pushes to kelescope (lot A7 of `acd-plan.md`).
+  """
+  @spec row({String.t(), String.t()}) :: map() | {:error, :not_found}
+  def row(key) do
+    case whereis(key) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.call(pid, :row)
+    end
+  end
+
   @doc false
   def update(key, %Definition{} = definition, poll_ms) do
     case whereis(key) do
@@ -145,6 +158,8 @@ defmodule Kelix.Mod.Queue.Server do
   @impl GenServer
   def handle_call(:definition, _from, state), do: {:reply, state.definition, state}
 
+  def handle_call(:row, _from, state), do: {:reply, compute_row(state), state}
+
   def handle_call({:update, %Definition{} = definition, poll_ms}, _from, state) do
     {:reply, :ok, %{state | definition: definition, poll_ms: poll_ms}}
   end
@@ -163,6 +178,7 @@ defmodule Kelix.Mod.Queue.Server do
   end
 
   def handle_call({:next_target, call, _req}, {caller, _tag}, state) do
+    before = state.waiting
     now = now_ms()
     state = monitor_caller(state, call, caller)
 
@@ -192,15 +208,16 @@ defmodule Kelix.Mod.Queue.Server do
 
     with :ok <- max_wait_over?(state, call, now),
          :ok <- join_empty?(def) do
-      {reply, state} = distribute(state, call, now)
-      {:reply, reply, state}
+      {reply, new_state} = distribute(state, call, now)
+      {:reply, reply, maybe_notify(before, new_state)}
     else
-      :exhausted -> {:reply, :exhausted, state}
+      :exhausted -> {:reply, :exhausted, maybe_notify(before, state)}
     end
   end
 
   def handle_call({:attempt_ended, call, outcome}, _from, state) do
-    {:reply, :ok, do_attempt_ended(state, call, outcome)}
+    new_state = do_attempt_ended(state, call, outcome)
+    {:reply, :ok, maybe_notify(state.waiting, new_state)}
   end
 
   @impl GenServer
@@ -216,7 +233,8 @@ defmodule Kelix.Mod.Queue.Server do
         {:noreply, state}
 
       {call, mons} ->
-        {:noreply, drop_call(%{state | mons: mons}, call)}
+        new_state = drop_call(%{state | mons: mons}, call)
+        {:noreply, maybe_notify(state.waiting, new_state)}
     end
   end
 
@@ -508,6 +526,53 @@ defmodule Kelix.Mod.Queue.Server do
         st
       end
     end)
+  end
+
+  # ── the row kelescope reads (lot A7) ────────────────────────────────────────
+
+  # The whole row, as `queue.show` renders it plus the live state of each member
+  # and the waiting calls in arrival order with their position and wait. A row is
+  # pushed whole, never a diff.
+  defp compute_row(state) do
+    now = now_ms()
+    def = state.definition
+
+    members =
+      for %Kelix.Mod.Queue.Member{} = m <- def.members do
+        %{
+          aor: m.aor,
+          autopaused: m.autopaused,
+          autologin: m.autologin,
+          state: Agents.state(m.aor)
+        }
+      end
+
+    waiting =
+      state.waiting
+      |> Enum.sort_by(fn {_call, w} -> w.arrived_at end)
+      |> Enum.with_index(1)
+      |> Enum.map(fn {{_call, w}, position} ->
+        %{position: position, wait: div(now - w.arrived_at, 1000)}
+      end)
+
+    def
+    |> Definition.public()
+    |> Map.merge(%{members: members, waiting: waiting})
+  end
+
+  # Tell the queue service this queue's row changed (a call entered or left), so
+  # it pushes the row to the `subscribe_queues/2` subscribers — but only when the
+  # waiting list actually changed, not on every poll of a parked call.
+  defp maybe_notify(old_waiting, new) do
+    if old_waiting != new.waiting, do: notify_service(new.key)
+    new
+  end
+
+  defp notify_service(key) do
+    case Process.whereis(Kelix.Mod.Queue) do
+      nil -> :ok
+      pid -> send(pid, {:queue_changed, key})
+    end
   end
 
   # ── monitoring ──────────────────────────────────────────────────────────────
