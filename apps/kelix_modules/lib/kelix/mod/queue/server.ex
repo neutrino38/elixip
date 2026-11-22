@@ -174,8 +174,13 @@ defmodule Kelix.Mod.Queue.Server do
             arrived_at: now,
             tried: MapSet.new(),
             retry_until: nil,
-            offered: nil
+            offered: nil,
+            abandoned: false
           })
+
+        # a re-poll of a parked call: the search is alive again
+        %{abandoned: true} = w ->
+          put_in(state.waiting[call], %{w | abandoned: false})
 
         _ ->
           state
@@ -312,7 +317,7 @@ defmodule Kelix.Mod.Queue.Server do
   defp waiting_calls(state, now) do
     state.waiting
     |> Enum.filter(fn {_id, w} ->
-      w.offered == nil and (is_nil(w.retry_until) or now >= w.retry_until)
+      w.offered == nil and not w.abandoned and (is_nil(w.retry_until) or now >= w.retry_until)
     end)
     |> Enum.map(fn {id, w} -> %{id: id, tried: w.tried} end)
     |> Enum.sort_by(fn c -> {state.waiting[c.id].arrived_at, c.id} end)
@@ -430,7 +435,20 @@ defmodule Kelix.Mod.Queue.Server do
 
   defp do_attempt_ended(state, call, {:rejected, _uri, _code}), do: ended_unanswered(state, call)
   defp do_attempt_ended(state, call, {:no_answer, _uri}), do: ended_unanswered(state, call)
-  defp do_attempt_ended(state, call, :abandoned), do: drop_call(state, call)
+
+  # `:abandoned` while an attempt was in flight (offered set): the caller gave up
+  # — release the reservation and the place. `:abandoned` while parked (no
+  # attempt in flight) is what a RE-POLL reports — the framework has no leg to
+  # report as `{:no_answer, uri}` when a hunt parked on `{:wait, ms}` is asked
+  # again — so the call keeps its place (arrival order, max_wait, tried round);
+  # a real abandon is then the caller process's DOWN, which drops the call.
+  defp do_attempt_ended(state, call, :abandoned) do
+    case Map.get(state.waiting, call) do
+      %{offered: aor} when is_binary(aor) -> drop_call(state, call)
+      %{} = w -> put_in(state.waiting[call], %{w | abandoned: true})
+      nil -> state
+    end
+  end
 
   # Refused or rang out: the reservation goes, the agent joins the call's tried
   # round, and the call keeps its place — it will poll again.

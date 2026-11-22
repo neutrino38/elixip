@@ -122,7 +122,8 @@ defmodule Kelix.ScriptRegistryTest do
             "direct-call.exs",
             "direct-call-with-auth.exs",
             "direct-call-with-auth-and-media.exs",
-            "call-captioning.exs"
+            "call-captioning.exs",
+            "acd.exs"
           ] do
         path = Path.expand("../scripts/#{script}", __DIR__)
 
