@@ -4,10 +4,12 @@ defmodule Kelix.Mod.Queue do
 
   A queue is a named object of one (ACD) domain: members (agents) and a
   distribution policy, persisted in this module's state file and fed by kelictl
-  and the REST API. This lot (A2 of `acd-plan.md`) builds the object, its
-  members, the store and the control surface, one `Kelix.Mod.Queue.Server`
-  process per queue; the hunt itself (`peer/2` as a `SIP.B2bua.TargetProvider`)
-  lands in A4, the agent login in A5.
+  and the REST API. Lot A2 of `acd-plan.md` built the object, its members, the
+  store and the control surface, one `Kelix.Mod.Queue.Server` process per
+  queue; lot A4 made this module the queues' `SIP.B2bua.TargetProvider` —
+  `peer/2` hands the script a peer whose hunt the queue drives, `next_target/3`
+  and `attempt_ended/3` are the callbacks the framework calls on it. The agent
+  login lands in A5.
 
   ## Configuration
 
@@ -35,6 +37,7 @@ defmodule Kelix.Mod.Queue do
   """
   use GenServer
   @behaviour Kelix.Module
+  @behaviour SIP.B2bua.TargetProvider
   require Logger
 
   alias Kelix.Mod.Queue.{Agents, Definition, Member, Server, Store}
@@ -109,9 +112,9 @@ defmodule Kelix.Mod.Queue do
   end
 
   @impl Kelix.Module
-  # `peer/2`, `agent_login/3` and `agent_logout/3` — the script interface — land
-  # in lots A4 and A5.
-  def describe(), do: %{version: "1.0", exports: []}
+  # The script interface: `peer/2` (lot A4), `agent_login/3` and `agent_logout/3`
+  # (lot A5).
+  def describe(), do: %{version: "1.0", exports: [peer: 2]}
 
   @queue_path "/queues/:domain/:slug"
 
@@ -149,7 +152,8 @@ defmodule Kelix.Mod.Queue do
         args: key_args,
         render: %{
           kind: :detail,
-          fields: ~w(domain slug strategy ring_timeout wrapup max_wait join_empty retry autopause announce),
+          fields:
+            ~w(domain slug strategy ring_timeout wrapup max_wait join_empty retry autopause announce),
           nested: %{"members" => %{columns: ~w(aor autopaused)}}
         },
         help: "Show one queue: its definition and its members"
@@ -175,7 +179,9 @@ defmodule Kelix.Mod.Queue do
         rest: {:post, @queue_path <> "/members"},
         errors: %{not_found: 404, exists: 409, unknown_domain: 400},
         rw: :w,
-        args: key_args ++ [%{name: "aor", required: true, help: "user@domain, on a domain this node serves"}],
+        args:
+          key_args ++
+            [%{name: "aor", required: true, help: "user@domain, on a domain this node serves"}],
         help: "Add a member (agent) to a queue"
       },
       %{
@@ -200,6 +206,68 @@ defmodule Kelix.Mod.Queue do
   @spec queues(String.t() | nil) :: [Definition.t()] | {:error, :down | :timeout}
   def queues(domain \\ nil),
     do: Kelix.Module.safe_call(__MODULE__, {:queues, domain && String.downcase(domain)})
+
+  @doc """
+  The peer a script forwards a call to, to hunt in the queue `slug` of the
+  context's (ACD) domain (design `docs/design/DESIGN-ACD.md` §5):
+
+      case Kelix.Mod.Queue.peer(sip_ctx, "support") do
+        {:ok, peer} -> b2bua_forward(req, peer, false)
+        {:error, :unknown_queue} -> b2bua_reply(req, 404, "Not Found")
+        {:error, :empty} -> b2bua_reply(req, 480, "Temporarily Unavailable")
+      end
+
+  The peer carries `provider: {Kelix.Mod.Queue, {domain, slug}}`, `fork:
+  :serial` and `notify_progress: true`: the scenario walks the hunt, the queue
+  decides who rings. `{:error, :down}` when the queue is declared but its
+  server is not running, `{:error, :timeout}` when it does not answer.
+  """
+  @spec peer(SIP.Context.t() | map(), String.t()) ::
+          {:ok, %SIP.B2bua.Peer{}} | {:error, :unknown_queue | :empty | :down | :timeout}
+  def peer(ctx, slug) when is_map(ctx) and is_binary(slug) do
+    domain = normalize_name(Map.get(ctx, :domain))
+    slug = normalize_name(slug)
+    key = {domain, slug}
+
+    cond do
+      not (is_binary(domain) and domain != "" and is_binary(slug) and slug != "") ->
+        {:error, :unknown_queue}
+
+      Server.whereis(key) != nil ->
+        case Server.peer_check(key) do
+          :ok ->
+            {:ok,
+             %SIP.B2bua.Peer{provider: {__MODULE__, key}, fork: :serial, notify_progress: true}}
+
+          :empty ->
+            {:error, :empty}
+        end
+
+      queue_declared?(domain, slug) ->
+        {:error, :down}
+
+      true ->
+        {:error, :unknown_queue}
+    end
+  end
+
+  defp normalize_name(nil), do: nil
+  defp normalize_name(s) when is_binary(s), do: s |> String.trim() |> String.downcase()
+
+  defp queue_declared?(domain, slug) do
+    case queues(domain) do
+      list when is_list(list) -> Enum.any?(list, &(&1.slug == slug))
+      _ -> false
+    end
+  end
+
+  # ── SIP.B2bua.TargetProvider (the queue drives the hunt, decision 1) ─────────
+
+  @impl SIP.B2bua.TargetProvider
+  def next_target(server, call, req), do: Server.next_target(server, call, req)
+
+  @impl SIP.B2bua.TargetProvider
+  def attempt_ended(server, call, outcome), do: Server.attempt_ended(server, call, outcome)
 
   @doc """
   Drop what a deleted domain held: the queues of an ACD domain, and the members
@@ -328,7 +396,12 @@ defmodule Kelix.Mod.Queue do
          {:ok, member} <- Member.parse(args["aor"]) do
       if Enum.any?(queue.members, &(&1.aor == member.aor)) do
         queue = %Definition{queue | members: Enum.reject(queue.members, &(&1.aor == member.aor))}
-        Logger.info(module: __MODULE__, message: "member #{member.aor} removed from #{name(queue)}")
+
+        Logger.info(
+          module: __MODULE__,
+          message: "member #{member.aor} removed from #{name(queue)}"
+        )
+
         {:ok, Definition.public(queue), put(state, queue)}
       else
         {:error, :not_found}
@@ -408,10 +481,15 @@ defmodule Kelix.Mod.Queue do
     aors = for {_key, queue} <- new.queues, member <- queue.members, do: member.aor
 
     case Agents.sync_members(aors) do
-      :ok -> :ok
-      {:error, reason} -> Logger.warning(module: __MODULE__, message: "agents table not synced (#{inspect(reason)})")
-    end
+      :ok ->
+        :ok
 
+      {:error, reason} ->
+        Logger.warning(
+          module: __MODULE__,
+          message: "agents table not synced (#{inspect(reason)})"
+        )
+    end
 
     for key <- gone,
         pid = Map.get(old.servers, key),
@@ -425,7 +503,11 @@ defmodule Kelix.Mod.Queue do
 
       case Server.whereis(key) do
         nil ->
-          spec = Supervisor.child_spec({Server, key: key, definition: queue}, restart: :temporary)
+          spec =
+            Supervisor.child_spec(
+              {Server, key: key, definition: queue, poll_ms: new.poll_ms},
+              restart: :temporary
+            )
 
           case DynamicSupervisor.start_child(@children, spec) do
             {:ok, pid} -> %{acc | servers: Map.put(acc.servers, key, pid)}
@@ -433,7 +515,7 @@ defmodule Kelix.Mod.Queue do
           end
 
         pid when is_pid(pid) ->
-          Server.update(key, queue)
+          Server.update(key, queue, new.poll_ms)
           %{acc | servers: Map.put(acc.servers, key, pid)}
       end
     end)
@@ -456,7 +538,11 @@ defmodule Kelix.Mod.Queue do
   defp restore(path) do
     case Store.load(path) do
       {:ok, queues} ->
-        Logger.info(module: __MODULE__, message: "#{length(queues)} queue(s) restored from #{path}")
+        Logger.info(
+          module: __MODULE__,
+          message: "#{length(queues)} queue(s) restored from #{path}"
+        )
+
         {path, Enum.reduce(queues, %{}, &restore_queue/2)}
 
       {:error, reason} ->

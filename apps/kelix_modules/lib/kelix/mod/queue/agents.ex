@@ -32,12 +32,14 @@ defmodule Kelix.Mod.Queue.Agents do
 
   ## The row
 
-      %{aor, domain, logged_in, present, paused, dialogs, reservation}
+      %{aor, domain, logged_in, present, paused, dialogs, reservation, wrapup_until}
 
   `dialogs` is `%{callid => row}` of the live (non-terminated) dialog rows of the
-  AOR. `logged_in` is runtime state set by the login script (lot A5); the row
-  carries it from now on. `state/1` folds the row into what `queue.show` renders:
-  `:absent`, `:paused`, `:on_call`, `:ringing`, `:available`.
+  AOR. `logged_in` is runtime state set by the login script (lot A5) through
+  `login/1`; `wrapup_until` is the wrap-up deadline the queue server (lot A4)
+  poses through `set_wrapup/2`. `state/1` folds the row into what `queue.show`
+  renders: `:absent`, `:paused`, `:on_call`, `:ringing`, `:wrapup`,
+  `:logged_out`, `:available`.
   """
   use GenServer
   require Logger
@@ -79,9 +81,10 @@ defmodule Kelix.Mod.Queue.Agents do
           present: boolean,
           paused: boolean,
           dialogs: %{String.t() => map},
-          reservation: term | nil
+          reservation: term | nil,
+          wrapup_until: integer | nil
         }
-  @type state :: :absent | :available | :ringing | :on_call | :paused
+  @type state :: :absent | :available | :ringing | :on_call | :paused | :logged_out | :wrapup
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -114,22 +117,23 @@ defmodule Kelix.Mod.Queue.Agents do
   @spec member(aor) :: row | nil
   def member(aor) when is_binary(aor) do
     case :ets.whereis(@table) do
-      nil -> nil
-      tid -> case :ets.lookup(tid, normalize(aor)) do
-        [{_, row}] -> row
-        [] -> nil
-      end
+      nil ->
+        nil
+
+      tid ->
+        case :ets.lookup(tid, normalize(aor)) do
+          [{_, row}] -> row
+          [] -> nil
+        end
     end
   end
 
   @doc """
   The state of one member, folded from its row: `:absent` when its presence is
   not open, `:paused` when it asks for a pause, `:on_call` while one of its
-  dialogs is confirmed, `:ringing` while one is early, `:available` otherwise.
-  An unknown aor is `:absent`.
-
-  Login (lot A5) and wrap-up (lot A4) will add `:logged_out` and `:wrapup`
-  ahead of `:available`; the row already carries their fields.
+  dialogs is confirmed, `:ringing` while one is early, `:wrapup` while the
+  queue's wrap-up timer runs, `:logged_out` when no login is live, `:available`
+  otherwise. An unknown aor is `:absent`.
   """
   @spec state(aor) :: state
   def state(aor) when is_binary(aor) do
@@ -145,9 +149,37 @@ defmodule Kelix.Mod.Queue.Agents do
       row.paused -> :paused
       Enum.any?(row.dialogs, fn {_id, d} -> d.state == :confirmed end) -> :on_call
       Enum.any?(row.dialogs, fn {_id, d} -> d.state in @ringing_states end) -> :ringing
+      wrapup_active?(row) -> :wrapup
+      not row.logged_in -> :logged_out
       true -> :available
     end
   end
+
+  defp wrapup_active?(row) do
+    is_integer(row.wrapup_until) and row.wrapup_until > now_ms()
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
+
+  @doc """
+  Mark the member logged in. Runtime state, set by the login script (lot A5
+  wires the SUBSCRIBE; the setter is the whole of it) and kept on the row.
+  """
+  @spec login(aor) :: :ok | {:error, :unknown_member} | {:error, :down | :timeout}
+  def login(aor), do: Kelix.Module.safe_call(__MODULE__, {:login, normalize(aor)})
+
+  @doc "Mark the member logged out. Idempotent."
+  @spec logout(aor) :: :ok | {:error, :down | :timeout}
+  def logout(aor), do: Kelix.Module.safe_call(__MODULE__, {:logout, normalize(aor)})
+
+  @doc """
+  Set the member's wrap-up deadline (monotonic ms), or clear it with nil. Kept
+  on the row so `state/1` folds `:wrapup`; the timer itself is the queue
+  server's — this is only the reading.
+  """
+  @spec set_wrapup(aor, integer | nil) :: :ok | {:error, :down | :timeout}
+  def set_wrapup(aor, ts),
+    do: Kelix.Module.safe_call(__MODULE__, {:set_wrapup, normalize(aor), ts})
 
   @doc """
   Take the reservation of one member for `owner`. `{:ok, owner}` when the
@@ -155,7 +187,8 @@ defmodule Kelix.Mod.Queue.Agents do
   concurrent reservations, one wins — `{:error, :unknown_member}` when the aor
   is not a member. A pid owner is monitored: its death releases the reservation.
   """
-  @spec reserve(aor, term) :: {:ok, term} | {:error, :reserved | :unknown_member} | {:error, :down | :timeout}
+  @spec reserve(aor, term) ::
+          {:ok, term} | {:error, :reserved | :unknown_member} | {:error, :down | :timeout}
   def reserve(aor, owner),
     do: Kelix.Module.safe_call(__MODULE__, {:reserve, normalize(aor), owner})
 
@@ -211,6 +244,39 @@ defmodule Kelix.Mod.Queue.Agents do
     state = Enum.reduce(added, state, &refresh_member(&2, &1))
 
     {:reply, :ok, reconcile(state)}
+  end
+
+  def handle_call({:login, aor}, _from, state) do
+    case :ets.lookup(@table, aor) do
+      [] ->
+        {:reply, {:error, :unknown_member}, state}
+
+      [{^aor, row}] ->
+        :ets.insert(@table, {aor, %{row | logged_in: true}})
+        {:reply, :ok, state}
+    end
+  end
+
+  def handle_call({:logout, aor}, _from, state) do
+    case :ets.lookup(@table, aor) do
+      [] ->
+        {:reply, :ok, state}
+
+      [{^aor, row}] ->
+        :ets.insert(@table, {aor, %{row | logged_in: false}})
+        {:reply, :ok, state}
+    end
+  end
+
+  def handle_call({:set_wrapup, aor, ts}, _from, state) do
+    case :ets.lookup(@table, aor) do
+      [] ->
+        {:reply, :ok, state}
+
+      [{^aor, row}] ->
+        :ets.insert(@table, {aor, %{row | wrapup_until: ts}})
+        {:reply, :ok, state}
+    end
   end
 
   def handle_call({:reserve, aor, owner}, _from, state) do
@@ -569,7 +635,8 @@ defmodule Kelix.Mod.Queue.Agents do
       present: false,
       paused: false,
       dialogs: %{},
-      reservation: nil
+      reservation: nil,
+      wrapup_until: nil
     }
   end
 
@@ -588,7 +655,9 @@ defmodule Kelix.Mod.Queue.Agents do
 
   # The domain's nominal name when the core is up, its own downcased name in a
   # bare unit test; `Kelix.Domains.nominal/1` already answers the latter.
-  defp nominal_domain(domain) when is_binary(domain), do: String.downcase(Kelix.Domains.nominal(domain))
+  defp nominal_domain(domain) when is_binary(domain),
+    do: String.downcase(Kelix.Domains.nominal(domain))
+
   defp nominal_domain(_no_domain), do: nil
 
   # Without the domain table (a bare unit test) every domain counts as served.

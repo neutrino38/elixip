@@ -47,7 +47,9 @@ defmodule Kelix.Mod.Queue.AgentsTest do
     status = Keyword.get(opts, :status, :open)
 
     doc =
-      SIP.Presence.Doc.new("sip:#{user}@#{domain}", status, activity: Keyword.get(opts, :activity))
+      SIP.Presence.Doc.new("sip:#{user}@#{domain}", status,
+        activity: Keyword.get(opts, :activity)
+      )
 
     pub =
       %SIP.Publication{
@@ -107,6 +109,7 @@ defmodule Kelix.Mod.Queue.AgentsTest do
       assert row.paused == false
       assert row.dialogs == %{}
       assert row.reservation == nil
+      assert row.wrapup_until == nil
 
       assert Agents.state(@bob) == :absent
       assert Agents.state("ghost@#{@domain}") == :absent
@@ -126,11 +129,14 @@ defmodule Kelix.Mod.Queue.AgentsTest do
   # ── presence: the two readings of SIP.Presence.Doc ──────────────────────────
 
   describe "the presence panel" do
-    test "open makes the member available; away, busy and do-not-disturb pause it; plain open restores" do
+    test "open makes the member logged_out until it logs in, then available; away, busy and do-not-disturb pause it; plain open restores" do
       assert {:ok, _, _} = publish("bob")
-      assert until!(fn -> Agents.state(@bob) == :available end)
+      assert until!(fn -> Agents.state(@bob) == :logged_out end)
       assert Agents.member(@bob).present == true
       assert Agents.member(@bob).paused == false
+
+      assert :ok = Agents.login(@bob)
+      assert until!(fn -> Agents.state(@bob) == :available end)
 
       for activity <- [:away, :busy, "do-not-disturb"] do
         assert {:ok, _, _} = publish("bob", activity: activity)
@@ -148,11 +154,16 @@ defmodule Kelix.Mod.Queue.AgentsTest do
 
       assert :ok = Presence.remove(@domain, "bob")
       assert until!(fn -> Agents.state(@bob) == :absent end)
+
+      # logged out again: back to logged_out once present
+      assert :ok = Agents.logout(@bob)
+      assert {:ok, _, _} = publish("bob")
+      assert until!(fn -> Agents.state(@bob) == :logged_out end)
     end
 
     test "another member's publication does not move this one" do
       assert {:ok, _, _} = publish("carol")
-      assert until!(fn -> Agents.state("carol@#{@domain}") == :available end)
+      assert until!(fn -> Agents.state("carol@#{@domain}") == :logged_out end)
       assert Agents.state(@bob) == :absent
     end
   end
@@ -162,6 +173,7 @@ defmodule Kelix.Mod.Queue.AgentsTest do
   describe "the dialog feed" do
     test "ringing, confirmed, terminated: the member follows the call" do
       assert {:ok, _, _} = publish("bob")
+      assert :ok = Agents.login(@bob)
       assert until!(fn -> Agents.state(@bob) == :available end)
 
       dlg = fake_dialog()
@@ -180,11 +192,18 @@ defmodule Kelix.Mod.Queue.AgentsTest do
     test "a dialog of another AOR does not count" do
       assert {:ok, _, _} = publish("bob")
       assert {:ok, _, _} = publish("carol")
+      assert :ok = Agents.login(@bob)
+      assert :ok = Agents.login("carol@#{@domain}")
       assert until!(fn -> Agents.state(@bob) == :available end)
       assert until!(fn -> Agents.state("carol@#{@domain}") == :available end)
 
       dlg = fake_dialog()
-      other = %{dinfo("qa-2", :confirmed) | remote_aor: %SIP.Uri{userpart: "carol", domain: @domain}}
+
+      other = %{
+        dinfo("qa-2", :confirmed)
+        | remote_aor: %SIP.Uri{userpart: "carol", domain: @domain}
+      }
+
       push(dlg, other)
       refute until(fn -> Agents.state(@bob) != :available end, 300)
       assert until!(fn -> Agents.state("carol@#{@domain}") == :on_call end)
@@ -233,6 +252,7 @@ defmodule Kelix.Mod.Queue.AgentsTest do
   describe "either feed restarting" do
     test "a presence restart is a resubscribe: the state is read again on the new collection" do
       assert {:ok, _, _} = publish("bob")
+      assert :ok = Agents.login(@bob)
       assert until!(fn -> Agents.state(@bob) == :available end)
 
       stop_supervised!(Presence)
@@ -248,6 +268,7 @@ defmodule Kelix.Mod.Queue.AgentsTest do
 
     test "a dialog_state restart is a resubscribe" do
       assert {:ok, _, _} = publish("bob")
+      assert :ok = Agents.login(@bob)
       assert until!(fn -> Agents.state(@bob) == :available end)
 
       dlg = fake_dialog()
@@ -272,7 +293,7 @@ defmodule Kelix.Mod.Queue.AgentsTest do
 
     # published, but no panel is subscribed on @other yet: carol stays absent
     assert {:ok, _, _} = publish("carol", domain: @other)
-    refute until(fn -> Agents.state("carol@#{@other}") == :available end, 300)
+    refute until(fn -> Agents.state("carol@#{@other}") == :logged_out end, 300)
 
     # the domain appears: the sweep subscribes it and the snapshot is read
     Kelix.Test.Fixtures.serve_domains("""
@@ -283,6 +304,6 @@ defmodule Kelix.Mod.Queue.AgentsTest do
     name = "#{@other}"
     """)
 
-    assert until!(fn -> Agents.state("carol@#{@other}") == :available end, 3_000)
+    assert until!(fn -> Agents.state("carol@#{@other}") == :logged_out end, 3_000)
   end
 end

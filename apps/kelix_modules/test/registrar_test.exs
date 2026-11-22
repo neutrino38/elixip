@@ -673,6 +673,45 @@ defmodule Kelix.Mod.RegistrarTest do
     end
   end
 
+  # acd-plan item 2: the queue names an AOR, the caller's request names the
+  # queue — this lookup takes the AOR alone.
+  describe "targets_aor/1 — B2BUA-shaped lookup by AOR, without a request" do
+    test "the whole AOR gives the same peer as targets/2 would" do
+      Registrar.save(register("alice", "10.0.0.9"), @domain)
+
+      assert {:ok, %Peer{uris: [[uri]], aor: aor} = peer} =
+               Registrar.targets_aor("alice@example.com")
+
+      assert uri.domain == "10.0.0.9"
+      assert aor == %SIP.Uri{scheme: "sip:", userpart: "alice", domain: @domain}
+      assert peer.ruri == :peer
+      assert peer.use_srv == false
+      assert peer.fork == :parallel
+    end
+
+    test "sip: scheme and case are folded away" do
+      Registrar.save(register("alice", "10.0.0.9"), @domain)
+
+      assert {:ok, %Peer{aor: %SIP.Uri{userpart: "alice"}}} =
+               Registrar.targets_aor("SIP:Alice@Example.COM")
+    end
+
+    test "several contacts group by q, as targets/2 does" do
+      Registrar.save(register("alice", "10.0.0.9", q: 0.3, callid: "c1"), @domain)
+      Registrar.save(register("alice", "10.0.0.42", q: 0.9, callid: "c2"), @domain)
+
+      assert {:ok, %Peer{uris: [[first], [second]]}} = Registrar.targets_aor("alice@example.com")
+      assert first.domain == "10.0.0.42"
+      assert second.domain == "10.0.0.9"
+    end
+
+    test "an AOR with no live binding is :notfound; a malformed one is :no_aor" do
+      assert :notfound = Registrar.targets_aor("ghost@example.com")
+      assert :no_aor = Registrar.targets_aor("alice")
+      assert :no_aor = Registrar.targets_aor("@example.com")
+    end
+  end
+
   describe "subscribe_register_event/2" do
     test "delivers registered / unregistered events" do
       uri = %SIP.Uri{userpart: "alice", domain: @domain}

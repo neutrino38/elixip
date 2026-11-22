@@ -61,7 +61,9 @@ defmodule Kelix.Mod.Queue.AgentsEndToEndTest do
     start_supervised!(Presence)
     start_supervised!({DialogState, retry_ms: 20})
 
-    path = Path.join(System.tmp_dir!(), "kelix-agents-e2e-#{System.unique_integer([:positive])}.json")
+    path =
+      Path.join(System.tmp_dir!(), "kelix-agents-e2e-#{System.unique_integer([:positive])}.json")
+
     on_exit(fn -> File.rm_rf!(path) end)
     start_supervised!(Queue.child_spec(:queue, %{"queue_file" => path}))
 
@@ -72,8 +74,15 @@ defmodule Kelix.Mod.Queue.AgentsEndToEndTest do
 
     # The queue and its member, declared as an operator would: the service hands
     # the member to the agents table on each change.
-    {:ok, _} = Queue.handle_control("queue.create", %{"domain" => @acd_domain, "slug" => "support"})
-    {:ok, _} = Queue.handle_control("member.add", %{"domain" => @acd_domain, "slug" => "support", "aor" => @bob})
+    {:ok, _} =
+      Queue.handle_control("queue.create", %{"domain" => @acd_domain, "slug" => "support"})
+
+    {:ok, _} =
+      Queue.handle_control("member.add", %{
+        "domain" => @acd_domain,
+        "slug" => "support",
+        "aor" => @bob
+      })
 
     :ok
   end
@@ -152,7 +161,14 @@ defmodule Kelix.Mod.Queue.AgentsEndToEndTest do
       "nonce" => challenge["nonce"],
       "uri" => uri,
       "response" =>
-        SIP.Auth.compute_auth_response_from_ha1("MD5", challenge["nonce"], ha1, "INVITE", uri, params),
+        SIP.Auth.compute_auth_response_from_ha1(
+          "MD5",
+          challenge["nonce"],
+          ha1,
+          "INVITE",
+          uri,
+          params
+        ),
       "algorithm" => "MD5",
       "qop" => "auth",
       "nc" => "00000001",
@@ -224,9 +240,12 @@ defmodule Kelix.Mod.Queue.AgentsEndToEndTest do
     alice_tp = peer!(handset("alice", "qa-a1"))
     bob_tp = register_bob("qa-b1")
 
-    # the registration opened the presence: available
-    assert until!(fn -> Agents.state(@bob) == :available end)
+    # the registration opened the presence: logged_out until the login (lot A5)
+    assert until!(fn -> Agents.state(@bob) == :logged_out end)
     assert Agents.member(@bob).present == true
+
+    assert :ok = Agents.login(@bob)
+    assert until!(fn -> Agents.state(@bob) == :available end)
 
     alice_calls(alice_tp, "qa-a1", "qa-call-1")
 
@@ -248,6 +267,7 @@ defmodule Kelix.Mod.Queue.AgentsEndToEndTest do
 
   test "a member who publishes away is paused, and available again when it publishes plain open" do
     register_bob("qa-b2")
+    assert :ok = Agents.login(@bob)
     assert until!(fn -> Agents.state(@bob) == :available end)
 
     assert {:ok, _, _} = publish_bob(activity: :away)
