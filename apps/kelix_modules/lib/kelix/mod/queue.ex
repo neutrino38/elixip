@@ -37,7 +37,7 @@ defmodule Kelix.Mod.Queue do
   @behaviour Kelix.Module
   require Logger
 
-  alias Kelix.Mod.Queue.{Definition, Member, Server, Store}
+  alias Kelix.Mod.Queue.{Agents, Definition, Member, Server, Store}
 
   @servers Kelix.Mod.Queue.Servers
   @children Kelix.Mod.Queue.Children
@@ -54,14 +54,16 @@ defmodule Kelix.Mod.Queue do
   end
 
   @doc false
-  # The registry and the server processes first, the service after them,
-  # `:rest_for_one`: the service starts the servers, and one that outlived it
-  # would answer for a queue it no longer knows.
+  # The registry and the server processes first, the agents table and the service
+  # after them, `:rest_for_one`: the service starts the servers and feeds the
+  # agents table, and one that outlived them would answer for a queue they no
+  # longer know.
   def start_tree(config) do
     Supervisor.start_link(
       [
         {Registry, keys: :unique, name: @servers},
         {DynamicSupervisor, name: @children, strategy: :one_for_one},
+        {Agents, []},
         %{id: :service, start: {__MODULE__, :start_link, [config]}}
       ],
       strategy: :rest_for_one
@@ -396,11 +398,20 @@ defmodule Kelix.Mod.Queue do
     Logger.info(module: __MODULE__, message: "queue #{name(queue)} #{what}")
   end
 
-  # Bring the server processes in line with a new set of queues: a queue added
-  # or changed is started or told, a queue gone is stopped.
+  # Bring the server processes and the agents table in line with a new set of
+  # queues: a queue added or changed is started or told, a queue gone is stopped,
+  # and the members the queues declare are handed to the agents table.
   defp sync(old, new) do
     gone = Map.keys(old.queues) -- Map.keys(new.queues)
     changed = for {k, q} <- new.queues, Map.get(old.queues, k) != q, do: k
+
+    aors = for {_key, queue} <- new.queues, member <- queue.members, do: member.aor
+
+    case Agents.sync_members(aors) do
+      :ok -> :ok
+      {:error, reason} -> Logger.warning(module: __MODULE__, message: "agents table not synced (#{inspect(reason)})")
+    end
+
 
     for key <- gone,
         pid = Map.get(old.servers, key),
