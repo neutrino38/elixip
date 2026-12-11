@@ -27,12 +27,12 @@
 %global __provides_exclude_from ^%{kelixdir}/.*$
 
 Name:           kelixip
-Version:        1.9.1
+Version:        1.10.0
 # Counts the builds of this Version, and must be bumped for each one that leaves this
 # machine: rpm identifies a package by its NEVRA, so installing over an
 # already-installed one is a no-op — the host keeps the older payload while rpm -q
 # reports the version you expected. Back to 1 when Version changes (CLAUDE.md).
-Release:        2%{?dist}
+Release:        1%{?dist}
 Summary:        kelixip SIP application server
 License:        BSL-1.1
 URL:            https://github.com/neutrino38/elixip
@@ -435,6 +435,12 @@ fi
 %{kelixdir}/modules/Elixir.Kelix.Mod.Captioning*.beam
 
 %changelog
+* Fri Dec 11 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-1
+- ACD (automatic call distribution): the agents table, the distribution of an
+  incoming call to the logged-in agents of its queue, agent login/logout, the
+  acd.exs reference script, and Kelix.Control.subscribe_queues/2 with the
+  {:kelix_queues, ...} events.
+
 * Fri Nov 06 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.9.1-2
 - Debug triggers: journal the next N runs of a script on a domain, within a
   window, optionally filtered on the caller, the callee or the source address
