@@ -164,3 +164,45 @@ case Kelix.Mod.Queue.peer(sip_ctx, "support") do
   {:error, :empty} -> b2bua_reply(req, 480, "Temporarily Unavailable")
 end
 ```
+
+## Annex — the announcement document (`application/queue+xml`)
+
+With `announce > 0`, a waiting caller is told where it stands: a `182 Queued`
+at entry in the queue, then one every `announce` seconds, carrying this
+document as its body (and a human-readable form of the same figures in its
+reason phrase). All durations are whole **seconds**.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<queue xmlns="urn:ives:kelixip:queue:announcement"
+       domain="acd.example.com" slug="support">
+  <position>2</position>
+  <waiting>3</waiting>
+  <wait>47</wait>
+  <estimate>180</estimate>
+</queue>
+```
+
+| Element | Meaning |
+|---|---|
+| `position` | The call's 1-based rank in the waiting list — `1` is served next |
+| `waiting` | How many calls are waiting in the queue, this one included |
+| `wait` | How long this call has been waiting |
+| `estimate` | Average length of the queue's last served calls (sliding window kept by the queue server), `0` when none was served yet |
+
+The matching reason phrase of the `182` is the same figures in plain text,
+e.g. `Queued: position 2 of 3, waited 47s, estimated wait 3min`.
+
+Rules of emission (lot A10 of `docs/design/acd-plan.md`):
+
+- the `182` is sent on the caller's INVITE **as long as no final response was
+  sent** — the reference scripts stay on `183` early media until an agent
+  answers, so the announcement rides the open INVITE transaction, keeps it
+  alive (beside the periodic `180` of the waiting-media form), and never
+  repeats the SDP of the `183`;
+- if the scenario **has answered `200 OK`** (call already picked up, e.g. by
+  an external SVI), no provisional can ride that INVITE any more: the same
+  document is then sent **in-dialog, in an `INFO`** (`Content-Type:
+  application/queue+xml`), every `announce` seconds — no REFER, no new call;
+- the figures come from the queue server and are read by the script through
+  `Kelix.Mod.Queue.announcement/2` (`position`, `waiting`, `wait`, `estimate`).

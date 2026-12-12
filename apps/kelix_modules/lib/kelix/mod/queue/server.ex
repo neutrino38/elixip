@@ -29,18 +29,26 @@ defmodule Kelix.Mod.Queue.Server do
 
   @sweep_ms 500
 
+  # How many of the last served calls the announcement's estimate averages over
+  # (lot A10).
+  @duration_window 20
+
   # state:
   #   key            {domain, slug}
   #   definition     Definition.t()
   #   poll_ms        the {:wait, ms} answered when nobody is available
-  #   waiting        %{call => %{caller: pid, arrived_at: ms, tried: MapSet,
-  #                             retry_until: nil | ms, offered: nil | aor}}
+  #   waiting        %{call => %{caller: pid, callid: binary, arrived_at: ms,
+  #                             tried: MapSet, retry_until: nil | ms,
+  #                             offered: nil | aor, offered_at: nil | ms,
+  #                             abandoned: bool}}
   #   mons           %{monitor_ref => call} of the calling processes watched
   #   last_offered   aor | nil — the round_robin rotation point
   #   last_call_ended  %{aor => ms} — the longest_idle ranking
   #   answered       MapSet of aors that answered a queue call (wrap-up starts
   #                  when their last dialog terminates)
   #   wrapup_until   %{aor => ms}
+  #   call_durations  the last @duration_window served calls' lengths, in ms —
+  #                  the estimate of the announcements (lot A10)
   defstruct key: nil,
             definition: nil,
             poll_ms: 1000,
@@ -49,7 +57,8 @@ defmodule Kelix.Mod.Queue.Server do
             last_offered: nil,
             last_call_ended: %{},
             answered: MapSet.new(),
-            wrapup_until: %{}
+            wrapup_until: %{},
+            call_durations: []
 
   def start_link(opts) when is_list(opts) do
     key = Keyword.fetch!(opts, :key)
@@ -141,6 +150,30 @@ defmodule Kelix.Mod.Queue.Server do
     GenServer.call(via(key), {:attempt_ended, call, outcome})
   end
 
+  @doc """
+  The announcement figures of the call `callid` waiting in the queue `key` (lot
+  A10): its 1-based `position` in the waiting list, how many calls `waiting`,
+  how long it has `wait`ed (seconds), and the `estimate` — the average length
+  of the last served calls, in seconds (`0` when none). `{:error,
+  :not_found}` when the call is not waiting (already served or gone).
+  """
+  @spec announcement({String.t(), String.t()}, String.t()) ::
+          {:ok,
+           %{
+             announce: non_neg_integer,
+             position: pos_integer,
+             waiting: non_neg_integer,
+             wait: non_neg_integer,
+             estimate: non_neg_integer
+           }}
+          | {:error, :not_found}
+  def announcement(key, callid) when is_binary(callid) do
+    case whereis(key) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.call(pid, {:announcement, callid})
+    end
+  end
+
   # ── GenServer ───────────────────────────────────────────────────────────────
 
   @impl GenServer
@@ -177,7 +210,7 @@ defmodule Kelix.Mod.Queue.Server do
     {:reply, reply, state}
   end
 
-  def handle_call({:next_target, call, _req}, {caller, _tag}, state) do
+  def handle_call({:next_target, call, req}, {caller, _tag}, state) do
     before = state.waiting
     now = now_ms()
     state = monitor_caller(state, call, caller)
@@ -187,10 +220,12 @@ defmodule Kelix.Mod.Queue.Server do
         nil ->
           put_in(state.waiting[call], %{
             caller: caller,
+            callid: Map.get(req, :callid),
             arrived_at: now,
             tried: MapSet.new(),
             retry_until: nil,
             offered: nil,
+            offered_at: nil,
             abandoned: false
           })
 
@@ -219,6 +254,42 @@ defmodule Kelix.Mod.Queue.Server do
     new_state = do_attempt_ended(state, call, outcome)
     {:reply, :ok, maybe_notify(state.waiting, new_state)}
   end
+
+  # Lot A10: the announcement figures of one waiting call, by its Call-ID —
+  # the scenario knows the INVITE's Call-ID, the framework's call reference is
+  # internal.
+  def handle_call({:announcement, callid}, _from, state) do
+    now = now_ms()
+    waiting_sorted = Enum.sort_by(state.waiting, fn {_c, w} -> w.arrived_at end)
+
+    case Enum.find_index(waiting_sorted, fn {_c, w} -> w.callid == callid end) do
+      nil ->
+        {:reply, {:error, :not_found}, state}
+
+      idx ->
+        {_call, w} = Enum.at(waiting_sorted, idx)
+
+        {:reply,
+         {:ok,
+          %{
+            announce: state.definition.announce,
+            position: idx + 1,
+            waiting: map_size(state.waiting),
+            wait: div(now - w.arrived_at, 1000),
+            estimate: estimate_seconds(state.call_durations)
+          }}, state}
+    end
+  end
+
+  # The estimate of the announcements: the average length of the last served
+  # calls, in whole seconds — `0` when none was served yet. Pure, so the unit
+  # test does not need a running server.
+  @doc false
+  @spec estimate_seconds([non_neg_integer]) :: non_neg_integer
+  def estimate_seconds([]), do: 0
+
+  def estimate_seconds(durations) when is_list(durations),
+    do: div(Enum.sum(durations), length(durations) * 1000)
 
   @impl GenServer
   def handle_info(:sweep, state) do
@@ -378,6 +449,7 @@ defmodule Kelix.Mod.Queue.Server do
             state =
               state
               |> put_in([Access.key(:waiting), call, Access.key(:offered)], aor)
+              |> put_in([Access.key(:waiting), call, Access.key(:offered_at)], now)
               |> put_in([Access.key(:last_offered)], aor)
 
             {{:ok, rung, [ring_timeout: def.ring_timeout * 1000, aor: peer.aor]}, state}
@@ -451,18 +523,24 @@ defmodule Kelix.Mod.Queue.Server do
 
   defp do_attempt_ended(state, call, {:answered, _uri}) do
     case Map.get(state.waiting, call) do
-      %{offered: aor} when is_binary(aor) ->
+      %{offered: aor, offered_at: offered_at} when is_binary(aor) ->
         :ok = Agents.release(aor, call)
 
         state = drop_call(state, call)
 
-        state = %{
+        # Lot A10: the served call's length feeds the announcements' estimate.
+        durations =
+          case offered_at do
+            nil -> state.call_durations
+            at -> [now_ms() - at | state.call_durations] |> Enum.take(@duration_window)
+          end
+
+        %{
           state
-          | last_call_ended: Map.put(state.last_call_ended, aor, now_ms()),
+          | call_durations: durations,
+            last_call_ended: Map.put(state.last_call_ended, aor, now_ms()),
             answered: MapSet.put(state.answered, aor)
         }
-
-        state
 
       _ ->
         drop_call(state, call)

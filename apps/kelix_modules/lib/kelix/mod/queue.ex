@@ -299,6 +299,43 @@ defmodule Kelix.Mod.Queue do
   defp normalize_name(nil), do: nil
   defp normalize_name(s) when is_binary(s), do: s |> String.trim() |> String.downcase()
 
+  @doc """
+  The announcement figures of the call `callid` waiting in the queue `slug` of
+  the context's (ACD) domain (lot A10 of `docs/design/acd-plan.md`; the document
+  itself is `docs/kelixip/modules/queue.md`, annex): `{:ok, %{position: …,
+  waiting: …, wait: …, estimate: …}}` — position is 1-based, the durations in
+  seconds — or `{:error, :unknown_queue | :not_found}`.
+  """
+  @spec announcement(SIP.Context.t() | map(), String.t(), String.t()) ::
+          {:ok,
+           %{
+             announce: non_neg_integer,
+             position: pos_integer,
+             waiting: non_neg_integer,
+             wait: non_neg_integer,
+             estimate: non_neg_integer
+           }}
+          | {:error, :unknown_queue | :not_found}
+  def announcement(ctx, slug, callid) when is_map(ctx) and is_binary(slug) and is_binary(callid) do
+    domain = normalize_name(Map.get(ctx, :domain))
+    slug = normalize_name(slug)
+    key = {domain, slug}
+
+    cond do
+      not (is_binary(domain) and domain != "" and is_binary(slug) and slug != "") ->
+        {:error, :unknown_queue}
+
+      Server.whereis(key) != nil ->
+        Server.announcement(key, callid)
+
+      queue_declared?(domain, slug) ->
+        {:error, :down}
+
+      true ->
+        {:error, :unknown_queue}
+    end
+  end
+
   defp queue_declared?(domain, slug) do
     case queues(domain) do
       list when is_list(list) -> Enum.any?(list, &(&1.slug == slug))

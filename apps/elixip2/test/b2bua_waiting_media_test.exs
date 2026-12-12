@@ -150,6 +150,10 @@ defmodule SIP.Test.B2bua.WaitingQueue do
     assert answer =~ "v=0"
     assert answer != caller_sdp
 
+    # A 182 with a non-SDP body rides the same INVITE after the 183 (lot A10)
+    assert_receive {:replied, 182, "Queued: position 1", _req, ann_fields}, 5_000
+    assert sdp_body(Keyword.fetch!(ann_fields, :body)) =~ "<position>1</position>"
+
     # 2. The prompt is playing on the inbound leg (loop: true, so no
     #    :player_ended is coming).
     assert_receive {:ms_event, player, :player_started}, 5_000

@@ -1,6 +1,6 @@
 # acd-plan.md — the build order of call queues
 
-**Status: in progress — A1–A9 done, A10–A11 open. Target: 1.10.0. Design in
+**Status: in progress — A1–A10 done, A11 open. Target: 1.10.0. Design in
 [DESIGN-ACD.md](DESIGN-ACD.md). Scope and decisions as of 2026-11-19. One
 point is open (§4); it blocks nothing.**
 
@@ -61,8 +61,9 @@ Each item is the first step of the lot that needs it.
    media connection, a player on it, then a forward that reuses this connection
    and a bridge when the agent answers. No test does that. Lot A8.
 5. **A provisional response with a body that is not SDP.** The announcement
-   is a `182` carrying XML. `reply_invite_with_body/3` exists; not read yet
-   whether it takes a provisional code and a reason phrase. Lot A10.
+   is a `182` carrying XML. Answered in lot A10: `reply_invite_with_body/3`
+   takes any integer code, a reason phrase and an arbitrary body; no SDP is
+   added to a `182`.
 
 ## 3. Lots
 
@@ -255,14 +256,35 @@ and after it publishes `open` — and a pausing activity does not lift it.
 
 ### A10 — announcements
 
-- The estimate: position in the queue and the average length of the last queue
-  calls, kept by the queue server; `Kelix.Mod.Queue` gives it to the script.
-- First, item 5 of §2.
-- `182 Queued` at entry then every `announce` seconds, with the estimate in its
-  reason phrase and in its XML body. It also keeps the INVITE alive (A8).
+**Done.** Item 5 of §2 was already answered by the framework:
+`reply_invite_with_body/3` takes any integer code, a reason phrase and an
+arbitrary body — no SDP is added to a `182`.
+
+- The estimate: the queue server keeps the lengths of the last
+  `@duration_window` (20) served calls (`call_durations`, fed on
+  `{:answered, _}` from `offered_at`) and answers
+  `Server.announcement(key, callid)` with `position` (1-based rank in the
+  waiting list), `waiting`, `wait` and `estimate` (average, whole seconds, `0`
+  when none) — exposed to scripts as `Kelix.Mod.Queue.announcement(ctx, slug,
+  callid)`.
+- `acd-media.exs` sends the `182 Queued` at entry (first parked poll) then every
+  `announce` seconds, with the document of `docs/kelixip/modules/queue.md`'s
+  annex (`application/queue+xml`) as body and the same figures in the reason
+  phrase. The SDP of the earlier `183` is not repeated.
+- **Decided (SVI use case):** the `182` rides the caller's INVITE only while no
+  final was sent — the reference scripts stay on `183` early media until an
+  agent answers, which is how an SVI-then-queue flow is wired. If the scenario
+  HAS answered `200 OK`, no provisional can ride that INVITE any more: the
+  same document is then sent in-dialog in an `INFO`
+  (`application/queue+xml`) every `announce` seconds — no REFER, no new call.
 
 Proves: the `182` at entry and at each period, with the position of the call,
 the reason phrase and the body; the SDP of the earlier `183` is not sent again.
+→ `apps/elixip2/test/reply_182_body_test.exs` (182 + reason + XML body, no SDP),
+`b2bua_waiting_media_test.exs` (182 after the 183 on the same INVITE), and
+`apps/kelix_modules/test/queue_announce_test.exs` (e2e: 182 at entry and every
+`announce` s with the annex's XML, announcements stop when an agent answers,
+`announcement/3` figures, `estimate_seconds/1`).
 
 To check during the lot: that Linphone and Trix accept a `182` whose body is
 not SDP, and that Trix can read it.

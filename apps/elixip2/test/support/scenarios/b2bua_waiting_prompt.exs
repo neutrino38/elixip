@@ -46,6 +46,12 @@ defmodule B2BUA.WaitingPrompt do
             # Answer the caller ourselves, with media: a 183 carrying OUR SDP,
             # not the callee's — the hunt is still free to move on afterwards.
             reply_invite_with_sdp(183, webrtc: :if_offered)
+
+            # A provisional with a non-SDP body on the same INVITE (lot A10):
+            # the 182 announcement. No SDP is repeated.
+            reply_invite_with_body(182, %{contenttype: "application/queue+xml", data: "<queue><position>1</position></queue>"},
+              reason: "Queued: position 1"
+            )
             # The waiting prompt, in a loop, on the inbound leg only.
             media_play(ctx_get(:prompt), leg: :inbound, loop: true)
 

@@ -54,6 +54,46 @@ defmodule Kelix.ACDMedia do
   # caller the call is progressing; these 180s keep the INVITE alive.
   @keepalive_ms 60_000
 
+  # Lot A10: the 182 Queued announcement, at entry then every `announce` seconds
+  # while the call is parked. The document is the annex of
+  # docs/kelixip/modules/queue.md; the reason phrase carries the same figures
+  # in plain text. A macro, not a defp: the verbs read var!(sip_ctx) — and a
+  # macro must be defined before the states that use it.
+  defmacrop announce_if_due() do
+    quote do
+      _ = var!(sip_ctx)
+      now = System.monotonic_time(:millisecond)
+
+      case Kelix.Mod.Queue.announcement(%{domain: ctx_get(:domain)}, appdata_get(:queue_slug), last_uas_req().callid) do
+        {:ok, %{announce: period, position: pos, waiting: nw, wait: wt, estimate: est}}
+        when period > 0 ->
+          # nil = never announced: the first parked poll sends the 182 at
+          # entry. Differences only — monotonic_time is not guaranteed positive.
+          last = appdata_get(:last_announce_at)
+
+          if is_nil(last) or now - last >= period * 1000 do
+            domain = ctx_get(:domain)
+            slug = appdata_get(:queue_slug)
+
+            xml =
+              "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" <>
+                "<queue xmlns=\"urn:ives:kelixip:queue:announcement\" domain=\"#{domain}\" slug=\"#{slug}\">" <>
+                "<position>#{pos}</position><waiting>#{nw}</waiting>" <>
+                "<wait>#{wt}</wait><estimate>#{est}</estimate></queue>"
+
+            reply_invite_with_body(182, %{contenttype: "application/queue+xml", data: xml},
+              reason: "Queued: position #{pos} of #{nw}, waited #{wt}s, about #{div(est, 60)}min"
+            )
+
+            appdata_set(:last_announce_at, now)
+          end
+
+        _ ->
+          :ok
+      end
+    end
+  end
+
   state initial_state do
     goto(wait_invite)
   end
@@ -77,6 +117,7 @@ defmodule Kelix.ACDMedia do
 
             case Kelix.Mod.Queue.peer(sip_ctx, slug) do
               {:ok, peer} ->
+                appdata_set(:queue_slug, slug)
                 b2bua_forward(req, peer, @media)
 
                 if ctx_get(:lasterr) == :ok do
@@ -119,10 +160,13 @@ defmodule Kelix.ACDMedia do
   # the `after` re-armed on the wait or the ring timeout.
   state hunting do
     on_events do
-      # Nobody available: park, keep the caller's INVITE alive with a 180 at
-      # least every @keepalive_ms, and ask again when the queue says.
+      # Nobody available: park, announce the wait as a 182 Queued (lot A10,
+      # `announce` on the queue — at entry, then every `announce` seconds), keep
+      # the INVITE alive with a 180 at least every @keepalive_ms, and ask again
+      # when the queue says.
       {:outbound, {:serial_waiting, ms, _at}} ->
         appdata_set(:wait_ms, ms)
+        announce_if_due()
 
         now = System.monotonic_time(:millisecond)
 
