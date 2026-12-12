@@ -952,6 +952,93 @@ defmodule Kelix.Control.CLITest do
     end
   end
 
+  # A module may declare a command as several words (`member add`): the CLI form is
+  # then `kelictl <module> member add …`, and the split between command name and
+  # arguments is resolved against the declared names, longest match first.
+  describe "multi-word module commands" do
+    defmodule MultiCtl do
+      def describe(), do: %{version: "1.0.0", exports: []}
+
+      def describe_control() do
+        [
+          %{
+            name: "member add",
+            rest: {:post, "/members"},
+            status: 201,
+            rw: :w,
+            args: [
+              %{name: "domain", required: true},
+              %{name: "slug", required: true},
+              %{name: "aor", required: true}
+            ],
+            help: "Add a member"
+          },
+          %{
+            name: "member rm",
+            rest: {:delete, "/members/:aor"},
+            rw: :w,
+            args: [
+              %{name: "domain", required: true},
+              %{name: "slug", required: true},
+              %{name: "aor", required: true}
+            ],
+            help: "Remove a member"
+          },
+          %{
+            name: "show",
+            rest: {:get, "/things/:slug"},
+            rw: :r,
+            args: [%{name: "slug", required: true}],
+            help: "Show one thing"
+          }
+        ]
+      end
+
+      def handle_control(cmd, args), do: {:ok, %{cmd: cmd, args: Map.delete(args, "args")}}
+    end
+
+    setup do
+      Kelix.Test.Fixtures.with_module("multimod", MultiCtl)
+      :ok = Kelix.Control.Registry.register("multimod", MultiCtl.describe_control())
+      on_exit(fn -> Kelix.Control.Registry.deregister("multimod") end)
+    end
+
+    test "the words after the module name split into command name + name=value args" do
+      {0, out} =
+        run([
+          "multimod",
+          "member",
+          "add",
+          "domain=example.com",
+          "slug=support",
+          "aor=alice@example.com"
+        ])
+
+      assert out =~ ~s("member add")
+      assert out =~ "alice@example.com"
+    end
+
+    test "positional args bind after a multi-word command name" do
+      {0, out} = run(["multimod", "member", "rm", "example.com", "support", "alice@example.com"])
+      assert out =~ ~s("member rm")
+      assert out =~ "alice"
+      assert out =~ "example.com"
+    end
+
+    test "a single-word command still resolves at the first word" do
+      {0, out} = run(["multimod", "show", "slug=support"])
+      assert out =~ ~s("show")
+      refute out =~ "member"
+    end
+
+    test "<module> help <cmd> takes a multi-word command name" do
+      {0, out} = run(["multimod", "help", "member", "add"])
+      assert out =~ "member add  [POST /modules/multimod/members]"
+      assert out =~ "Add a member"
+      refute out =~ "member rm"
+    end
+  end
+
   test "module with a bad sub-command prints the module usage, exit 2" do
     {2, out} = run(["module", "frobnicate"])
     assert out =~ "usage: kelictl module list"
@@ -1395,6 +1482,7 @@ defmodule Kelix.Control.CLITest do
 
       Kelix.Test.Fixtures.with_module("registrar", CompRegistrar)
       Kelix.Test.Fixtures.with_module("compmod", Kelix.Control.CLITest.HelpCtl)
+      Kelix.Test.Fixtures.with_module("multimod", Kelix.Control.CLITest.MultiCtl)
 
       :ok =
         Kelix.Control.Registry.register(
@@ -1402,7 +1490,16 @@ defmodule Kelix.Control.CLITest do
           Kelix.Control.CLITest.HelpCtl.describe_control()
         )
 
-      on_exit(fn -> Kelix.Control.Registry.deregister("compmod") end)
+      :ok =
+        Kelix.Control.Registry.register(
+          "multimod",
+          Kelix.Control.CLITest.MultiCtl.describe_control()
+        )
+
+      on_exit(fn ->
+        Kelix.Control.Registry.deregister("compmod")
+        Kelix.Control.Registry.deregister("multimod")
+      end)
 
       %{script: script}
     end
@@ -1471,6 +1568,19 @@ defmodule Kelix.Control.CLITest do
 
       # the value of an argument is the module's vocabulary, not ours to guess
       assert words(["compmod", "conference.create", "layout="]) == []
+    end
+
+    # A command declared as several words completes word by word: the first word
+    # after the module, then the next word of the command, then its arguments.
+    test "a multi-word command completes word by word, then its arguments" do
+      assert words(["multimod", ""]) == ["help", "member", "show"]
+      assert words(["multimod", "mem"]) == ["member"]
+      assert words(["multimod", "member", ""]) == ["add", "rm"]
+      assert words(["multimod", "member", "a"]) == ["add"]
+      assert words(["multimod", "member", "add", ""]) == ["aor=", "domain=", "slug="]
+
+      # an argument already given is not offered twice
+      assert words(["multimod", "member", "add", "domain=x", ""]) == ["aor=", "slug="]
     end
 
     # The shell reads stdout as a word list: there is no way to show it an error, so

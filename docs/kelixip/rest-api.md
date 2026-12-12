@@ -417,7 +417,10 @@ Modules register their commands into `Kelix.Control.Registry` from the same
 declares a **path template** relative to `/modules/<name>`, so it is reachable
 both as a resource (`GET /modules/mcu/conferences/c-3f9a`) and in the flat form
 `<method> /modules/<name>/<cmd>`, for a client that cannot build URLs. Both
-dispatch to the same handler.
+dispatch to the same handler. The flat form takes a single-word command id only:
+a command declared as several words (the queue module's `member add`, typed
+`kelictl queue member add …`) is reached by its path template
+(`POST /modules/queue/queues/:domain/:slug/members`).
 
 Args are merged **path < query < body** (a body that tries to change a path
 parameter is a `400`). The declaration also carries the HTTP concerns the frontal

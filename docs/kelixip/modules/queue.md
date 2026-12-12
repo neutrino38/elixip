@@ -87,13 +87,13 @@ a waiting call or an agent's state. Reached from the control surface as
 
 | Command | REST | What it does |
 |---|---|---|
-| `queue.create domain=<d> slug=<s> …` | `POST /queues` | Declare a queue (201, 409 exists, 400 unknown domain) |
-| `queue.list [domain]` | `GET /queues` | List the queues, optionally of one domain |
-| `queue.show <d> <s>` | `GET /queues/:domain/:slug` | One queue: definition and members (404) |
-| `queue.update <d> <s> …` | `PUT/PATCH /queues/:domain/:slug` | Change a queue; the fields not given are kept |
-| `queue.delete <d> <s>` | `DELETE /queues/:domain/:slug` | Delete a queue |
-| `member.add <d> <s> <aor> [autologin=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists) |
-| `member.rm <d> <s> <aor>` | `DELETE /queues/:domain/:slug/members/:aor` | Remove an agent |
+| `create domain=<d> slug=<s> …` | `POST /queues` | Declare a queue (201, 409 exists, 400 unknown domain) |
+| `list [domain]` | `GET /queues` | List the queues, optionally of one domain |
+| `show <d> <s>` | `GET /queues/:domain/:slug` | One queue: definition and members (404) |
+| `update <d> <s> …` | `PUT/PATCH /queues/:domain/:slug` | Change a queue; the fields not given are kept |
+| `delete <d> <s>` | `DELETE /queues/:domain/:slug` | Delete a queue |
+| `member add <d> <s> <aor> [autologin=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists) |
+| `member rm <d> <s> <aor>` | `DELETE /queues/:domain/:slug/members/:aor` | Remove an agent |
 
 A queue follows its domain: deleting the ACD domain deletes its queues, and
 deleting a users' domain removes its users from every queue.
@@ -152,8 +152,8 @@ name = "acd.example.com"
 ```
 
 ```bash
-kelictl queue queue.create domain=acd.example.com slug=support ring_timeout=20
-kelictl queue member.add acd.example.com support alice@example.com
+kelictl queue create domain=acd.example.com slug=support ring_timeout=20
+kelictl queue member add acd.example.com support alice@example.com
 ```
 
 ```elixir

@@ -84,7 +84,7 @@ defmodule Kelix.Mod.Queue.Server do
   end
 
   @doc """
-  The whole row of the queue — what `queue.show` renders, plus each member's
+  The whole row of the queue — what `show` renders, plus each member's
   live `state` and the `waiting` calls with their `position` and `wait` — the
   row `subscribe_queues/2` pushes to kelescope (lot A7 of `acd-plan.md`).
   """
@@ -530,7 +530,7 @@ defmodule Kelix.Mod.Queue.Server do
 
   # ── the row kelescope reads (lot A7) ────────────────────────────────────────
 
-  # The whole row, as `queue.show` renders it plus the live state of each member
+  # The whole row, as `show` renders it plus the live state of each member
   # and the waiting calls in arrival order with their position and wait. A row is
   # pushed whole, never a diff.
   defp compute_row(state) do

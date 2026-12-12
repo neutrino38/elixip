@@ -75,10 +75,10 @@ defmodule Kelix.Mod.Queue.AgentsEndToEndTest do
     # The queue and its member, declared as an operator would: the service hands
     # the member to the agents table on each change.
     {:ok, _} =
-      Queue.handle_control("queue.create", %{"domain" => @acd_domain, "slug" => "support"})
+      Queue.handle_control("create", %{"domain" => @acd_domain, "slug" => "support"})
 
     {:ok, _} =
-      Queue.handle_control("member.add", %{
+      Queue.handle_control("member add", %{
         "domain" => @acd_domain,
         "slug" => "support",
         "aor" => @bob

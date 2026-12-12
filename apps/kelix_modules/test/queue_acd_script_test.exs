@@ -56,7 +56,7 @@ defmodule Kelix.Mod.Queue.AcdScriptTest do
     Kelix.Test.Fixtures.with_module("queue", Queue)
 
     {:ok, _} =
-      Queue.handle_control("queue.create", %{"domain" => @acd_domain, "slug" => @slug})
+      Queue.handle_control("create", %{"domain" => @acd_domain, "slug" => @slug})
 
     :ok
   end
@@ -121,7 +121,7 @@ defmodule Kelix.Mod.Queue.AcdScriptTest do
     aor = "#{user}@#{@domain}"
 
     {:ok, _} =
-      Queue.handle_control("member.add", %{
+      Queue.handle_control("member add", %{
         "domain" => @acd_domain,
         "slug" => @slug,
         "aor" => aor
@@ -221,7 +221,7 @@ defmodule Kelix.Mod.Queue.AcdScriptTest do
 
   test "with no agent logged in the caller waits, and is served when one logs in" do
     {:ok, _} =
-      Queue.handle_control("queue.update", %{
+      Queue.handle_control("update", %{
         "domain" => @acd_domain,
         "slug" => @slug,
         "join_empty" => "true"
@@ -255,7 +255,7 @@ defmodule Kelix.Mod.Queue.AcdScriptTest do
 
   test "max_wait over: the queue is exhausted and the caller gets a final response" do
     {:ok, _} =
-      Queue.handle_control("queue.update", %{
+      Queue.handle_control("update", %{
         "domain" => @acd_domain,
         "slug" => @slug,
         "join_empty" => "true",

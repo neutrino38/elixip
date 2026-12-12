@@ -108,7 +108,7 @@ defmodule Kelix.Mod.Queue.DistributionTest do
   defp create(slug, extra \\ %{}) do
     {:ok, _} =
       Queue.handle_control(
-        "queue.create",
+        "create",
         Map.merge(%{"domain" => @acd_domain, "slug" => slug}, extra)
       )
   end
@@ -117,7 +117,7 @@ defmodule Kelix.Mod.Queue.DistributionTest do
     {_domain, slug} = key
 
     {:ok, _} =
-      Queue.handle_control("member.add", %{
+      Queue.handle_control("member add", %{
         "domain" => @acd_domain,
         "slug" => slug,
         "aor" => aor(user)

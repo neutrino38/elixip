@@ -82,10 +82,10 @@ defmodule Kelix.RegisterAgentScriptTest do
     # The queue and its two members: alice autologin (register = login), bob
     # the default (login by SUBSCRIBE).
     {:ok, _} =
-      Queue.handle_control("queue.create", %{"domain" => @acd_domain, "slug" => "support"})
+      Queue.handle_control("create", %{"domain" => @acd_domain, "slug" => "support"})
 
     {:ok, _} =
-      Queue.handle_control("member.add", %{
+      Queue.handle_control("member add", %{
         "domain" => @acd_domain,
         "slug" => "support",
         "aor" => "#{@alice}@#{@domain}",
@@ -93,7 +93,7 @@ defmodule Kelix.RegisterAgentScriptTest do
       })
 
     {:ok, _} =
-      Queue.handle_control("member.add", %{
+      Queue.handle_control("member add", %{
         "domain" => @acd_domain,
         "slug" => "support",
         "aor" => "#{@bob}@#{@domain}"

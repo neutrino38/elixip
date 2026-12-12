@@ -28,13 +28,13 @@ defmodule Kelix.Mod.Queue do
 
   ## Control
 
-      kelictl queue queue.create domain=acd.example.com slug=support ring_timeout=20
-      kelictl queue queue.list [domain]
-      kelictl queue queue.show acd.example.com support
-      kelictl queue queue.update acd.example.com support wrapup=10
-      kelictl queue queue.delete acd.example.com support
-      kelictl queue member.add acd.example.com support alice@example.com
-      kelictl queue member.rm acd.example.com support alice@example.com
+      kelictl queue create domain=acd.example.com slug=support ring_timeout=20
+      kelictl queue list [domain]
+      kelictl queue show acd.example.com support
+      kelictl queue update acd.example.com support wrapup=10
+      kelictl queue delete acd.example.com support
+      kelictl queue member add acd.example.com support alice@example.com
+      kelictl queue member rm acd.example.com support alice@example.com
 
   A queue follows its domain: deleting the ACD domain deletes its queues, and
   deleting a users' domain removes its users from every queue — `purge_domain/1`,
@@ -157,7 +157,7 @@ defmodule Kelix.Mod.Queue do
 
     [
       %{
-        name: "queue.create",
+        name: "create",
         rest: {:post, "/queues"},
         status: 201,
         location: @queue_path,
@@ -167,7 +167,7 @@ defmodule Kelix.Mod.Queue do
         help: "Declare a call queue of an ACD domain"
       },
       %{
-        name: "queue.list",
+        name: "list",
         rest: {:get, "/queues"},
         rw: :r,
         args: [%{name: "domain", required: false}],
@@ -175,7 +175,7 @@ defmodule Kelix.Mod.Queue do
         help: "List the queues, optionally of one domain"
       },
       %{
-        name: "queue.show",
+        name: "show",
         rest: {:get, @queue_path},
         errors: %{not_found: 404},
         rw: :r,
@@ -189,7 +189,7 @@ defmodule Kelix.Mod.Queue do
         help: "Show one queue: its definition and its members"
       },
       %{
-        name: "queue.update",
+        name: "update",
         rest: {[:put, :patch], @queue_path},
         errors: %{not_found: 404},
         rw: :w,
@@ -197,7 +197,7 @@ defmodule Kelix.Mod.Queue do
         help: "Change a queue; the fields not given are kept"
       },
       %{
-        name: "queue.delete",
+        name: "delete",
         rest: {:delete, @queue_path},
         errors: %{not_found: 404},
         rw: :w,
@@ -205,7 +205,7 @@ defmodule Kelix.Mod.Queue do
         help: "Delete a queue"
       },
       %{
-        name: "member.add",
+        name: "member add",
         rest: {:post, @queue_path <> "/members"},
         errors: %{not_found: 404, exists: 409, unknown_domain: 400},
         rw: :w,
@@ -222,7 +222,7 @@ defmodule Kelix.Mod.Queue do
         help: "Add a member (agent) to a queue"
       },
       %{
-        name: "member.rm",
+        name: "member rm",
         rest: {:delete, @queue_path <> "/members/:aor"},
         errors: %{not_found: 404},
         rw: :w,
@@ -390,7 +390,7 @@ defmodule Kelix.Mod.Queue do
   @doc """
   Subscribe `pid` to the queues of `domain` as they change — kelescope's live
   queue view, through `Kelix.Control.subscribe_queues/2`. Answers
-  `{:ok, %{owner: pid, queues: rows}}`, one row per queue as `queue.show` renders
+  `{:ok, %{owner: pid, queues: rows}}`, one row per queue as `show` renders
   it plus each member's live `state` and the `waiting` calls with their
   `position` and `wait`; `pid` then receives `{:kelix_queues, domain, {:upsert, row}}`
   (a whole row, never a diff) at each member state change and each call entering
@@ -696,7 +696,7 @@ defmodule Kelix.Mod.Queue do
 
   # ── commands ─────────────────────────────────────────────────────────────────
 
-  defp control("queue.create", args, state) do
+  defp control("create", args, state) do
     with {:ok, queue} <- Definition.build(args),
          :ok <- known_domain(queue.domain),
          :ok <- absent(state, queue) do
@@ -705,16 +705,16 @@ defmodule Kelix.Mod.Queue do
     end
   end
 
-  defp control("queue.list", args, state) do
+  defp control("list", args, state) do
     domain = args["domain"] && String.downcase(args["domain"])
     {:ok, for(queue <- list(state, domain), do: listed(queue))}
   end
 
-  defp control("queue.show", args, state) do
+  defp control("show", args, state) do
     with {:ok, queue} <- fetch(state, args), do: {:ok, Definition.public(queue)}
   end
 
-  defp control("queue.update", args, state) do
+  defp control("update", args, state) do
     with {:ok, current} <- fetch(state, args),
          {:ok, queue} <- Definition.build(Map.drop(args, ["domain", "slug"]), current),
          :ok <- known_domain(queue.domain) do
@@ -723,7 +723,7 @@ defmodule Kelix.Mod.Queue do
     end
   end
 
-  defp control("queue.delete", args, state) do
+  defp control("delete", args, state) do
     with {:ok, queue} <- fetch(state, args) do
       log("deleted", queue)
 
@@ -732,7 +732,7 @@ defmodule Kelix.Mod.Queue do
     end
   end
 
-  defp control("member.add", args, state) do
+  defp control("member add", args, state) do
     with {:ok, queue} <- fetch(state, args),
          {:ok, member} <- Member.parse(args["aor"], args),
          :ok <- known_domain(Member.domain(member)),
@@ -743,7 +743,7 @@ defmodule Kelix.Mod.Queue do
     end
   end
 
-  defp control("member.rm", args, state) do
+  defp control("member rm", args, state) do
     with {:ok, queue} <- fetch(state, args),
          {:ok, member} <- Member.parse(args["aor"]) do
       if Enum.any?(queue.members, &(&1.aor == member.aor)) do

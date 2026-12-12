@@ -130,10 +130,12 @@ of the SIP response.
 
 ## Module administration (kelictl / REST API)
 
-A module may add `kelictl <name> <cmd>` sub-commands and `/modules/<name>/…`
+A module may add `kelictl <name> <cmd…>` sub-commands and `/modules/<name>/…`
 REST endpoints from a single declaration (`describe_control/0`); both frontals
 derive from it — see [administration.md](../administration.md) and
-[rest-api.md](../rest-api.md).
+[rest-api.md](../rest-api.md). A command name may be several words — the `queue`
+module declares `member add` and `member rm`, typed `kelictl queue member add …` —
+and its REST route stays the declared path template.
 
 
 ```console

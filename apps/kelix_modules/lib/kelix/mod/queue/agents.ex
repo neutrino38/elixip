@@ -37,7 +37,7 @@ defmodule Kelix.Mod.Queue.Agents do
   `dialogs` is `%{callid => row}` of the live (non-terminated) dialog rows of the
   AOR. `logged_in` is runtime state set by the login script (lot A5) through
   `login/1`; `wrapup_until` is the wrap-up deadline the queue server (lot A4)
-  poses through `set_wrapup/2`. `state/1` folds the row into what `queue.show`
+  poses through `set_wrapup/2`. `state/1` folds the row into what `show`
   renders: `:absent`, `:paused`, `:on_call`, `:ringing`, `:wrapup`,
   `:logged_out`, `:available`.
   """

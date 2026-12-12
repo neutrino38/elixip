@@ -7,7 +7,7 @@ defmodule Kelix.Mod.Queue.PushTest do
   member state change and each call entering or leaving, and
   `{:kelix_queues, domain, {:remove, slug}}` when a queue is deleted.
 
-  The row is what `queue.show` renders plus each member's live `state` and the
+  The row is what `show` renders plus each member's live `state` and the
   `waiting` calls with their `position` and `wait`.
   """
   use ExUnit.Case, async: false
@@ -42,10 +42,10 @@ defmodule Kelix.Mod.Queue.PushTest do
     Kelix.Test.Fixtures.with_module("queue", Queue)
 
     {:ok, _} =
-      Queue.handle_control("queue.create", %{"domain" => @acd_domain, "slug" => "support"})
+      Queue.handle_control("create", %{"domain" => @acd_domain, "slug" => "support"})
 
     {:ok, _} =
-      Queue.handle_control("member.add", %{
+      Queue.handle_control("member add", %{
         "domain" => @acd_domain,
         "slug" => "support",
         "aor" => @bob
@@ -152,7 +152,7 @@ defmodule Kelix.Mod.Queue.PushTest do
 
   test "a call entering the queue and leaving it pushes the row with the waiting list" do
     {:ok, _} =
-      Queue.handle_control("queue.update", %{
+      Queue.handle_control("update", %{
         "domain" => @acd_domain,
         "slug" => "support",
         "join_empty" => "true"
@@ -179,7 +179,7 @@ defmodule Kelix.Mod.Queue.PushTest do
     {:ok, %{queues: [_]}} = Kelix.Control.subscribe_queues(self(), @acd_domain)
 
     {:ok, _} =
-      Queue.handle_control("queue.delete", %{"domain" => @acd_domain, "slug" => "support"})
+      Queue.handle_control("delete", %{"domain" => @acd_domain, "slug" => "support"})
 
     assert_receive {:kelix_queues, @acd_domain, {:remove, "support"}}, 5_000
   end

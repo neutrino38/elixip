@@ -109,6 +109,7 @@ $ kelictl registration show <TAB>           the served domains
 $ kelictl registration show acme.tld <TAB>  the AORs registered in acme.tld
 $ kelictl mcu <TAB>                         the commands the mcu module declares
 $ kelictl mcu conference.create <TAB>       domain=  name=  layout=  …
+$ kelictl queue member <TAB>                add  rm   (a command may be several words)
 $ kelictl stop <TAB>                        the ids of the scenarios in progress
 $ kelictl debug <TAB>                       the same ids, and list / show / trigger / help
 $ kelictl debug show <TAB>                  the ids that have a diagram kept
@@ -739,7 +740,16 @@ Modules may contribute their own sub-commands, declared once per module
 (`describe_control/0`):
 
 ```
-kelictl <module> <command> [args…]
+kelictl <module> <command…> [args…]
+```
+
+A command name may be **several words**, typed as several words: the CLI resolves
+the split against the names the module declared (longest match first), and every
+word after the command name is an argument.
+
+```
+kelictl queue create domain=acd.example.com slug=support
+kelictl queue member add acd.example.com support alice@example.com
 ```
 
 The positional `args…` are handed to the module's `handle_control/2` as
@@ -808,8 +818,10 @@ $ kelictl mcu help conference.update      # one command, in full
 `*` marks a required argument; the bracketed route is the same command over REST
 (`GET /modules` and `GET /modules/<name>` serve the same declarations as JSON).
 `help` is therefore reserved on a module namespace, and so is
-`<module> help <cmd>` — which narrows the listing to one command, since a whole
-module's surface plus every vocabulary is a screenful.
+`<module> help <cmd…>` — which narrows the listing to one command, since a whole
+module's surface plus every vocabulary is a screenful. The command may be
+several words, exactly as typed on the command line:
+`kelictl queue help member add`.
 
 An argument whose **value** has a vocabulary of its own (a mosaic name, an enum, a
 compact syntax) is printed under the command, indented below its name. That text is
@@ -817,7 +829,8 @@ the module's, declared next to the parser that enforces it: the CLI has no idea 
 a mosaic is, and cannot show one the module would refuse.
 
 A module's whole namespace is its own: `kelictl mcu <cmd>` is the `mcu` module's
-(`kelictl mcu conference.list`), and enabling or disabling a media server is
+(`kelictl mcu conference.list`), `kelictl queue member add …` is the `queue`
+module's, and enabling or disabling a media server is
 `kelictl mediaserver enable|disable <name>` — it acts on a `[mediaserver.pool.*]`
 entry, of which the `mcu` module is only one consumer. `domain`, `mediaserver`
 and `module` are core nouns and never reach a module, so a mistyped sub-command
@@ -825,8 +838,8 @@ prints their usage rather than "unknown module".
 
 Of the shipped modules, [mcu](modules/mcu.md), [auth_db](modules/auth_db.md),
 [presence](modules/presence.md), [mcu_presence](modules/mcu_presence.md),
-[dialog_state](modules/dialog_state.md) and [sip_servers](modules/sip_servers.md)
-contribute commands today;
+[dialog_state](modules/dialog_state.md), [sip_servers](modules/sip_servers.md)
+and [queue](modules/queue.md) contribute commands today;
 [registrar](modules/registrar.md) contributes none — its registrations are a core
 noun, addressed as a sub-resource of their domain. The mechanism is documented in
 [modules/README.md](modules/README.md#module-administration-kelictl--rest-api).

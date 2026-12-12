@@ -103,12 +103,12 @@ defmodule Kelix.SubscribeAgentScriptTest do
     start_supervised!(Queue.child_spec(:queue, %{"queue_file" => path}))
 
     {:ok, _} =
-      Queue.handle_control("queue.create", %{"domain" => @acd_domain, "slug" => "support"})
+      Queue.handle_control("create", %{"domain" => @acd_domain, "slug" => "support"})
 
     # alice: autologin (her login is her REGISTER); bob: the default, login by
     # SUBSCRIBE. carol is provisioned but no member of any queue.
     {:ok, _} =
-      Queue.handle_control("member.add", %{
+      Queue.handle_control("member add", %{
         "domain" => @acd_domain,
         "slug" => "support",
         "aor" => "alice@#{@domain}",
@@ -116,7 +116,7 @@ defmodule Kelix.SubscribeAgentScriptTest do
       })
 
     {:ok, _} =
-      Queue.handle_control("member.add", %{
+      Queue.handle_control("member add", %{
         "domain" => @acd_domain,
         "slug" => "support",
         "aor" => "bob@#{@domain}"

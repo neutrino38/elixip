@@ -131,8 +131,8 @@
 # support@example.com is whoever it is. Callers dial the queues, agents log in
 # by subscribing to them. Needs kelixip-mod-queue (with -registrar, -presence,
 # -dialog_state and -auth_db) and a queue declared on it:
-#   kelictl queue queue.create domain=acd.example.com slug=support
-#   kelictl queue member.add acd.example.com support alice@example.com
+#   kelictl queue create domain=acd.example.com slug=support
+#   kelictl queue member add acd.example.com support alice@example.com
 # An agent declared autologin instead logs in by registering on its own domain
 # (register-agent.exs there) and needs no SUBSCRIBE here.
 #

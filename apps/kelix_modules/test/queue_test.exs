@@ -52,7 +52,7 @@ defmodule Kelix.Mod.QueueTest do
 
   defp control(command, args), do: Queue.handle_control(command, args)
 
-  defp create(args), do: control("queue.create", Map.put_new(args, "domain", @acd_domain))
+  defp create(args), do: control("create", Map.put_new(args, "domain", @acd_domain))
 
   defp support(extra \\ %{}), do: create(Map.merge(%{"slug" => "support"}, extra))
 
@@ -114,7 +114,7 @@ defmodule Kelix.Mod.QueueTest do
       {:ok, _} = support()
 
       assert {:ok, q} =
-               control("queue.update", %{
+               control("update", %{
                  "domain" => @acd_domain,
                  "slug" => "support",
                  "wrapup" => "10"
@@ -124,17 +124,17 @@ defmodule Kelix.Mod.QueueTest do
       assert q.ring_timeout == 15
 
       assert {:error, :not_found} =
-               control("queue.update", %{
+               control("update", %{
                  "domain" => @acd_domain,
                  "slug" => "ghost",
                  "wrapup" => "10"
                })
 
       assert {:ok, %{deleted: true}} =
-               control("queue.delete", %{"domain" => @acd_domain, "slug" => "support"})
+               control("delete", %{"domain" => @acd_domain, "slug" => "support"})
 
       assert {:error, :not_found} =
-               control("queue.show", %{"domain" => @acd_domain, "slug" => "support"})
+               control("show", %{"domain" => @acd_domain, "slug" => "support"})
     end
   end
 
@@ -147,40 +147,40 @@ defmodule Kelix.Mod.QueueTest do
     test "add and remove a member; the member's domain must be served" do
       add = %{"domain" => @acd_domain, "slug" => "support", "aor" => "alice@example.com"}
 
-      assert {:ok, q} = control("member.add", add)
+      assert {:ok, q} = control("member add", add)
       assert [%{aor: "alice@example.com", autopaused: false}] = q.members
 
-      assert {:error, :exists} = control("member.add", add)
-      assert {:error, :unknown_domain} = control("member.add", %{add | "aor" => "alice@nope.com"})
+      assert {:error, :exists} = control("member add", add)
+      assert {:error, :unknown_domain} = control("member add", %{add | "aor" => "alice@nope.com"})
 
-      assert {:error, msg} = control("member.add", %{add | "aor" => "alice"})
+      assert {:error, msg} = control("member add", %{add | "aor" => "alice"})
       assert msg =~ "aor"
 
       assert {:error, :not_found} =
-               control("member.add", %{
+               control("member add", %{
                  "domain" => @acd_domain,
                  "slug" => "ghost",
                  "aor" => "alice@example.com"
                })
 
       rm = %{"domain" => @acd_domain, "slug" => "support", "aor" => "alice@example.com"}
-      assert {:ok, q} = control("member.rm", rm)
+      assert {:ok, q} = control("member rm", rm)
       assert q.members == []
-      assert {:error, :not_found} = control("member.rm", rm)
+      assert {:error, :not_found} = control("member rm", rm)
     end
 
     test "the autologin flag: register = login when true, login by SUBSCRIBE when false (the default)" do
       add = %{"domain" => @acd_domain, "slug" => "support", "aor" => "alice@example.com"}
 
       # no flag: login by SUBSCRIBE
-      assert {:ok, q} = control("member.add", add)
+      assert {:ok, q} = control("member add", add)
       assert [%{aor: "alice@example.com", autologin: false}] = q.members
 
       # kelictl's strings and the API's booleans are read the same
-      assert {:ok, _} = control("queue.create", %{"domain" => @acd_domain, "slug" => "sales"})
+      assert {:ok, _} = control("create", %{"domain" => @acd_domain, "slug" => "sales"})
 
       assert {:ok, q} =
-               control("member.add", %{
+               control("member add", %{
                  "domain" => @acd_domain,
                  "slug" => "sales",
                  "aor" => "alice@example.com",
@@ -190,7 +190,7 @@ defmodule Kelix.Mod.QueueTest do
       assert [%{aor: "alice@example.com", autologin: true}] = q.members
 
       assert {:ok, q} =
-               control("member.add", %{
+               control("member add", %{
                  "domain" => @acd_domain,
                  "slug" => "sales",
                  "aor" => "bob@example.com",
@@ -205,7 +205,7 @@ defmodule Kelix.Mod.QueueTest do
 
       # a value that is not a boolean is refused
       assert {:error, msg} =
-               control("member.add", %{
+               control("member add", %{
                  "domain" => @acd_domain,
                  "slug" => "sales",
                  "aor" => "carol@example.com",
@@ -222,7 +222,7 @@ defmodule Kelix.Mod.QueueTest do
       {:ok, _} = create(%{"slug" => "sales"})
 
       add = fn aor ->
-        control("member.add", %{"domain" => @acd_domain, "slug" => "support", "aor" => aor})
+        control("member add", %{"domain" => @acd_domain, "slug" => "support", "aor" => aor})
       end
 
       {:ok, _} = add.("alice@example.com")
@@ -231,7 +231,7 @@ defmodule Kelix.Mod.QueueTest do
       # the users' domain goes: alice leaves every queue, the queues stay
       assert {:ok, %{queues: 0, members: 1}} = Queue.purge_domain(@domain)
 
-      assert {:ok, q} = control("queue.show", %{"domain" => @acd_domain, "slug" => "support"})
+      assert {:ok, q} = control("show", %{"domain" => @acd_domain, "slug" => "support"})
       assert [%{aor: "bob@other.com"}] = q.members
 
       # the ACD domain goes: its queues go with it
@@ -292,7 +292,7 @@ defmodule Kelix.Mod.QueueTest do
       {:ok, _} = support(%{"ring_timeout" => "20"})
 
       {:ok, _} =
-        control("member.add", %{
+        control("member add", %{
           "domain" => @acd_domain,
           "slug" => "support",
           "aor" => "alice@example.com"
@@ -346,7 +346,7 @@ defmodule Kelix.Mod.QueueTest do
         })
 
       {:ok, _} =
-        control("member.add", %{
+        control("member add", %{
           "domain" => @acd_domain,
           "slug" => "support",
           "aor" => "alice@example.com",
@@ -375,30 +375,53 @@ defmodule Kelix.Mod.QueueTest do
       on_exit(fn -> Kelix.Control.Registry.deregister("queue") end)
     end
 
-    test "queue.list renders a table; queue.show lays the definition and the members out" do
+    test "list renders a table; show lays the definition and the members out" do
       {:ok, _} = support()
 
       {:ok, _} =
-        control("member.add", %{
+        control("member add", %{
           "domain" => @acd_domain,
           "slug" => "support",
           "aor" => "alice@example.com"
         })
 
-      {0, out} = Kelix.Control.CLI.run(["queue", "queue.list"], node())
+      {0, out} = Kelix.Control.CLI.run(["queue", "list"], node())
       [header, row] = String.split(out, "\n")
       assert header =~ ~r/^domain\s+slug\s+strategy\s+members$/
       assert row =~ ~r/acd\.example\.com\s+support\s+longest_idle\s+1$/
 
       {0, out} =
         Kelix.Control.CLI.run(
-          ["queue", "queue.show", "domain=#{@acd_domain}", "slug=support"],
+          ["queue", "show", "domain=#{@acd_domain}", "slug=support"],
           node()
         )
 
       assert out =~ ~r/^Strategy:\s+longest_idle$/m
       assert out =~ ~r/^Ring timeout:\s+15$/m
       assert out =~ "alice@example.com"
+    end
+
+    # The CLI form of a multi-word command: the words after the module name are
+    # split into command name + arguments against the declared names, so
+    # `queue member add …` runs the command declared as "member add".
+    test "member add / member rm typed as several words run the multi-word commands" do
+      {0, _} = Kelix.Control.CLI.run(["queue", "create", "domain=#{@acd_domain}", "slug=support"], node())
+
+      {0, out} =
+        Kelix.Control.CLI.run(
+          ["queue", "member", "add", @acd_domain, "support", "alice@example.com"],
+          node()
+        )
+
+      assert out =~ "alice@example.com"
+
+      {0, out} =
+        Kelix.Control.CLI.run(
+          ["queue", "member", "rm", "domain=#{@acd_domain}", "slug=support", "aor=alice@example.com"],
+          node()
+        )
+
+      refute out =~ "alice@example.com"
     end
   end
 

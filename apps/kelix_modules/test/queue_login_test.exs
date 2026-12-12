@@ -48,11 +48,11 @@ defmodule Kelix.Mod.Queue.LoginTest do
     start_supervised!(Queue.child_spec(:queue, %{"queue_file" => path}))
 
     {:ok, _} =
-      Queue.handle_control("queue.create", %{"domain" => @acd_domain, "slug" => "support"})
+      Queue.handle_control("create", %{"domain" => @acd_domain, "slug" => "support"})
 
     # alice: autologin (register = login); bob: the default, login by SUBSCRIBE
     {:ok, _} =
-      Queue.handle_control("member.add", %{
+      Queue.handle_control("member add", %{
         "domain" => @acd_domain,
         "slug" => "support",
         "aor" => @alice,
@@ -60,7 +60,7 @@ defmodule Kelix.Mod.Queue.LoginTest do
       })
 
     {:ok, _} =
-      Queue.handle_control("member.add", %{
+      Queue.handle_control("member add", %{
         "domain" => @acd_domain,
         "slug" => "support",
         "aor" => @bob
@@ -145,7 +145,7 @@ defmodule Kelix.Mod.Queue.LoginTest do
              end)
 
       assert {:ok, _} =
-               Queue.handle_control("queue.delete", %{
+               Queue.handle_control("delete", %{
                  "domain" => @acd_domain,
                  "slug" => "support"
                })

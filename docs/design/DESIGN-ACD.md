@@ -290,7 +290,7 @@ sees `{:outbound, {:serial_exhausted, at}}` and decides what the caller gets.
 **Wrap-up.** It starts when the last dialog of an agent who answered a queue
 call terminates. It applies to queue calls only.
 
-**Autopause.** It is lifted by `member.unpause`, or when the agent publishes
+**Autopause.** It is lifted by `member unpause`, or when the agent publishes
 `open` with no pausing activity.
 
 ## 5. The script interface
@@ -352,24 +352,24 @@ agent's NOTIFY carries a document: `open` while the queue exists.
 ## 6. Control and observation
 
 ```
-kelictl queue queue.create domain=acd.example.com slug=support ring_timeout=20
-kelictl queue queue.list [domain]
-kelictl queue queue.show acd.example.com support
-kelictl queue queue.update acd.example.com support wrapup=10
-kelictl queue queue.delete acd.example.com support
-kelictl queue member.add acd.example.com support alice@example.com [autologin=true]
-kelictl queue member.rm acd.example.com support alice@example.com
-kelictl queue member.unpause acd.example.com support alice@example.com
+kelictl queue create domain=acd.example.com slug=support ring_timeout=20
+kelictl queue list [domain]
+kelictl queue show acd.example.com support
+kelictl queue update acd.example.com support wrapup=10
+kelictl queue delete acd.example.com support
+kelictl queue member add acd.example.com support alice@example.com [autologin=true]
+kelictl queue member rm acd.example.com support alice@example.com
+kelictl queue member unpause acd.example.com support alice@example.com
 ```
 
 Declared through `describe_control/0`, so the REST API has the same commands.
 
-`queue.show` is whole: the definition, each member with its state (`available`,
+`show` is whole: the definition, each member with its state (`available`,
 `ringing`, `on_call`, `wrapup`, `paused`, `absent`, `logged_out`) and the
 waiting calls with their position and wait.
 
 **Push.** `Kelix.Control.subscribe_queues(pid, domain)` answers the queues of a
-domain as `queue.show` renders them, then pushes
+domain as `show` renders them, then pushes
 `{:kelix_queues, domain, {:upsert, row}}` and
 `{:kelix_queues, domain, {:remove, slug}}`. A row is whole, never a diff.
 

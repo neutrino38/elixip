@@ -282,7 +282,7 @@ defmodule Kelix.Control do
 
   `domain` is matched the way inbound traffic is — name and aliases,
   case-insensitively. Returns the queues as they stand, one row per queue as
-  `queue.show` renders it plus each member's live `state` (`available`,
+  `show` renders it plus each member's live `state` (`available`,
   `ringing`, `on_call`, `wrapup`, `paused`, `absent`, `logged_out`) and the
   `waiting` calls with their `position` and `wait`. `pid` then receives
   `{:kelix_queues, domain, {:upsert, row}}` (`domain` the canonical name) at each

@@ -98,7 +98,7 @@ attempt after the first was refused.
 - A queue lives in an ACD domain. A member is a full AOR on a domain the node
   serves; another one is refused.
 - A queue is deleted with its domain; a member is removed with its own.
-- Control: `queue.create/list/show/update/delete`, `member.add/rm`.
+- Control: `create/list/show/update/delete`, `member add/rm` (CLI: `queue create …`, `queue member add …`).
 
 Proves: a queue survives a module restart with its members; a malformed row is
 skipped and the others load; the REST and kelictl renderings.
@@ -218,10 +218,10 @@ caller who cancels while waiting releases everything on the media server.
 ### A9 — `autopause`
 
 - A queue option, off by default: an agent who lets a call ring out is paused.
-- The flag is the queue's, kept in the state file, lifted by `member.unpause`
+- The flag is the queue's, kept in the state file, lifted by `member unpause`
   or by the agent publishing `open` with no pausing activity.
 
-Proves: the agent is not offered the next call; it is after `member.unpause`,
+Proves: the agent is not offered the next call; it is after `member unpause`,
 and after it publishes `open`.
 
 Blocked by §4, point 1.
@@ -272,6 +272,6 @@ once A7 is merged.
 **1. "Did not answer".** Proposed: the ring timeout only. A `486` or a `603` is
 an answer, and does not pause.
 
-**2. Operator pause.** The design has `member.unpause` only: an agent pauses
+**2. Operator pause.** The design has `member unpause` only: an agent pauses
 itself through presence, and the queue pauses it through `autopause`. An
 operator who wants to pause a member has no command. Proposed: none in 1.10.0.
