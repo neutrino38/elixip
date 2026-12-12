@@ -1,3 +1,13 @@
+kelixip (1.10.0-2) stable; urgency=medium
+
+  * Boot order: modules are started in dependency order (new optional
+    required_modules/0 callback on Kelix.Module), so the queue module — which
+    requires registrar, presence and dialog_state and sorts before "registrar"
+    alphabetically — is no longer skipped at boot with {:missing_module,
+    "registrar"} on a 1.10.0-1 host. kelixip-mod-queue itself was fine.
+
+ -- Emmanuel BUU <emmanuel.buu@ives.fr>  Sat, 12 Dec 2026 19:18:00 +0000
+
 kelixip (1.10.0-1) stable; urgency=medium
 
   * ACD (automatic call distribution): the agents table, the distribution of

@@ -32,7 +32,7 @@ Version:        1.10.0
 # machine: rpm identifies a package by its NEVRA, so installing over an
 # already-installed one is a no-op — the host keeps the older payload while rpm -q
 # reports the version you expected. Back to 1 when Version changes (CLAUDE.md).
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        kelixip SIP application server
 License:        BSL-1.1
 URL:            https://github.com/neutrino38/elixip
@@ -467,6 +467,13 @@ fi
 %config(noreplace) %{_datadir}/%{name}/*-agent.exs
 
 %changelog
+* Sat Dec 12 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-2
+- Boot order: modules are started in dependency order (new optional
+  required_modules/0 callback on Kelix.Module), so the queue module — which
+  requires registrar, presence and dialog_state and sorts before "registrar"
+  alphabetically — is no longer skipped at boot with {:missing_module,
+  "registrar"} on a 1.10.0-1 host. kelixip-mod-queue itself was fine.
+
 * Fri Dec 11 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-1
 - ACD (automatic call distribution): the agents table, the distribution of an
   incoming call to the logged-in agents of its queue, agent login/logout, the
