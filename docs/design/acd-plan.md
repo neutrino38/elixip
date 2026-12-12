@@ -1,8 +1,8 @@
 # acd-plan.md — the build order of call queues
 
-**Status: not started. Target: 1.10.0. Design in
+**Status: in progress — A1–A8 done, A9–A11 open. Target: 1.10.0. Design in
 [DESIGN-ACD.md](DESIGN-ACD.md). Scope and decisions as of 2026-11-19. Two
-points are open (§4); one of them blocks a lot.**
+points are open (§4); one of them blocks a lot (A9).**
 
 ## 1. What exists
 
@@ -205,15 +205,33 @@ call entering or leaving.
 
 ### A8 — waiting media
 
+**Done.** §2 item 4 was already proven by the framework — no framework piece
+was missing: `reply_invite_with_sdp(183, …)` negotiates the inbound leg, and
+`b2bua_forward/3` with `{:mediaserver, …}` reuses that same peer connection
+(`get_sdp_answer/3` reuses the stored handle).
+
 - First a test in `apps/elixip2`, for item 4 of §2: answer `183` with media,
   play a prompt, forward with a provider that waits then names a target, stop
   the prompt and bridge on the agent's `200`. It passes, or names the framework
   piece to build here.
+  → `apps/elixip2/test/b2bua_waiting_media_test.exs`, on the fixture
+  `test/support/scenarios/b2bua_waiting_prompt.exs`.
 - Then the second form of `acd.exs`: `183`, the prompt in a loop, and a
   provisional response at a period under three minutes.
+  → `apps/kelixip/scripts/acd-media.exs` (`Kelix.ACDMedia`): 183 with the media
+  server's SDP, `media_play(prompt, leg: :inbound, loop: true)`, a 180 at
+  least every 60 s while parked, the prompt stopped before the 200 is relayed,
+  and `media_stop(kind: :player)` + `media_cleanup_ressources()` on every exit.
+  It ships with `kelixip-mod-queue`: the `acd*.exs` globs already cover it in
+  `packaging/rpm/kelixip.spec` and `packaging/build-deb.sh`, `%config(noreplace)`.
 
 Proves: the caller hears the prompt until the agent answers, then the agent; a
 caller who cancels while waiting releases everything on the media server.
+→ framework level: player started/stopped, reservation `:abandoned` reported,
+  same media connection reused (`b2bua_waiting_media_test.exs`); end to end on
+  a kelixip node: 183 with OUR SDP, bridge on the agent's 200, CANCEL while
+  parked → 487 and the queue's waiting list empties
+  (`apps/kelix_modules/test/queue_acd_media_script_test.exs`).
 
 ### A9 — `autopause`
 
@@ -244,8 +262,37 @@ not SDP, and that Trix can read it.
 
 - The block made of the states of `acd.exs`; its return contract is what those
   states end on. `acd.exs` is rewritten on it.
+- A second reference script, `queue-with-auth.exs`: `acd.exs` with the
+  `authenticate_caller` state of `direct-call-with-auth.exs` in front of it —
+  `AuthDb.SBB.authenticate()` challenges and decides, the script only maps each
+  outcome (`authenticated` → the queue, `refused`/`timeout`/`cancelled` → the
+  final response the auth block's contract names). The queue is still the
+  Request-URI's user part on the ACD domain, and an unknown queue is still a
+  404 (`{:error, :unknown_queue}` from `Kelix.Mod.Queue.peer/2`), whether or not
+  the caller authenticated.
+- The challenged realm is chosen the way the other reference scripts let a
+  deployment choose it: a `@realm` attribute at the top of the script — `nil`
+  challenges on the served domain (the default), `:from_domain` on the caller's
+  own realm (as `subscribe-agent.exs` does), or an explicit domain string —
+  passed as `AuthDb.SBB.authenticate(realm: @realm)` (as `call-captioning.exs`
+  does with its `@realm`).
+- Packaging: `queue-with-auth.exs` travels with `kelixip-mod-queue`, next to
+  `acd*.exs` and `*-agent.exs`, and is marked `%config(noreplace)` so an edited
+  script survives an upgrade (the packaged one lands as `.rpmnew`): add the
+  `queue*.exs` glob to the mod-queue `%files` in `packaging/rpm/kelixip.spec`
+  (next to the `acd*.exs` line), exclude it from the core in
+  `packaging/build-deb.sh`, add it to the `build_module kelixip-mod-queue`
+  script globs, and list it in the deb module's `DEBIAN/conffiles` — dpkg keeps
+  conffiles on upgrade the way the RPM's `%config(noreplace)` does.
 
 Proves: `acd.exs` passes the tests of A6, A8 and A10 unchanged.
+
+Proves for `queue-with-auth.exs`, end to end on a kelixip node under test (on
+the model of `queue_acd_script_test.exs` and `direct_call_auth_script_test.exs`):
+a challenged caller is queued under the identity the digest proved; a caller
+with no credentials gets the challenge again up to the block's attempts, then
+the instance ends; an unknown queue is a 404 before and after authentication;
+the challenge names the realm the script's `@realm` chose.
 
 ### A12 — documentation and release
 
