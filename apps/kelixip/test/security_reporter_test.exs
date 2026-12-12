@@ -126,4 +126,36 @@ defmodule Kelix.Security.IncidentReporterTest do
     log = capture_log(fn -> Elixip.Security.report(@incident) && settle(IncidentReporter) end)
     assert log =~ @line
   end
+
+  test "a retained incident emits the kelix_security_incident telemetry counter; an ignored one does not" do
+    id = "test-#{System.unique_integer([:positive])}"
+    test = self()
+
+    :telemetry.attach(
+      id,
+      [:kelix, :security, :incident],
+      fn name, measurements, metadata, _ -> send(test, {:event, name, measurements, metadata}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(id) end)
+
+    pid = start(log_file: nil, ignore: [:invalid_packet])
+
+    capture_log(fn ->
+      IncidentReporter.report(pid, %Incident{
+        type: :invalid_packet,
+        src: {192, 0, 2, 5},
+        reason: :garbage
+      })
+
+      IncidentReporter.report(pid, @incident)
+      settle(pid)
+    end)
+
+    assert_receive {:event, [:kelix, :security, :incident], %{count: 1},
+                    %{type: "auth_failure", realm: "example.com"}}
+
+    refute_receive {:event, [:kelix, :security, :incident], _, %{type: "invalid_packet"}}
+  end
 end

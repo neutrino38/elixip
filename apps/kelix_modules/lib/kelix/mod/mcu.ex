@@ -429,7 +429,8 @@ defmodule Kelix.Mod.Mcu do
 
   @doc """
   Emit the point-in-time gauges of §11 (`kelix_mcu_conferences`,
-  `kelix_mcu_participants`, `kelix_mcu_mediaserver_up`).
+  `kelix_mcu_participants` — a histogram, not a per-conference gauge — and
+  `kelix_mcu_mediaserver_up`).
 
   Called on `Kelix.Metrics.Poller`'s tick rather than on a timer of our own: one
   sampling clock for the node, and nothing to stop when metrics are disabled — the
@@ -445,7 +446,9 @@ defmodule Kelix.Mod.Mcu do
     end
 
     for conf <- confs do
-      Emit.mcu_participants(conf.mcu, conf.uid, Conference.count(conf))
+      # the uid is not passed: `kelix_mcu_participants` is a histogram, and a
+      # per-conference label would be unbounded cardinality
+      Emit.mcu_participants(conf.mcu, Conference.count(conf))
     end
 
     :ok

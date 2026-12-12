@@ -390,6 +390,19 @@ Gauges are sampled by **one poller on one tick**: a module exporting
 `poll_metrics/0` is sampled on that tick rather than running its own timer, and a
 module exporting `status/0` contributes a line to `kelictl status`. The core
 names no module in either case — a module exporting neither contributes nothing.
+The tick is `[metrics] interval_ms` (default 15 000 ms).
+
+The `/metrics` answer carries `Content-Type: text/plain; version=0.0.4;
+charset=utf-8`; when the reporter is not running (metrics disabled) the route
+answers `503`, never an empty `200`. Besides the seam counters, the surface exports
+`kelix_build_info{version}` (always `1` — the release lives in the label),
+`kelix_dispatch_duration_seconds` (dispatch entry → decision, by `outcome`),
+`kelix_instance_ended_count{outcome}` (from the instance finalizer's `:child_exit`),
+and `kelix_security_incident_count{type, realm}` — the counter half of the
+fail2ban feed, emitted by `Kelix.Security.IncidentReporter` **after** the
+`[security] ignore` filter, so alerting can read `rate(...[5m])` instead of
+parsing the log file. `kelix_mcu_participants` is a histogram: the conference uid
+is deliberately not a label (unbounded cardinality).
 
 **Security incidents** are the other observable. Anything in the stack that sees
 someone knocking — a transport refusing a packet, the router refusing a domain, the

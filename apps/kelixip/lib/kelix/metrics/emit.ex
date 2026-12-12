@@ -28,6 +28,41 @@ defmodule Kelix.Metrics.Emit do
     })
   end
 
+  @doc """
+  How long one dispatch took (route → decision, quota and spawn included), in
+  native units, by `outcome` (`:accepted` | `:rejected`) — the latency half of the
+  dispatch funnel, next to the counters above.
+  """
+  @spec dispatch_duration(String.t(), atom, atom, integer) :: :ok
+  def dispatch_duration(domain, function, outcome, duration_native) do
+    :telemetry.execute([:kelix, :dispatch, :duration], %{duration: duration_native}, %{
+      domain: domain,
+      function: function,
+      outcome: to_string(outcome)
+    })
+  end
+
+  @doc "A scenario instance ended, by bounded `outcome` (`:succeeded` | `:failed` | `:aborted`)."
+  @spec instance_ended(atom) :: :ok
+  def instance_ended(outcome) do
+    :telemetry.execute([:kelix, :instance, :ended], %{count: 1}, %{outcome: to_string(outcome)})
+  end
+
+  @doc """
+  One security incident **retained** by `Kelix.Security.IncidentReporter` (i.e.
+  after the `[security] ignore` filter), by bounded `type` and `realm` (`"none"`
+  when the incident carries none) — the counter half of the fail2ban feed, so
+  alerting can read `rate(kelix_security_incident_count[5m])` instead of parsing
+  the log file.
+  """
+  @spec security_incident(atom, String.t() | nil) :: :ok
+  def security_incident(type, realm) do
+    :telemetry.execute([:kelix, :security, :incident], %{count: 1}, %{
+      type: to_string(type),
+      realm: realm || "none"
+    })
+  end
+
   @doc "A registrar lifecycle event (`:registered | :unregistered | :expired | :disconnected`)."
   @spec registrar_event(String.t(), atom) :: :ok
   def registrar_event(domain, event) do
@@ -104,13 +139,14 @@ defmodule Kelix.Metrics.Emit do
     :telemetry.execute([:kelix, :poll, :mcu_conferences], %{count: count}, %{mcu: mcu})
   end
 
-  @doc "Gauge sample: participants in one conference."
-  @spec mcu_participants(String.t(), String.t(), non_neg_integer) :: :ok
-  def mcu_participants(mcu, conference, count) do
-    :telemetry.execute([:kelix, :poll, :mcu_participants], %{count: count}, %{
-      mcu: mcu,
-      conference: conference
-    })
+  @doc """
+  One histogram sample: participants in one conference. The conference uid is
+  deliberately NOT in the metadata — it would be an unbounded label; the count
+  alone is what the `kelix.mcu.participants` distribution aggregates.
+  """
+  @spec mcu_participants(String.t(), non_neg_integer) :: :ok
+  def mcu_participants(mcu, count) do
+    :telemetry.execute([:kelix, :poll, :mcu_participants], %{count: count}, %{mcu: mcu})
   end
 
   @doc """

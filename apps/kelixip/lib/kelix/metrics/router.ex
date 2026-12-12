@@ -12,10 +12,20 @@ defmodule Kelix.Metrics.Router do
   plug(:match)
   plug(:dispatch)
 
+  # Content negotiation per the Prometheus exposition format; a scrape while the
+  # reporter is not running (metrics disabled) is a 503, never an empty 200.
   get "/metrics" do
-    conn
-    |> put_resp_content_type("text/plain")
-    |> send_resp(200, Kelix.Metrics.scrape())
+    case Kelix.Metrics.scrape() do
+      {:ok, text} ->
+        conn
+        |> put_resp_content_type("text/plain; version=0.0.4", "utf-8")
+        |> send_resp(200, text)
+
+      :error ->
+        conn
+        |> put_resp_content_type("text/plain", "utf-8")
+        |> send_resp(503, "metrics reporter not running\n")
+    end
   end
 
   get "/health" do

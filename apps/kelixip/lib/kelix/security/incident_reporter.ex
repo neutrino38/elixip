@@ -58,11 +58,15 @@ defmodule Kelix.Security.IncidentReporter do
 
   @impl true
   def handle_cast({:incident, at, incident}, state) do
-    lines =
+    retained =
       [{at, incident} | drain([])]
       |> Enum.reject(fn {_at, i} -> MapSet.member?(state.ignore, i.type) end)
-      |> Enum.map(fn {at, i} -> {at, @prefix <> to_string(i)} end)
 
+    # the counter half of the fail2ban feed: what was retained (after `ignore`),
+    # by bounded type and realm — alerting reads this, the file feeds fail2ban
+    Enum.each(retained, fn {_at, i} -> Kelix.Metrics.Emit.security_incident(i.type, i.realm) end)
+
+    lines = Enum.map(retained, fn {at, i} -> {at, @prefix <> to_string(i)} end)
     Enum.each(lines, fn {_at, text} -> Logger.warning(text) end)
     {:noreply, write(lines, state)}
   end

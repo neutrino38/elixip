@@ -14,6 +14,9 @@ defmodule Kelix.Metrics.Poller do
 
   @default_interval_ms 15_000
 
+  @doc false
+  def default_interval, do: @default_interval_ms
+
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -43,11 +46,23 @@ defmodule Kelix.Metrics.Poller do
   @doc "Take one sample and emit its gauge events (exposed for tests)."
   @spec sample() :: :ok
   def sample() do
+    sample_build_info()
     sample_calls()
     sample_registrations()
     sample_mediaservers()
     sample_modules()
     :ok
+  end
+
+  # build info: always 1, the release lives in the version label. Emitted on every
+  # tick (not once at boot) because the reporter attaches its handlers
+  # asynchronously — a one-shot event fired before that would be aggregated nowhere.
+  defp sample_build_info() do
+    safe(fn ->
+      if vsn = Application.spec(:kelixip, :vsn) do
+        :telemetry.execute([:kelix, :poll, :build_info], %{value: 1}, %{version: to_string(vsn)})
+      end
+    end)
   end
 
   defp schedule(interval), do: Process.send_after(self(), :tick, interval)
