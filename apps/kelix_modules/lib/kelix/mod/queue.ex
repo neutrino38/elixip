@@ -81,12 +81,18 @@ defmodule Kelix.Mod.Queue do
   end
 
   @impl Kelix.Module
+  # Declared so Kelix.ModuleSupervisor starts registrar, presence and dialog_state
+  # BEFORE this module: "queue" sorts before "registrar" alphabetically, and
+  # validating before registrar is registered would skip the module at boot.
+  def required_modules, do: @required_modules
+
+  @impl Kelix.Module
   def validate_config(config) when is_map(config) do
     case Map.keys(config) -- @config_keys do
       [] ->
         with :ok <- queue_file(Map.get(config, "queue_file")),
              :ok <- poll_ms(Map.get(config, "poll_ms")),
-             :ok <- required_modules() do
+             :ok <- check_required_modules() do
           :ok
         end
 
@@ -108,9 +114,9 @@ defmodule Kelix.Mod.Queue do
   # The queue reads the registrar, the composite presence and the dialog feed:
   # without them it cannot decide who may take a call. Without the registry (a
   # bare unit test) there is nothing to check.
-  defp required_modules do
+  defp check_required_modules do
     if Process.whereis(Kelix.ModuleRegistry) do
-      Enum.find_value(@required_modules, :ok, fn name ->
+      Enum.find_value(required_modules(), :ok, fn name ->
         if Kelix.ModuleRegistry.lookup(name), do: nil, else: {:error, {:missing_module, name}}
       end)
     else

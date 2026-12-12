@@ -59,8 +59,53 @@ defmodule Kelix.ModuleSupervisorTest do
     def describe(), do: %{version: "0.1", exports: []}
   end
 
+  # Like Kelix.Mod.Queue: refuses to start unless another module is already
+  # registered — and its block is named "aaa" while the module it needs is named
+  # "zzz", so plain alphabetical order would validate it BEFORE its dependency is
+  # registered. Declares required_modules/0 so the supervisor starts "zzz" first.
+  defmodule NeedsZzz do
+    @behaviour Kelix.Module
+    use Agent
+
+    def start_link(config), do: Agent.start_link(fn -> config end, name: __MODULE__)
+
+    @impl Kelix.Module
+    def child_spec(_name, config),
+      do: %{id: __MODULE__, start: {__MODULE__, :start_link, [config]}}
+
+    @impl Kelix.Module
+    def required_modules, do: ["zzz"]
+
+    @impl Kelix.Module
+    def validate_config(_config) do
+      if ModuleRegistry.lookup("zzz"), do: :ok, else: {:error, {:missing_module, "zzz"}}
+    end
+
+    @impl Kelix.Module
+    def describe(), do: %{version: "0.1", exports: []}
+  end
+
+  defmodule Zzz do
+    @behaviour Kelix.Module
+    use Agent
+
+    def start_link(config), do: Agent.start_link(fn -> config end, name: __MODULE__)
+
+    @impl Kelix.Module
+    def child_spec(_name, config),
+      do: %{id: __MODULE__, start: {__MODULE__, :start_link, [config]}}
+
+    @impl Kelix.Module
+    def validate_config(_config), do: :ok
+
+    @impl Kelix.Module
+    def describe(), do: %{version: "0.1", exports: []}
+  end
+
   @fake "Kelix.ModuleSupervisorTest.Fake"
   @plain "Kelix.ModuleSupervisorTest.Plain"
+  @needs_zzz "Kelix.ModuleSupervisorTest.NeedsZzz"
+  @zzz "Kelix.ModuleSupervisorTest.Zzz"
 
   setup do
     # start from a clean slate in the shared registries
@@ -104,6 +149,26 @@ defmodule Kelix.ModuleSupervisorTest do
       assert Process.whereis(Plain)
       assert ModuleRegistry.lookup("plain").config["max_contacts_per_aor"] == 2
       assert ControlRegistry.commands_for("plain") == []
+    end
+  end
+
+  describe "boot order" do
+    test "a module starts after the modules it requires, even when its name sorts first" do
+      # "aaa" < "zzz" alphabetically: without required_modules-aware ordering, aaa's
+      # validate_config/1 would run before zzz is registered and aaa would be skipped.
+      start_sup(%{"aaa" => %{"module" => @needs_zzz}, "zzz" => %{"module" => @zzz}})
+
+      assert %{module: Zzz} = ModuleRegistry.lookup("zzz")
+      assert %{module: NeedsZzz} = ModuleRegistry.lookup("aaa")
+      assert Process.whereis(Zzz)
+      assert Process.whereis(NeedsZzz)
+    end
+
+    test "a required module that is not configured still fails validation" do
+      start_sup(%{"aaa" => %{"module" => @needs_zzz}})
+
+      assert ModuleRegistry.lookup("aaa") == nil
+      refute Process.whereis(NeedsZzz)
     end
   end
 

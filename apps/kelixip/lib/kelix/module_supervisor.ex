@@ -15,6 +15,13 @@ defmodule Kelix.ModuleSupervisor do
   in `Kelix.ModuleRegistry`, publish its `describe_control/0` into
   `Kelix.Control.Registry`, and start `child_spec/2` under this supervisor.
 
+  **Boot order.** Blocks are prepared alphabetically, except that a module
+  declaring `required_modules/0` is prepared **after** the modules it names: `queue`
+  reads `registrar` yet "queue" sorts before "registrar", so plain alphabetical
+  order would run queue's `validate_config/1` before registrar is registered and
+  skip the module with `{:missing_module, "registrar"}`. Dependencies only reorder
+  configured blocks; an unknown one still fails validation as before.
+
   **Where the code comes from.** No module is compiled into the core release: it is
   function-agnostic (§16.12), and each provided module (`registrar`, `auth_db`)
   ships as its own package dropping `Elixir.Kelix.Mod.<Name>.beam` into
@@ -41,8 +48,9 @@ defmodule Kelix.ModuleSupervisor do
 
     children =
       blocks
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.flat_map(fn {name, config} -> prepare(name, config) end)
+      |> resolve_blocks()
+      |> order_blocks()
+      |> Enum.flat_map(fn {name, config, resolved} -> prepare(name, config, resolved) end)
 
     warn_missing_function_modules()
     Supervisor.init(children, strategy: :one_for_one)
@@ -363,11 +371,59 @@ defmodule Kelix.ModuleSupervisor do
     if Process.whereis(mod), do: Map.get(mod.current(), :modules, %{}), else: %{}
   end
 
-  # ── per-module preparation: resolve → validate → register → child spec ───────
+  # ── per-module preparation: resolve → order → validate → register → child spec ─
+
+  # Resolve every block once, up front: the boot order below needs each module's
+  # declared `required_modules/0`, and resolving twice would double-log a missing
+  # `.beam`. A non-table block is never resolved (resolve_module reads the block).
+  defp resolve_blocks(blocks) do
+    Enum.map(blocks, fn
+      {name, config} when is_map(config) -> {name, config, resolve_module(name, config)}
+      {name, config} -> {name, config, {:skip, "block must be a table"}}
+    end)
+  end
+
+  # Alphabetical order, except a module declaring `required_modules/0` comes after
+  # the configured modules it names (see the moduledoc). Only configured blocks
+  # take part in the ordering; a dependency that is not configured changes nothing
+  # here and is rejected by validation later. A dependency cycle falls back to
+  # alphabetical order rather than wedging the boot.
+  defp order_blocks(resolved_blocks) do
+    names = resolved_blocks |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+
+    deps =
+      Map.new(resolved_blocks, fn {name, _config, resolved} ->
+        {name,
+         case resolved do
+           {:ok, module} ->
+             if function_exported?(module, :required_modules, 0),
+               do: module.required_modules(),
+               else: []
+
+           {:skip, _reason} ->
+             []
+         end}
+      end)
+
+    names
+    |> topo_order(deps, [])
+    |> Enum.map(fn name -> Enum.find(resolved_blocks, &match?({^name, _, _}, &1)) end)
+  end
+
+  defp topo_order([], _deps, acc), do: Enum.reverse(acc)
+
+  defp topo_order(remaining, deps, acc) do
+    next =
+      Enum.find(remaining, fn name ->
+        deps |> Map.get(name, []) |> Enum.filter(&(&1 in remaining)) |> Enum.empty?()
+      end) || hd(remaining)
+
+    topo_order(List.delete(remaining, next), deps, [next | acc])
+  end
 
   # returns a (possibly empty) list of child specs to add under the supervisor
-  defp prepare(name, config) when is_map(config) do
-    with {:ok, module} <- resolve_module(name, config),
+  defp prepare(name, config, resolved) when is_map(config) do
+    with {:ok, module} <- resolved,
          :ok <- validate(module, name, config) do
       register(name, module, config)
       [module.child_spec(String.to_atom(name), config)]
@@ -382,7 +438,7 @@ defmodule Kelix.ModuleSupervisor do
     end
   end
 
-  defp prepare(name, _config) do
+  defp prepare(name, _config, _resolved) do
     Logger.error(
       module: __MODULE__,
       message: "module #{inspect(name)} not started: block must be a table"
