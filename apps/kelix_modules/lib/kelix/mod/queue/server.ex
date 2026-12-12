@@ -306,12 +306,14 @@ defmodule Kelix.Mod.Queue.Server do
   end
 
   # The available agents, in member order: logged in, present, not paused, no
-  # live dialog, not reserved, out of wrap-up.
+  # live dialog, not reserved, out of wrap-up — and not autopaused (lot A9):
+  # the queue's own pause flag excludes the agent until it is lifted.
   defp available_agents(state) do
     def = state.definition
     now = now_ms()
 
     for member <- def.members,
+        not member.autopaused,
         row = Agents.member(member.aor),
         row != nil,
         row.logged_in,
@@ -431,6 +433,22 @@ defmodule Kelix.Mod.Queue.Server do
 
   # ── attempt_ended ───────────────────────────────────────────────────────────
 
+  # Lot A9: an agent who lets a call ring out is paused when the queue asks for
+  # it. §4 point 1, decided: the ring timeout only — a 486 or a 603 is an
+  # answer and does not pause, so {:rejected, _, _} stays on ended_unanswered.
+  # The flag is the queue's, kept in the state file: the service owns the
+  # definition, so it is the one told, and it persists and re-syncs this server.
+  defp do_attempt_ended(state, call, {:no_answer, _uri}) do
+    offered = case Map.get(state.waiting, call), do: (%{offered: aor} -> aor)
+    state = ended_unanswered(state, call)
+
+    if state.definition.autopause and is_binary(offered) do
+      if pid = Process.whereis(Kelix.Mod.Queue), do: send(pid, {:autopause, state.key, offered})
+    end
+
+    state
+  end
+
   defp do_attempt_ended(state, call, {:answered, _uri}) do
     case Map.get(state.waiting, call) do
       %{offered: aor} when is_binary(aor) ->
@@ -452,7 +470,6 @@ defmodule Kelix.Mod.Queue.Server do
   end
 
   defp do_attempt_ended(state, call, {:rejected, _uri, _code}), do: ended_unanswered(state, call)
-  defp do_attempt_ended(state, call, {:no_answer, _uri}), do: ended_unanswered(state, call)
 
   # `:abandoned` while an attempt was in flight (offered set): the caller gave up
   # — release the reservation and the place. `:abandoned` while parked (no
@@ -543,7 +560,8 @@ defmodule Kelix.Mod.Queue.Server do
           aor: m.aor,
           autopaused: m.autopaused,
           autologin: m.autologin,
-          state: Agents.state(m.aor)
+          # an autopaused agent reads as paused, whatever the feeds say (lot A9)
+          state: if(m.autopaused, do: :paused, else: Agents.state(m.aor))
         }
       end
 

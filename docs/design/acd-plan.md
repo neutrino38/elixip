@@ -1,8 +1,8 @@
 # acd-plan.md — the build order of call queues
 
-**Status: in progress — A1–A8 done, A9–A11 open. Target: 1.10.0. Design in
-[DESIGN-ACD.md](DESIGN-ACD.md). Scope and decisions as of 2026-11-19. Two
-points are open (§4); one of them blocks a lot (A9).**
+**Status: in progress — A1–A9 done, A10–A11 open. Target: 1.10.0. Design in
+[DESIGN-ACD.md](DESIGN-ACD.md). Scope and decisions as of 2026-11-19. One
+point is open (§4); it blocks nothing.**
 
 ## 1. What exists
 
@@ -235,14 +235,23 @@ caller who cancels while waiting releases everything on the media server.
 
 ### A9 — `autopause`
 
+**Done.** §4 point 1 is decided as proposed: the ring timeout only.
+
 - A queue option, off by default: an agent who lets a call ring out is paused.
-- The flag is the queue's, kept in the state file, lifted by `member unpause`
-  or by the agent publishing `open` with no pausing activity.
+  `Server` excludes `autopaused` members from `available_agents/1`, and on
+  `{:no_answer, _}` (never `{:rejected, _, code}` — a 486/603 is an answer) with
+  `autopause` on it tells the service `{:autopause, key, aor}`.
+- The flag is the queue's, kept in the state file: the service sets
+  `member.autopaused`, persists and re-syncs the server, which renders the
+  member `:paused` in the row. Lifted by `member unpause`
+  (`kelictl queue member unpause`), or by the agent publishing `open` with no
+  pausing activity — the service subscribes the members' presence panels and
+  lifts the flag on such a push (`lift_autopause/2`, reading the document the
+  same way the agents table does).
 
 Proves: the agent is not offered the next call; it is after `member unpause`,
-and after it publishes `open`.
-
-Blocked by §4, point 1.
+and after it publishes `open` — and a pausing activity does not lift it.
+→ `apps/kelix_modules/test/queue_autopause_test.exs` (5 tests).
 
 ### A10 — announcements
 
@@ -313,11 +322,11 @@ once A7 is merged.
 
 | # | Point | Blocks |
 |---|---|---|
-| 1 | what counts as "did not answer" | A9 |
+| 1 | what counts as "did not answer" | — decided in A9: the ring timeout only |
 | 2 | an operator pausing a member | — |
 
-**1. "Did not answer".** Proposed: the ring timeout only. A `486` or a `603` is
-an answer, and does not pause.
+**1. "Did not answer" — decided (A9):** the ring timeout only. A `486` or a
+`603` is an answer, and does not pause.
 
 **2. Operator pause.** The design has `member unpause` only: an agent pauses
 itself through presence, and the queue pauses it through `autopause`. An

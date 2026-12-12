@@ -228,6 +228,14 @@ defmodule Kelix.Mod.Queue do
         rw: :w,
         args: key_args ++ [%{name: "aor", required: true, help: "user@domain"}],
         help: "Remove a member from a queue"
+      },
+      %{
+        name: "member unpause",
+        rest: {:post, @queue_path <> "/members/:aor/unpause"},
+        errors: %{not_found: 404},
+        rw: :w,
+        args: key_args ++ [%{name: "aor", required: true, help: "user@domain"}],
+        help: "Lift the queue's autopause flag of a member (lot A9)"
       }
     ]
   end
@@ -441,6 +449,9 @@ defmodule Kelix.Mod.Queue do
       servers: %{},
       # monitor of the presence module, for the queues' own reports (lot A5)
       presence_mon: nil,
+      # the members' presence domains this service is subscribed to (lot A9:
+      # an `open` publication with no pausing activity lifts the autopause flag)
+      presence_domains: MapSet.new(),
       # the live-view subscribers (lot A7): pid => %{mon: ref, domains: MapSet}
       subs: %{}
     }
@@ -616,9 +627,11 @@ defmodule Kelix.Mod.Queue do
       match?(%{mon: ^ref}, Map.get(state.subs, pid)) ->
         {:noreply, %{state | subs: Map.delete(state.subs, pid)}}
 
-      # presence restarted: every report went with it — say the queues again
+      # presence restarted: every report AND every panel subscription went with
+      # it — say the queues again, and subscribe the members' domains again
       state.presence_mon == ref ->
-        {:noreply, state |> Map.put(:presence_mon, nil) |> report_presence()}
+        st = %{state | presence_mon: nil, presence_domains: MapSet.new()}
+        {:noreply, st |> ensure_presence_subscriptions() |> report_presence()}
 
       true ->
         {:noreply, state}
@@ -626,13 +639,53 @@ defmodule Kelix.Mod.Queue do
   end
 
   # a member's row changed (login, presence, dialogs): push the row of every
-  # queue it belongs to
+  # queue it belongs to — and lift the queue's autopause flag when the agent
+  # publishes `open` with no pausing activity (lot A9): a live publication ranks
+  # above the flag, so the flag is what goes.
   def handle_info({:agent_changed, aor}, state) do
+    {new_state, lifted?} = lift_autopause(state, aor)
+
+    state =
+      if lifted?,
+        do: state |> sync(new_state) |> persist(),
+        else: state
+
     state.queues
     |> Enum.filter(fn {_key, queue} -> Enum.any?(queue.members, &(&1.aor == aor)) end)
     |> Enum.each(fn {key, _queue} -> push_upsert(state, key) end)
 
     {:noreply, state}
+  end
+
+  # a queue server rang an agent out on a queue with autopause on (lot A9): the
+  # flag is the queue's and lives in the state file, so the service is the one that
+  # sets it, persists it and re-syncs the server (whose distribution then
+  # skips the agent).
+  def handle_info({:autopause, key, aor}, state) do
+    case Map.get(state.queues, key) do
+      %Definition{autopause: true} = queue ->
+        if Enum.any?(queue.members, &(&1.aor == aor and not &1.autopaused)) do
+          members =
+            Enum.map(queue.members, fn
+              %{aor: ^aor} = m -> %{m | autopaused: true}
+              m -> m
+            end)
+
+          new_state = put(state, %Definition{queue | members: members})
+
+          Logger.info(
+            module: __MODULE__,
+            message: "queue #{name(queue)}: #{aor} autopaused (let a call ring out)"
+          )
+
+          {:noreply, state |> sync(new_state) |> persist()}
+        else
+          {:noreply, state}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
   end
 
   # a queue's waiting calls changed (a call entered or left): push its row
@@ -641,10 +694,54 @@ defmodule Kelix.Mod.Queue do
     {:noreply, state}
   end
 
+  # Lot A9: a presentity of a members' domain was pushed. A re-publication that
+  # changes nothing does not reach the agents table's notification, so the
+  # service reads the panel itself: an autopaused member who is `open` with no
+  # pausing activity gets its flag lifted.
+  def handle_info({:kelix_presence, domain, {:upsert, row}}, state) do
+    aor = Agents.normalize("#{row.aor}@#{domain}")
+    {new_state, lifted?} = lift_autopause(state, aor)
+
+    if lifted? do
+      {:noreply, state |> sync(new_state) |> persist()}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:kelix_presence, _domain, {:remove, _user}}, state), do: {:noreply, state}
+
   # presence not up yet, or a report refused: try again shortly
   def handle_info(:report_presence, state), do: {:noreply, report_presence(state)}
 
   def handle_info(_msg, state), do: {:noreply, state}
+
+  # Lot A9, the other lifting: the agent published `open` with no pausing
+  # activity — read from the presence panel with the same two readings of the
+  # document the agents table uses (`available?/1`, `pause?/1`). Returns the
+  # state with the flags lifted, and whether anything was lifted.
+  defp lift_autopause(state, aor) do
+    with [user, domain] <- String.split(aor, "@"),
+         %SIP.Presence.Doc{} = doc <- Presence.state_of(domain, {user, "presence"}),
+         true <- SIP.Presence.Doc.available?(doc),
+         false <- SIP.Presence.Doc.pause?(doc) do
+      Enum.reduce(state.queues, {state, false}, fn {_key, queue}, {st, lifted?} ->
+        if Enum.any?(queue.members, &(&1.aor == aor and &1.autopaused)) do
+          members =
+            Enum.map(queue.members, fn
+              %{aor: ^aor} = m -> %{m | autopaused: false}
+              m -> m
+            end)
+
+          {put(st, %Definition{queue | members: members}), true}
+        else
+          {st, lifted?}
+        end
+      end)
+    else
+      _ -> {state, false}
+    end
+  end
 
   defp ensure_presence_mon(%{presence_mon: nil} = state) do
     case Process.whereis(Presence) do
@@ -752,6 +849,32 @@ defmodule Kelix.Mod.Queue do
         Logger.info(
           module: __MODULE__,
           message: "member #{member.aor} removed from #{name(queue)}"
+        )
+
+        {:ok, Definition.public(queue), put(state, queue)}
+      else
+        {:error, :not_found}
+      end
+    end
+  end
+
+  # Lot A9: lift the queue's own pause flag of one member, kept in the state
+  # file. The agent is offered calls again from the next poll.
+  defp control("member unpause", args, state) do
+    with {:ok, queue} <- fetch(state, args),
+         {:ok, member} <- Member.parse(args["aor"]) do
+      if Enum.any?(queue.members, &(&1.aor == member.aor and &1.autopaused)) do
+        members =
+          Enum.map(queue.members, fn
+            %{aor: aor} = m when aor == member.aor -> %{m | autopaused: false}
+            m -> m
+          end)
+
+        queue = %Definition{queue | members: members}
+
+        Logger.info(
+          module: __MODULE__,
+          message: "member #{member.aor} unpaused in #{name(queue)}"
         )
 
         {:ok, Definition.public(queue), put(state, queue)}
@@ -877,7 +1000,27 @@ defmodule Kelix.Mod.Queue do
     # theirs, the living ones say open — again, so a presence that came up
     # after this module hears them too.
     Enum.each(gone, &report_queue(&1, nil))
+    new = ensure_presence_subscriptions(new)
     report_presence(new)
+  end
+
+  # Subscribe the panel of every domain a member lives on (lot A9): the push is
+  # what tells this service an autopaused agent published `open` again.
+  defp ensure_presence_subscriptions(state) do
+    wanted =
+      (for {_key, queue} <- state.queues,
+           member <- queue.members,
+           domain = String.downcase(Kelix.Domains.nominal(Member.domain(member))),
+           do: domain)
+      |> Enum.uniq()
+      |> MapSet.new()
+
+    Enum.reduce(MapSet.difference(wanted, state.presence_domains), state, fn domain, st ->
+      case Presence.subscribe_presentities(domain, self()) do
+        {:ok, _rows} -> %{st | presence_domains: MapSet.put(st.presence_domains, domain)}
+        {:error, _reason} -> st
+      end
+    end)
   end
 
   # ── the live-view push (lot A7) ─────────────────────────────────────────────
