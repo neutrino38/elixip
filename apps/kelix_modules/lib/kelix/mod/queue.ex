@@ -48,6 +48,21 @@ defmodule Kelix.Mod.Queue do
   alias Kelix.Mod.Presence
   alias Kelix.Mod.Queue.{Agents, Definition, Member, Server, Store}
 
+  @doc """
+  Take the module's blocks into a scenario: `use Kelix.Mod.Queue` aliases the
+  module (so `Queue.SBB.queue()` reads as which module provides the verb) and
+  requires the SBB face, and teaches the scenario that `:queue` is a block
+  namespace, so `on_events` classifies the block's returns as scenario events.
+  """
+  defmacro __using__(_opts) do
+    SIP.Scenario.register_namespace(__CALLER__.module, :queue)
+
+    quote do
+      alias Kelix.Mod.Queue
+      require Kelix.Mod.Queue.SBB
+    end
+  end
+
   @servers Kelix.Mod.Queue.Servers
   @children Kelix.Mod.Queue.Children
 

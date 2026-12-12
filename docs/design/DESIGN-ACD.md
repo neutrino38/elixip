@@ -427,9 +427,16 @@ what is missing.
 
 ## 9. The block
 
-`Queue.SBB.queue()` makes a queue one line of a script. It is written once
-`acd.exs` exists in both of its forms: the block is that script's states, and
-its return contract is what they end on.
+`Queue.SBB.queue()` makes a queue one line of a script:
+`Kelix.Mod.Queue.SBB.Queue` (lot A11) is the states of `acd.exs` from the
+forward to the agent's ACK — the queue lookup and forward, the hunt, the
+cancelling, the ACK — and its return contract (`{:queue, :connected | :exhausted
+| :unknown_queue | :empty | :unavailable | :cancelled | :caller_hung_up |
+:caller_gone | :failed, …}`) is what those states end on; the outcomes that end
+the call are answered by the block itself (404/480/503/500). `acd.exs` is
+rewritten on it; `queue-with-auth.exs` adds `AuthDb.SBB.authenticate(realm:
+@realm)` in front, `@realm` choosing the challenged domain (nil: the served
+domain, `:from_domain`: the caller's own, or an explicit domain).
 
 ## 10. Configuration
 

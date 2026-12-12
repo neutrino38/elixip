@@ -153,7 +153,7 @@ ln -s ../lib/kelixip/bin/kelixip "$root/usr/sbin/kelixip"
 # (every verb they call is its own), so build_module ships them instead.
 install -d -m 0755 "$root/usr/share/kelixip"
 for exs in "$stage"/scripts/*.exs; do
-  case ${exs##*/} in mcu*.exs | presence-*.exs | registrar-presence.exs | *-chat.exs | acd*.exs | *-agent.exs) continue ;; esac
+  case ${exs##*/} in mcu*.exs | presence-*.exs | registrar-presence.exs | *-chat.exs | acd*.exs | *-agent.exs | queue*.exs) continue ;; esac
   install -m 0644 "$exs" "$root/usr/share/kelixip/"
 done
 
@@ -255,6 +255,15 @@ build_module() {
     for g in $script_glob; do
       install -m 0644 "$stage"/scripts/$g "$mroot/usr/share/kelixip/"
     done
+    # dpkg keeps conffiles on upgrade, the way the .spec's %config(noreplace)
+    # does for the RPM: an edited reference script survives, the packaged one
+    # lands next to it as .dpkg-dist.
+    install -d -m 0755 "$mroot/DEBIAN"
+    for g in $script_glob; do
+      for f in "$stage"/scripts/$g; do
+        echo "/usr/share/kelixip/${f##*/}"
+      done
+    done > "$mroot/DEBIAN/conffiles"
   fi
   # The DDL of a module that owns a schema, for the operator to run (the .spec's
   # %files mod-silo): the module checks the schema, it never creates it.
@@ -288,7 +297,7 @@ build_module kelixip-mod-sip-servers 'Elixir.Kelix.Mod.SipServers*.beam' \
 build_module kelixip-mod-captioning 'Elixir.Kelix.Mod.Captioning*.beam' \
   "$DEBDIR/control-mod-captioning.in" 'captioning.md'
 build_module kelixip-mod-queue 'Elixir.Kelix.Mod.Queue*.beam' \
-  "$DEBDIR/control-mod-queue.in" 'queue.md' 'acd*.exs *-agent.exs'
+  "$DEBDIR/control-mod-queue.in" 'queue.md' 'acd*.exs *-agent.exs queue*.exs'
 
 echo "==> packages in packaging/dist:"
 ls -1 "$DIST"/*.deb

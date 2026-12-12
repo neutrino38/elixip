@@ -58,6 +58,39 @@ The peer to forward a call to, to hunt in the queue `slug` of the context's
 `fork: :serial` and `notify_progress: true`. `{:error, :unknown_queue}` when no
 such queue exists, `{:error, :empty}` when no agent is logged in.
 
+### `Queue.SBB.queue/1` (block) and `announcement/3`
+
+```elixir
+use Kelix.Mod.Queue   # in the script: aliases Queue, requires Queue.SBB
+
+state placing do
+  Queue.SBB.queue()        # slug defaults to the Request-URI's user part
+
+  on_events do
+    {:queue, :connected, _} -> goto(connected, "an agent took the call")
+    {:queue, :exhausted, _} -> scenario_success("no agent took the call")
+    {:queue, :unknown_queue, %{slug: slug}} -> scenario_failure("no such queue")
+    ...
+  end
+end
+```
+
+The whole hunt as one verb (lot A11): the block forwards to the queue, walks
+the hunt the queue drives, answers the caller itself on the outcomes that end the
+call (404/480/503/500), and returns `{:queue, :connected | :exhausted |
+:unknown_queue | :empty | :unavailable | :cancelled | :caller_hung_up |
+:caller_gone | :failed, …}`. The reference scripts are `acd.exs` (ringback),
+`acd-media.exs` (183 + prompt + `182` announcements) and
+`queue-with-auth.exs` (digest first, `@realm` choosing the challenged domain).
+
+```elixir
+announcement(sip_ctx, slug, callid) ::
+  {:ok, %{announce: _, position: _, waiting: _, wait: _, estimate: _}} | {:error, _}
+```
+
+The figures of the announcement document (annex below), read by the script
+that sends the `182 Queued`.
+
 ### `agent_login/2,3` and `agent_logout/2,3`
 
 ```elixir

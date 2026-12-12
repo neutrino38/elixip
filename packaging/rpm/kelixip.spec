@@ -465,6 +465,7 @@ fi
 # load without the module, so they travel with it, as the mcu scripts do.
 %config(noreplace) %{_datadir}/%{name}/acd*.exs
 %config(noreplace) %{_datadir}/%{name}/*-agent.exs
+%config(noreplace) %{_datadir}/%{name}/queue*.exs
 
 %changelog
 * Sat Dec 12 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-4

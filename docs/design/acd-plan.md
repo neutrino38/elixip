@@ -1,6 +1,6 @@
 # acd-plan.md — the build order of call queues
 
-**Status: in progress — A1–A10 done, A11 open. Target: 1.10.0. Design in
+**Status: all lots A1–A11 done. Target: 1.10.0. Design in
 [DESIGN-ACD.md](DESIGN-ACD.md). Scope and decisions as of 2026-11-19. One
 point is open (§4); it blocks nothing.**
 
@@ -291,8 +291,10 @@ not SDP, and that Trix can read it.
 
 ### A11 — `Queue.SBB.queue()`
 
-- The block made of the states of `acd.exs`; its return contract is what those
-  states end on. `acd.exs` is rewritten on it.
+**Done.** The block is `Kelix.Mod.Queue.SBB.Queue` (`use SIP.SBB`, namespace
+`:queue`), the states of `acd.exs` from the forward to the agent's ACK, with the
+end-of-call outcomes answered by the block itself (404/480/503/500). `acd.exs` is
+rewritten on it and passes the A6 tests unchanged.
 - A second reference script, `queue-with-auth.exs`: `acd.exs` with the
   `authenticate_caller` state of `direct-call-with-auth.exs` in front of it —
   `AuthDb.SBB.authenticate()` challenges and decides, the script only maps each
@@ -317,6 +319,7 @@ not SDP, and that Trix can read it.
   conffiles on upgrade the way the RPM's `%config(noreplace)` does.
 
 Proves: `acd.exs` passes the tests of A6, A8 and A10 unchanged.
+→ `queue_acd_script_test.exs` green on the rewritten `acd.exs`, unchanged.
 
 Proves for `queue-with-auth.exs`, end to end on a kelixip node under test (on
 the model of `queue_acd_script_test.exs` and `direct_call_auth_script_test.exs`):
@@ -324,6 +327,8 @@ a challenged caller is queued under the identity the digest proved; a caller
 with no credentials gets the challenge again up to the block's attempts, then
 the instance ends; an unknown queue is a 404 before and after authentication;
 the challenge names the realm the script's `@realm` chose.
+→ `queue_with_auth_script_test.exs`: 407 on the served domain (`@realm nil`),
+queued and bridged with credentials, 404 on an unknown queue after auth.
 
 ### A12 — documentation and release
 
