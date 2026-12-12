@@ -8,6 +8,9 @@ draft were answered in review on 2026-11-04 and are recorded as decisions in
 §6 — the headline: **presence and chat become a convergent SIP/XMPP server,
 not a second, XMPP-only server.**
 
+**Update (2026-12-12): s2s federation is now a designed phase (X11, §4), with
+named open federations as test targets. It stays after v1.**
+
 The as-built reference for everything kelixip already does is
 [DESIGN-KELIXIP.md](DESIGN-KELIXIP.md); the SIP stack it sits next to is
 [DESIGN-SIPSTACK.md](DESIGN-SIPSTACK.md). XMPP does not replace any of it —
@@ -37,7 +40,7 @@ roster store.
 
 | Out of v1 | Where it re-enters |
 |---|---|
-| server-to-server federation (port 5269, dialback / SASL EXTERNAL, SRV `_xmpp-server`) | **decided 2026-11-04: no s2s in v1** (§6); needs an outbound transport + selector, the XMPP analog of `SIP.Transport.Selector`; phase X11 |
+| server-to-server federation (port 5269, SASL EXTERNAL / dialback, SRV `_xmpp-server`) | **no s2s in v1** (§6 decision 1) — but now **designed as phase X11** (§4, added 2026-12-12): outbound transport + selector, the XMPP analog of `SIP.Transport.Selector`; open test federations listed in X11 |
 | Jingle (XEP-0166/0167) — XMPP call signaling | the MCU module is SIP-framed today; a Jingle↔SIP bridge is its own design |
 | an FSL host for XMPP scenarios (`Xmpp.FSL.Host`, XMPP verbs in `SIP.Scenario`-style facades) | FSL is SIP-bound via `SIP.FSL.Host`; v1 dispatches to modules directly, scripts come later (X12) |
 | MUC (XEP-0045) as an XMPP-native room | the `mcu` module owns conferencing; XMPP MUC is a mapping question, not a new mixer |
@@ -294,10 +297,67 @@ canned peers (`Passive`, `Chatty`, `AuthFailing`…) and a probe, cloning the
 `SIP.Test.*` trio, so every phase above is testable without a node. The XML
 parser gets its own adversarial suite (X1).
 
-### X11 — later phases (recorded, not designed here)
+### X11 — s2s federation (designed 2026-12-12; built after v1)
 
-s2s federation (5269 + SRV + dialback or SASL EXTERNAL; needs the outbound
-selector and a trust model), Jingle↔SIP bridging into the MCU, MUC,
+Goal: kelixip joins the **open XMPP federation** as a server — inbound and
+outbound s2s on 5269 — so `user@kelixip-domain` exchanges stanzas with
+`user@any-federated-domain`.
+
+- `Xmpp.Transport.S2S` + `S2SListener` on 5269 (STARTTLS mandatory, per-domain
+  cert, exactly like the c2s listeners), plus the outbound
+  `Xmpp.Transport.Selector`: SRV lookup `_xmpp-server._tcp.<domain>` → A/AAAA
+  fallback on 5269, one pooled connection per remote domain, reusing the
+  `SIP.Transport.Selector` shape.
+- `Xmpp.Stream` gains an `s2s` role (`from` = local domain, `to` = remote
+  domain); the router gains the federation path — bare-JID routing across
+  domains, `host-unknown` / `remote-server-not-found` stream errors per
+  RFC 6120.
+- Auth model (locked in §6 decision 6): **SASL EXTERNAL with a CA-issued
+  certificate whose SAN matches the XMPP domain (XEP-0178 / RFC 6125), DANE
+  optional; dialback (XEP-0220) implemented but disabled by default**, enabled
+  per remote domain only for legacy interop.
+- Config: `[[listen]] proto = "xmpp-s2s"` port 5269 (cert required, like
+  `xmpps`); `[[domain.xmpp]] federation = true` per domain — **default false**,
+  a domain federates only when asked.
+- DNS is a deployment requirement: `_xmpp-server._tcp.<domain>` SRV must
+  exist for outbound, and for others to dial in. It cannot be faked with
+  `/etc/hosts` (dialback is DNS-based) — lab tests need one real domain (a cheap
+  one + Let's Encrypt + an SRV record is enough).
+- Security / observability: per-remote-domain stream caps and rate limit,
+  incidents through `Elixip.Security.report/1` with `proto: "xmpp-s2s"`,
+  `xmpp_s2s_connections` metric, s2s rows in `kelictl status`.
+
+**Open federations to test against.** The public XMPP federation is open by
+default — the opposite of Tchap: any server advertising federation on
+[list.jabber.at](https://list.jabber.at/) or
+[providers.xmpp.net](https://providers.xmpp.net/) will accept s2s. Named targets:
+
+| Target | Why |
+|---|---|
+| `jabber.org` (the XSF's own server) | reference server, SASL EXTERNAL + DANE-friendly |
+| `conversations.im` | modern server, also runs the compliance tester below |
+| `disroot.org` | community server, federation on |
+| `chapril.org` (`xmpp.chapril.org`, public MUC `chapril@muc.chapril.org`) | **French** (April) — the natural first target for a French deployment |
+| any `s2s: yes` server from list.jabber.at | breadth |
+
+Tooling: [connect.xmpp.net](https://connect.xmpp.net/) (c2s/s2s/cert checks on
+a domain), [xmpp.net](https://xmpp.net/) IM Observatory,
+[compliance.conversations.im](https://compliance.conversations.im/add/),
+[xepscore.org](https://xepscore.org); manual probe
+`openssl s_client -connect <target>:5269 -starttls xmpp`.
+
+*Proves itself:* with a test domain + SRV + cert, (a) an outbound XEP-0199
+ping and a `<message>` to `someone@jabber.org` are delivered, (b) an inbound
+message from a remote account reaches a local XMPP resource through the
+convergent Silo (X7), (c) negative tests: a remote with a non-matching cert gets
+its stream closed `not-authorized` (dialback disabled), an unknown remote
+domain yields `host-unknown`, and the same probes pass against `chapril.org`
+and `conversations.im`; finally `connect.xmpp.net` shows s2s green on the
+kelixip domain.
+
+### X12 — later phases (recorded, not designed here)
+
+Jingle↔SIP bridging into the MCU, MUC (XEP-0045) as an XMPP-native room,
 XEP-0198 resume, an `Xmpp.FSL.Host` so scenarios can script XMPP flows the way
 they script SIP.
 
@@ -326,13 +386,17 @@ they script SIP.
    table is as unacceptable as a half-applied SIP one.
 10. **Auth is the module's business, the mechanism is the library's** —
     `Xmpp.SASL` never sees a password row; `auth_db` never sees a SCRAM proof.
+11. **Dialback is off by default**: SASL EXTERNAL with a domain-matching CA
+    certificate is the only default s2s auth; dialback is a per-remote-domain
+    exception (X11, decision 6).**
 
 ## 6. Decisions (answered in review, 2026-11-04)
 
 The open questions of the first draft, with the answers now locked in:
 
-1. **No s2s federation in v1.** It doubles the auth surface (dialback has
-   none) and needs the outbound selector; it stays phase X11.
+1. **No s2s federation in v1** — it doubles the auth surface and needs the
+   outbound selector. Designed as phase X11 (§4, added 2026-12-12); the
+   trust model is decision 6 below.
 2. **Convergent server, yes, from day one.** The presence server and the
    Silo are modified to serve SIP and XMPP over one store keyed by the bare
    JID = the AOR (X7). XMPP is a front, not a fork.
@@ -346,3 +410,9 @@ The open questions of the first draft, with the answers now locked in:
    protocol.** The presence server becomes convergent (decision 2), so
    presence and chat stay in the `presence`/`silo` modules; the `xmpp`
    module owns only what is XMPP-specific: sessions and roster (X8).
+6. **Federation trust model (2026-12-12): SASL EXTERNAL with a CA-issued
+   certificate whose SAN matches the XMPP domain (XEP-0178, RFC 6125), DANE
+   optional; dialback (XEP-0220) is implemented but disabled by default**,
+   enabled per remote domain only for legacy interop. Port 5269 binds only in
+   X11, and federation is opt-in per domain (`[[domain.xmpp]] federation =
+   true`).

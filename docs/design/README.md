@@ -43,6 +43,7 @@ The user-facing counterparts live at the repository root —
 | [chat-basic-plan.md](chat-basic-plan.md) | the build order of basic chat: the `chat` function, the page relay, the Silo, phase by phase |
 | [DESIGN-CHAT-MEDIA.md](DESIGN-CHAT-MEDIA.md) | chat attachments: the RCS `fthttp` contract Linphone speaks, the file store behind Apache, the web client |
 | [chat-media-plan.md](chat-media-plan.md) | its build order: the PHP reference server first, Trix, then the Elixir store |
+| [matrix-high-level-plan.md](matrix-high-level-plan.md) | Matrix interop via an HTTPS/JSON client in Trix (Tchap target): chat over the Client-Server API, calls as WebRTC to the MatrixRTC SFU — high level only, the detailed server-side track is [XMPP.md](XMPP.md) |
 
 ## Designed elsewhere
 
