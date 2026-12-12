@@ -32,7 +32,7 @@ Version:        1.10.0
 # machine: rpm identifies a package by its NEVRA, so installing over an
 # already-installed one is a no-op — the host keeps the older payload while rpm -q
 # reports the version you expected. Back to 1 when Version changes (CLAUDE.md).
-Release:        3%{?dist}
+Release:        4%{?dist}
 Summary:        kelixip SIP application server
 License:        BSL-1.1
 URL:            https://github.com/neutrino38/elixip
@@ -467,6 +467,13 @@ fi
 %config(noreplace) %{_datadir}/%{name}/*-agent.exs
 
 %changelog
+* Sat Dec 12 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-4
+- Security: mint 1.11.0 -> 1.12.0, clearing six advisories against 1.11.0:
+  EEF-CVE-2026-134902, EEF-CVE-2026-144982 (critical: the default partial_chain
+  handler skips the hostname check), EEF-CVE-2026-144881, EEF-CVE-2026-143856,
+  EEF-CVE-2026-142018, EEF-CVE-2026-140329 — HTTP/1 and HTTP/2 parsing DoS.
+  mint is transitive (req -> finch -> mint); no other package and no code change.
+
 * Sat Dec 12 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-3
 - kelictl: the queue module's commands are space-separated sub-commands now —
   `queue create`, `queue list`, `queue show`, `queue update`, `queue delete`,

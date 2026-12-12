@@ -1,3 +1,16 @@
+kelixip (1.10.0-4) stable; urgency=medium
+
+  * Security: mint 1.11.0 -> 1.12.0, clearing six advisories against 1.11.0:
+    EEF-CVE-2026-134902, EEF-CVE-2026-144982 (critical: the default
+    partial_chain handler skips the hostname check when the trust store holds
+    an end-entity certificate), EEF-CVE-2026-144881, EEF-CVE-2026-143856,
+    EEF-CVE-2026-142018, EEF-CVE-2026-140329 — HTTP/1 and HTTP/2 parsing DoS.
+    mint is a transitive dependency (req -> finch -> mint); no other package
+    and no code change. elixipp 1.10.0-2 carries the same mint bump in the
+    escript.
+
+ -- Emmanuel BUU <emmanuel.buu@ives.fr>  Sat, 12 Dec 2026 22:45:04 +0100
+
 kelixip (1.10.0-3) stable; urgency=medium
 
   * kelictl: the queue module's commands are space-separated sub-commands now
