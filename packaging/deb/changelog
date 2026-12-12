@@ -1,3 +1,15 @@
+kelixip (1.10.0-3) stable; urgency=medium
+
+  * kelictl: the queue module's commands are space-separated sub-commands now
+    (`queue create`, `queue list`, `queue show`, `queue update`, `queue delete`,
+    `queue member add`, `queue member rm`) instead of the dotted `queue.create`,
+    `member.add`, … forms. A module command may be declared as several words;
+    the CLI resolves the split against the declared names, and help and shell
+    completion follow. The REST routes (/modules/queue/queues…) are unchanged, as
+    are the exit codes and the declared error statuses.
+
+ -- Emmanuel BUU <emmanuel.buu@ives.fr>  Sat, 12 Dec 2026 21:26:00 +0000
+
 kelixip (1.10.0-2) stable; urgency=medium
 
   * Boot order: modules are started in dependency order (new optional

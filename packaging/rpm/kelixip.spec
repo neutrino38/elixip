@@ -32,7 +32,7 @@ Version:        1.10.0
 # machine: rpm identifies a package by its NEVRA, so installing over an
 # already-installed one is a no-op — the host keeps the older payload while rpm -q
 # reports the version you expected. Back to 1 when Version changes (CLAUDE.md).
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        kelixip SIP application server
 License:        BSL-1.1
 URL:            https://github.com/neutrino38/elixip
@@ -467,6 +467,15 @@ fi
 %config(noreplace) %{_datadir}/%{name}/*-agent.exs
 
 %changelog
+* Sat Dec 12 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-3
+- kelictl: the queue module's commands are space-separated sub-commands now —
+  `queue create`, `queue list`, `queue show`, `queue update`, `queue delete`,
+  `queue member add`, `queue member rm` — instead of the dotted `queue.create`,
+  `member.add`, … forms. A module command may be declared as several words; the
+  CLI resolves the split against the declared names, and help and shell completion
+  follow. The REST routes (/modules/queue/queues…) are unchanged, as are the
+  exit codes and the declared error statuses.
+
 * Sat Dec 12 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-2
 - Boot order: modules are started in dependency order (new optional
   required_modules/0 callback on Kelix.Module), so the queue module — which
