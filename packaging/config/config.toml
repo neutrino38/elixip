@@ -305,6 +305,14 @@ port = 9095
 #min_interval       = 10                               # seconds between two tokens of a call
 #retry_after        = 30                               # Retry-After of a 503
 
+#[module.queue]                    # dnf install kelixip-mod-queue
+# Automatic call distribution (acd.exs): a caller dials a queue of an ACD
+# domain and is connected to the next available agent, decided by the queue.
+# Needs the [module.registrar], [module.presence] and [module.dialog_state]
+# blocks: without them, the module refuses to start.
+#queue_file = "/var/lib/kelixip/queues.json"  # absent: queues in memory, a restart forgets them
+#poll_ms    = 1000                 # how often a waiting call is re-examined, ms
+
 # The media servers, declared here and nowhere else: point-to-point calls take one
 # per call (round-robin + health-check), and the mcu module opens one control channel
 # per `mendooze` entry. Not needed for a registrar-only node.

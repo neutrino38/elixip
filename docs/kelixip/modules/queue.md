@@ -1,0 +1,166 @@
+# queue
+
+Call queues (ACD, automatic call distribution): a caller dials a **queue** — a
+named object of a dedicated ACD domain — waits, and is connected to the next
+available agent, chosen by the queue's distribution policy. The model is
+asterisk's `app_queue`; the design is
+[docs/design/DESIGN-ACD.md](../../design/DESIGN-ACD.md).
+
+The queue never holds a call leg itself: it answers questions, the scenario
+acts. A script hands a call to a queue with `peer/2` and walks the hunt the
+queue drives (`provider`, `fork: :serial`).
+
+## Loading
+
+```toml
+# config.toml
+[module.registrar]
+[module.presence]
+[module.dialog_state]
+
+[module.queue]
+```
+
+The module reads the registrar (where an agent is reached), the presence
+collection (an agent's own pause) and the dialog feed (is the agent already on
+a call): `validate_config/1` refuses the block when any of the three modules is
+not loaded. The ACD domain is a domain of its own, next to the domain of the
+users (`acd.example.com` next to `example.com`).
+
+Scripts that drive a queue declare it, so they are refused at load time when
+the module is missing instead of failing on the first call:
+
+```elixir
+config(uses_modules: [:queue])
+```
+
+## Parameters
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `queue_file` | path | — (in memory) | Where the queues and their members are kept. Absent: the queues live in memory and a restart forgets them, which the module says at start |
+| `poll_ms` | positive integer | `1000` | How often a waiting call is re-examined, in milliseconds |
+
+## Facades
+
+```elixir
+import Kelix.Mod.Queue
+```
+
+### `peer/2`
+
+```elixir
+peer(sip_ctx, slug) :: {:ok, %SIP.B2bua.Peer{}} | {:error, :unknown_queue | :empty | :down | :timeout}
+```
+
+The peer to forward a call to, to hunt in the queue `slug` of the context's
+(ACD) domain. The peer carries `provider: {Kelix.Mod.Queue, {domain, slug}}`,
+`fork: :serial` and `notify_progress: true`. `{:error, :unknown_queue}` when no
+such queue exists, `{:error, :empty}` when no agent is logged in.
+
+### `agent_login/2,3` and `agent_logout/2,3`
+
+```elixir
+agent_login(sip_ctx, aor, opts \\ []) :: :ok | {:error, :unknown_queue | :not_a_member | :autologin | :bad_aor | :down | :timeout}
+agent_logout(sip_ctx, aor, opts \\ []) :: :ok | {:error, :down | :timeout}
+```
+
+The agent login, called by the login scripts — `register-agent.exs` on the
+REGISTER vector, `subscribe-agent.exs` on the SUBSCRIBE vector with
+`queue: "<slug>"` — the member's `autologin` flag deciding which vector
+applies. A login is an identity the digest proved (`auth_db`).
+
+### `subscribe_queues/2` and `unsubscribe_queues/2`
+
+```elixir
+subscribe_queues(pid, domain) :: {:ok, %{owner: pid(), queues: [map]}} | {:error, :down | :timeout}
+unsubscribe_queues(pid, domain) :: :ok | {:error, :down | :timeout}
+```
+
+The live view: the queues of `domain`, then a push on every change of a queue,
+a waiting call or an agent's state. Reached from the control surface as
+`Kelix.Control.subscribe_queues/2` (what kelescope displays).
+
+## Control commands
+
+`kelictl queue …` / `POST|GET|PUT|PATCH|DELETE /queues…`:
+
+| Command | REST | What it does |
+|---|---|---|
+| `queue.create domain=<d> slug=<s> …` | `POST /queues` | Declare a queue (201, 409 exists, 400 unknown domain) |
+| `queue.list [domain]` | `GET /queues` | List the queues, optionally of one domain |
+| `queue.show <d> <s>` | `GET /queues/:domain/:slug` | One queue: definition and members (404) |
+| `queue.update <d> <s> …` | `PUT/PATCH /queues/:domain/:slug` | Change a queue; the fields not given are kept |
+| `queue.delete <d> <s>` | `DELETE /queues/:domain/:slug` | Delete a queue |
+| `member.add <d> <s> <aor> [autologin=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists) |
+| `member.rm <d> <s> <aor>` | `DELETE /queues/:domain/:slug/members/:aor` | Remove an agent |
+
+A queue follows its domain: deleting the ACD domain deletes its queues, and
+deleting a users' domain removes its users from every queue.
+
+### Queue fields
+
+| Field | Default | Meaning |
+|---|---|---|
+| `strategy` | `longest_idle` | Distribution policy: `round_robin` or `longest_idle`. Both serve the callers first come, first served |
+| `ring_timeout` | `15` | Seconds one agent rings before the next is tried |
+| `wrapup` | `0` | Seconds an agent is left alone after a call, before it is offered the next one |
+| `max_wait` | `0` (unbounded) | Seconds a caller may wait before the queue gives up |
+| `join_empty` | `false` | May a caller join a queue with no agent logged in |
+| `retry` | `5` | How many agents are tried before the call is failed |
+| `autopause` | `false` | An agent who does not answer is paused automatically |
+| `announce` | `0` (off) | Seconds between two estimated-wait announcements (`182 Queued`) to a waiting caller |
+
+A member carries two flags: `autologin` — `true`: a REGISTER logs the agent in
+(`register-agent.exs`); `false` (default): the login is the SUBSCRIBE to the
+queue (`subscribe-agent.exs`) — and `autopaused`, the queue's own pause flag.
+Login, presence, call occupancy and wrap-up are runtime state and never reach
+the state file.
+
+## Events
+
+`{:kelix_queues, …}` pushes to the subscribers of `subscribe_queues/2` (through
+`Kelix.Control.subscribe_queues/2`): the queues of a domain, their waiting
+calls and the state of their agents, on every change.
+
+## Examples
+
+```toml
+# config.toml
+[module.registrar]
+[module.presence]
+[module.dialog_state]
+
+[module.queue]
+queue_file = "/var/lib/kelixip/queues.json"
+poll_ms    = 1000
+```
+
+```toml
+# domains.toml — the ACD domain serves the queue with the reference script,
+# the agent login with the SUBSCRIBE vector
+[[domain]]
+name = "acd.example.com"
+
+  [[domain.call]]
+  default = true
+  script  = "acd.exs"
+
+  [[domain.presence]]
+  event-package = "presence"
+  subscribe     = "subscribe-agent.exs"
+```
+
+```bash
+kelictl queue queue.create domain=acd.example.com slug=support ring_timeout=20
+kelictl queue member.add acd.example.com support alice@example.com
+```
+
+```elixir
+# acd.exs — the queue is the Request-URI's user part: support@acd.example.com
+case Kelix.Mod.Queue.peer(sip_ctx, "support") do
+  {:ok, peer} -> b2bua_forward(req, peer, false)
+  {:error, :unknown_queue} -> b2bua_reply(req, 404, "Not Found")
+  {:error, :empty} -> b2bua_reply(req, 480, "Temporarily Unavailable")
+end
+```

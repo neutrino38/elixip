@@ -16,6 +16,7 @@ RPM only so far) — from one `mix release` plus one `mix escript.build`:
 | `kelixip-mod-conversation` | `Kelix.Mod.Conversation` bytecode — hibernated chat conversations, with its DDL (`/usr/share/kelixip/sql/conversation/`) |
 | `kelixip-mod-sip_servers` / `kelixip-mod-sip-servers` | `Kelix.Mod.SipServers` bytecode — the remote SIP servers of a domain: application servers, proxies, trunks |
 | `kelixip-mod-captioning` | `Kelix.Mod.Captioning` bytecode — the correction service of a captioned call: answers the client's captioning INFO with a speech-server token |
+| `kelixip-mod-queue` | `Kelix.Mod.Queue` bytecode — call queues (ACD): distribution of an incoming call to the logged-in agents of its queue, agent login, the live `{:kelix_queues, ...}` view, with the reference scripts `acd.exs`, `subscribe-agent.exs`, `register-agent.exs`; requires the registrar, presence and dialog_state packages |
 | `elixipp` | the test-tool escript (`/usr/bin/elixipp`) + `ELIXIPP.md`/`FSL.md` |
 
 Each module package carries **its own document** under `/usr/share/doc/<package>/`,

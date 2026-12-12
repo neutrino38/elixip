@@ -26,6 +26,7 @@ loads exactly the modules it needs.
 | `conversation` | `Kelix.Mod.Conversation` | Hibernated chat conversations, in SQL | `kelixip-mod-conversation` | [conversation.md](conversation.md) |
 | `sip_servers` | `Kelix.Mod.SipServers` | Remote SIP servers of a domain: application servers, proxies, trunks; liveness, trunk registration | `kelixip-mod-sip_servers` / `kelixip-mod-sip-servers` | [sip_servers.md](sip_servers.md) |
 | `captioning` | `Kelix.Mod.Captioning` | Correction of a captioned call: answers the client's captioning INFO, mints the speech-server token | `kelixip-mod-captioning` | [captioning.md](captioning.md) |
+| `queue` | `Kelix.Mod.Queue` | Call queues (ACD): distribution of an incoming call to the logged-in agents, agent login, live view (needs `registrar`, `presence` and `dialog_state`) | `kelixip-mod-queue` | [queue.md](queue.md) |
 
 The module name is the one to use in a `[module.<name>]` block and in a script's
 `uses_modules`; the Elixir module is what a script imports the facades from.

@@ -1,0 +1,25 @@
+Package: kelixip-mod-queue
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Emmanuel BUU <emmanuel.buu@ives.fr>
+Installed-Size: @INSTALLED_SIZE@
+Section: net
+Priority: optional
+Homepage: https://www.ives.fr/
+Depends: kelixip (= @VERSION@), kelixip-mod-registrar (= @VERSION@), kelixip-mod-presence (= @VERSION@), kelixip-mod-dialog-state (= @VERSION@)
+Description: Call queues (ACD) for kelixip
+ Automatic call distribution: a caller dials a named queue of a dedicated
+ ACD domain, waits, and is connected to the next available agent, chosen by
+ the distribution policy (round_robin or longest_idle). Queues and their
+ members are declared with kelictl queue / the REST API and kept in the
+ module's state file; agents log in from their terminal, and the queues,
+ their waiting calls and the state of their agents are pushed to subscribers
+ live ({:kelix_queues, ...}). The module reads the registrar, the presence
+ collection and the dialog feed, and refuses to start without them. Enable
+ it with a [module.queue] block in config.toml, next to [module.registrar],
+ [module.presence] and [module.dialog_state]. Ships the reference scripts
+ acd.exs, subscribe-agent.exs and register-agent.exs.
+ .
+ The payload is BEAM bytecode, but the package is architecture-dependent on
+ purpose: it must be built and shipped alongside the core whose embedded ERTS
+ will load it.

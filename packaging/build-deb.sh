@@ -153,7 +153,7 @@ ln -s ../lib/kelixip/bin/kelixip "$root/usr/sbin/kelixip"
 # (every verb they call is its own), so build_module ships them instead.
 install -d -m 0755 "$root/usr/share/kelixip"
 for exs in "$stage"/scripts/*.exs; do
-  case ${exs##*/} in mcu*.exs | presence-*.exs | registrar-presence.exs | *-chat.exs) continue ;; esac
+  case ${exs##*/} in mcu*.exs | presence-*.exs | registrar-presence.exs | *-chat.exs | acd*.exs | *-agent.exs) continue ;; esac
   install -m 0644 "$exs" "$root/usr/share/kelixip/"
 done
 
@@ -250,7 +250,11 @@ build_module() {
   # into it needs no directory of our own (the .spec's %files mod-mcu).
   if [ -n "$script_glob" ]; then
     install -d -m 0755 "$mroot/usr/share/kelixip"
-    install -m 0644 "$stage"/scripts/$script_glob "$mroot/usr/share/kelixip/"
+    # one glob per word: "$stage"/scripts/$script_glob would prefix only the
+    # first word of a multi-glob list
+    for g in $script_glob; do
+      install -m 0644 "$stage"/scripts/$g "$mroot/usr/share/kelixip/"
+    done
   fi
   # The DDL of a module that owns a schema, for the operator to run (the .spec's
   # %files mod-silo): the module checks the schema, it never creates it.
@@ -283,6 +287,8 @@ build_module kelixip-mod-sip-servers 'Elixir.Kelix.Mod.SipServers*.beam' \
   "$DEBDIR/control-mod-sip-servers.in" 'sip_servers.md'
 build_module kelixip-mod-captioning 'Elixir.Kelix.Mod.Captioning*.beam' \
   "$DEBDIR/control-mod-captioning.in" 'captioning.md'
+build_module kelixip-mod-queue 'Elixir.Kelix.Mod.Queue*.beam' \
+  "$DEBDIR/control-mod-queue.in" 'queue.md' 'acd*.exs *-agent.exs'
 
 echo "==> packages in packaging/dist:"
 ls -1 "$DIST"/*.deb

@@ -64,7 +64,7 @@ conference mixer and the presence collection are loadable modules delivered as
 separate packages (kelixip-mod-registrar, kelixip-mod-auth_db, kelixip-mod-mcu,
 kelixip-mod-presence, kelixip-mod-mcu_presence, kelixip-mod-dialog_state,
 kelixip-mod-silo, kelixip-mod-conversation, kelixip-mod-sip_servers,
-kelixip-mod-captioning) which
+kelixip-mod-captioning, kelixip-mod-queue) which
 drop their bytecode into the
 root-owned module directory; a deployment installs only what it uses.
 
@@ -192,6 +192,26 @@ URL of a correction stream on the speech-server, with a single-use token minted
 on the speech-server's control API. Renewals are bounded per call, and the token
 is masked in every log and trace. Enable it with a [module.captioning] block in
 config.toml.
+
+%package mod-queue
+Summary:        Call queues (ACD) for kelixip
+Requires:       %{name} = %{version}
+Requires:       %{name}-mod-registrar = %{version}
+Requires:       %{name}-mod-presence = %{version}
+Requires:       %{name}-mod-dialog_state = %{version}
+
+%description mod-queue
+Automatic call distribution: a caller dials a named queue of a dedicated ACD
+domain, waits, and is connected to the next available agent, chosen by the
+distribution policy (round_robin or longest_idle). Queues and their members are
+declared with kelictl queue / the REST API and kept in the module's state file;
+agents log in from their terminal, and the queues, their waiting calls and the
+state of their agents are pushed to subscribers live ({:kelix_queues, ...}).
+The module reads the registrar, the presence collection and the dialog feed, and
+refuses to start without them. Enable it with a [module.queue] block in
+config.toml, next to [module.registrar], [module.presence] and
+[module.dialog_state]. Ships the reference scripts acd.exs, subscribe-agent.exs
+and register-agent.exs.
 
 %prep
 %setup -q
@@ -361,6 +381,8 @@ fi
 %exclude %{_datadir}/%{name}/presence-*.exs
 %exclude %{_datadir}/%{name}/registrar-presence.exs
 %exclude %{_datadir}/%{name}/*-chat.exs
+%exclude %{_datadir}/%{name}/acd*.exs
+%exclude %{_datadir}/%{name}/*-agent.exs
 %dir %{_datadir}/%{name}/sql
 %{_datadir}/%{name}/fail2ban
 %dir %attr(0755,root,root) %{kelixdir}
@@ -434,12 +456,26 @@ fi
 %doc doc/modules/captioning.md
 %{kelixdir}/modules/Elixir.Kelix.Mod.Captioning*.beam
 
+%files mod-queue
+%doc doc/modules/queue.md
+# Queue and Queue.* — Queue* is safe here, unlike Mcu*: no other module name
+# starts with Queue (Mcu.EventQueue lives under Mcu.).
+%{kelixdir}/modules/Elixir.Kelix.Mod.Queue*.beam
+# The reference ACD scripts. They declare uses_modules: [:queue] and refuse to
+# load without the module, so they travel with it, as the mcu scripts do.
+%config(noreplace) %{_datadir}/%{name}/acd*.exs
+%config(noreplace) %{_datadir}/%{name}/*-agent.exs
+
 %changelog
 * Fri Dec 11 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-1
 - ACD (automatic call distribution): the agents table, the distribution of an
   incoming call to the logged-in agents of its queue, agent login/logout, the
   acd.exs reference script, and Kelix.Control.subscribe_queues/2 with the
   {:kelix_queues, ...} events.
+- Packaging: new subpackage kelixip-mod-queue, carrying the Kelix.Mod.Queue
+  bytecode and the acd.exs, subscribe-agent.exs and register-agent.exs reference
+  scripts; it requires kelixip-mod-registrar, kelixip-mod-presence and
+  kelixip-mod-dialog_state.
 
 * Fri Nov 06 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.9.1-2
 - Debug triggers: journal the next N runs of a script on a domain, within a
