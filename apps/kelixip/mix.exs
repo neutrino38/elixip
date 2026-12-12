@@ -40,7 +40,8 @@ defmodule Kelixip.MixProject do
       {:myxql, "~> 0.7"},
       {:postgrex, "~> 0.19"},
       # REST control API (design §10.3): a Plug.Router served by Bandit. 
-      {:plug, "~> 1.16"},
+      # 1.20.4 floor: fixes CVE-2026-120287 (multipart :length not charged for framing)
+      {:plug, ">= 1.20.4 and < 2.0.0"},
       {:bandit, "~> 1.5"},
       # Observability (design §11): :telemetry events → Prometheus. The `_core`
       # /health ourselves over the existing Bandit, no second HTTP stack.
