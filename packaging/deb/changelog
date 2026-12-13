@@ -1,3 +1,14 @@
+kelixip (1.10.0-5) stable; urgency=medium
+
+  * kelictl: a bare `slug@domain` token now binds both arguments of any module
+    command declaring `domain` and `slug` — `kelictl queue show
+    qtest@acd.weshwesh.eu` runs as `domain=acd.weshwesh.eu slug=qtest`. Same
+    for create/update/delete, and for `member add|rm|unpause`, where the
+    first @ token is the queue and the next one the agent. Also covers
+    `sip_servers server.show acd@example.com`.
+
+ -- Emmanuel BUU <emmanuel.buu@ives.fr>  Sun, 13 Dec 2026 22:57:02 +0100
+
 kelixip (1.10.0-4) stable; urgency=medium
 
   * Security: mint 1.11.0 -> 1.12.0, clearing six advisories against 1.11.0:

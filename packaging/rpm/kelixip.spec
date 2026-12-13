@@ -32,7 +32,7 @@ Version:        1.10.0
 # machine: rpm identifies a package by its NEVRA, so installing over an
 # already-installed one is a no-op — the host keeps the older payload while rpm -q
 # reports the version you expected. Back to 1 when Version changes (CLAUDE.md).
-Release:        4%{?dist}
+Release:        5%{?dist}
 Summary:        kelixip SIP application server
 License:        BSL-1.1
 URL:            https://github.com/neutrino38/elixip
@@ -468,6 +468,12 @@ fi
 %config(noreplace) %{_datadir}/%{name}/queue*.exs
 
 %changelog
+* Sun Dec 13 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-5
+- kelictl: a bare slug@domain token binds both arguments of any module command
+  declaring domain and slug (`queue show qtest@acd.weshwesh.eu` = domain=…
+  slug=qtest); with aor also declared, the first @ token is the queue, the next
+  the agent. Also covers sip_servers server.show. No REST change.
+
 * Sat Dec 12 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-4
 - Security: mint 1.11.0 -> 1.12.0, clearing six advisories against 1.11.0:
   EEF-CVE-2026-134902, EEF-CVE-2026-144982 (critical: the default partial_chain
