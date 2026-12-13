@@ -1696,35 +1696,115 @@ defmodule Kelix.Control do
   # the queue first, so `member add qtest@acd.weshwesh.eu alice@example.com` reads
   # the first token as the queue and the second as the agent.
   defp bind_positional(module, cmd, %{"args" => tokens} = args) when is_list(tokens) do
-    declared = declared_args(module, cmd)
-    free = Enum.reject(declared, &Map.has_key?(args, &1))
-
     {tokens, {args, _free}} =
-      Enum.flat_map_reduce(tokens, {args, free}, fn
-        token, {acc, free} = unchanged when is_binary(token) and free != [] ->
-          cond do
-            String.contains?(token, "=") or token in declared ->
-              {[token], unchanged}
-
-            "slug" in free and String.contains?(token, "@") ->
-              bind_slug(token, Map.delete(acc, token), free)
-
-            "aor" in free and String.contains?(token, "@") ->
-              bind_aor(token, Map.delete(acc, token), free)
-
-            true ->
-              [name | rest] = free
-              {["#{name}=#{token}"], {acc |> Map.delete(token) |> Map.put(name, token), rest}}
-          end
-
-        token, unchanged ->
-          {[token], unchanged}
-      end)
+      bind_tokens(tokens, declared_args(module, cmd), Map.delete(args, "args"))
 
     Map.put(args, "args", tokens)
   end
 
   defp bind_positional(_module, _cmd, args), do: args
+
+  # The token split, shared by the run path (`bind_positional/3`) and the shell
+  # completion (`positional_binding/4`): `{rewritten_tokens, {bound, free}}`.
+  defp bind_tokens(tokens, declared, args) do
+    free = Enum.reject(declared, &Map.has_key?(args, &1))
+
+    Enum.flat_map_reduce(tokens, {args, free}, fn
+      token, {acc, free} = unchanged when is_binary(token) and free != [] ->
+        cond do
+          String.contains?(token, "=") or token in declared ->
+            {[token], unchanged}
+
+          "slug" in free and String.contains?(token, "@") ->
+            bind_slug(token, Map.delete(acc, token), free)
+
+          "aor" in free and String.contains?(token, "@") ->
+            bind_aor(token, Map.delete(acc, token), free)
+
+          true ->
+            [name | rest] = free
+            {["#{name}=#{token}"], {acc |> Map.delete(token) |> Map.put(name, token), rest}}
+        end
+
+      token, unchanged ->
+        {[token], unchanged}
+    end)
+  end
+
+  @doc """
+  The `{bound, free}` the bare `tokens` produce against the arguments `cmd` of
+  the module registered as `module_name` declares, starting from `bound` (what
+  the `name=value` words already bound) — the same split `bind_positional/3`
+  applies at run time, exposed for `kelictl`'s shell completion: the token being
+  completed binds the first argument still free, and a vocabulary that argument
+  declares (`module_arg_values/4`) is what completion offers for it.
+  """
+  @spec positional_binding(String.t(), String.t(), map(), [term]) :: {map(), [String.t()]}
+  def positional_binding(module_name, cmd, bound, tokens)
+      when is_binary(module_name) and is_binary(cmd) and is_map(bound) and is_list(tokens) do
+    case Kelix.ModuleRegistry.lookup(module_name) do
+      %{module: module} ->
+        {_tokens, {bound, free}} = bind_tokens(tokens, declared_args(module, cmd), bound)
+        {bound, free}
+
+      nil ->
+        {bound, []}
+    end
+  end
+
+  @doc """
+  The value vocabularies the arguments of a module command declare, for
+  `kelictl`'s shell completion.
+
+  A `describe_control/0` argument may carry `values:` — either an atom naming a
+  0-arity facade of the module returning the candidate values, or `{fun, arg_names}`
+  when the vocabulary depends on what the line already holds: the facade is then
+  called with the values those arguments are bound to (`nil` for one not typed
+  yet), so `queue member rm <queue> <TAB>` can offer the members of the queue the
+  line just named. The module owns its vocabularies — the CLI offers what this
+  returns, filtered by the prefix, and nothing more.
+
+  `arg_names` are the arguments still free (what the token being completed could
+  bind) and `bound` what the words already typed bound. Returns
+  `%{arg_name => [value, …]}`; an argument without `values:` is simply absent.
+  """
+  @spec module_arg_values(String.t(), String.t(), [String.t()], map()) ::
+          %{optional(String.t()) => [String.t()]}
+  def module_arg_values(module_name, cmd, arg_names, bound)
+      when is_binary(module_name) and is_binary(cmd) and is_list(arg_names) and is_map(bound) do
+    commands = safe(fn -> Kelix.Control.Registry.commands_for(module_name) end, [])
+
+    case Enum.find(commands, &(&1.name == cmd)) do
+      nil ->
+        %{}
+
+      cmd ->
+        for arg <- Map.get(cmd, :args, []),
+            is_map(arg),
+            name = Map.get(arg, :name),
+            name in arg_names,
+            values = Map.get(arg, :values),
+            values != nil,
+            into: %{} do
+          {name, facade_values(module_name, values, bound)}
+        end
+    end
+  end
+
+  defp facade_values(module_name, {fun, deps}, bound) when is_atom(fun) and is_list(deps) do
+    module_name
+    |> Kelix.ModuleRegistry.facade(fun, Enum.map(deps, &Map.get(bound, &1)), [])
+    |> string_list()
+  end
+
+  defp facade_values(module_name, fun, _bound) when is_atom(fun) do
+    module_name |> Kelix.ModuleRegistry.facade(fun, [], []) |> string_list()
+  end
+
+  defp facade_values(_module_name, _other, _bound), do: []
+
+  defp string_list(list) when is_list(list), do: Enum.map(list, &to_string/1)
+  defp string_list(_other), do: []
 
   defp bind_aor(token, args, free) do
     [user, domain] = String.split(token, "@", parts: 2)

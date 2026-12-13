@@ -36,6 +36,12 @@ defmodule Kelix.Mod.Queue do
       kelictl queue member add acd.example.com support alice@example.com
       kelictl queue member rm acd.example.com support alice@example.com
 
+  Each command also takes the queue as one bare `slug@domain` token (`queue show
+  support@acd.example.com`), and the shell completion offers exactly that: the
+  queues as `slug@domain` on every command, the members of the named queue on the
+  member commands (`values:` on the `slug` / `aor` arguments, answered by the
+  `queue_refs/0` and `member_aors/2` facades).
+
   A queue follows its domain: deleting the ACD domain deletes its queues, and
   deleting a users' domain removes its users from every queue — `purge_domain/1`,
   called by the core on `kelictl domain delete`.
@@ -145,7 +151,9 @@ defmodule Kelix.Mod.Queue do
   # `register-agent.exs` (the REGISTER vector) and `subscribe-agent.exs` (the
   # SUBSCRIBE vector, with `queue:`) — and the live view (lot A7):
   # `subscribe_queues/2` / `unsubscribe_queues/2`, reached through
-  # `Kelix.Control.subscribe_queues/2`.
+  # `Kelix.Control.subscribe_queues/2`. The two completion facades (`queue_refs/0`,
+  # `member_aors/2`) answer `kelictl`'s shell completion through
+  # `Kelix.Control.module_arg_values/4`.
   def describe() do
     %{
       version: "1.0",
@@ -156,16 +164,30 @@ defmodule Kelix.Mod.Queue do
         agent_logout: 2,
         agent_logout: 3,
         subscribe_queues: 2,
-        unsubscribe_queues: 2
+        unsubscribe_queues: 2,
+        queue_refs: 0,
+        member_aors: 2
       ]
     }
   end
 
   @queue_path "/queues/:domain/:slug"
 
+  # The `slug` argument of every queue command completes to the queues as
+  # `slug@domain` tokens — the bare form that binds both (one token, `queue show
+  # support@acd.example.com`). The `aor` of a member command completes to the
+  # members of the queue the line already named.
+  @slug_arg %{name: "slug", required: true, values: :queue_refs}
+  @member_aor_arg %{
+    name: "aor",
+    required: true,
+    help: "user@domain",
+    values: {:member_aors, ["slug", "domain"]}
+  }
+
   @impl Kelix.Module
   def describe_control() do
-    key_args = [%{name: "domain", required: true}, %{name: "slug", required: true}]
+    key_args = [%{name: "domain", required: true}, @slug_arg]
 
     queue_args =
       for f <- Definition.fields(), f not in ["domain", "slug"], do: %{name: f, required: false}
@@ -227,7 +249,7 @@ defmodule Kelix.Mod.Queue do
         args:
           key_args ++
             [
-              %{name: "aor", required: true, help: "user@domain, on a domain this node serves"},
+              Map.put(@member_aor_arg, :help, "user@domain, on a domain this node serves"),
               %{
                 name: "autologin",
                 required: false,
@@ -241,7 +263,7 @@ defmodule Kelix.Mod.Queue do
         rest: {:delete, @queue_path <> "/members/:aor"},
         errors: %{not_found: 404},
         rw: :w,
-        args: key_args ++ [%{name: "aor", required: true, help: "user@domain"}],
+        args: key_args ++ [@member_aor_arg],
         help: "Remove a member from a queue"
       },
       %{
@@ -249,7 +271,7 @@ defmodule Kelix.Mod.Queue do
         rest: {:post, @queue_path <> "/members/:aor/unpause"},
         errors: %{not_found: 404},
         rw: :w,
-        args: key_args ++ [%{name: "aor", required: true, help: "user@domain"}],
+        args: key_args ++ [@member_aor_arg],
         help: "Lift the queue's autopause flag of a member (lot A9)"
       }
     ]
@@ -266,6 +288,46 @@ defmodule Kelix.Mod.Queue do
   @spec queues(String.t() | nil) :: [Definition.t()] | {:error, :down | :timeout}
   def queues(domain \\ nil),
     do: Kelix.Module.safe_call(__MODULE__, {:queues, domain && String.downcase(domain)})
+
+  @doc """
+  Every queue as a `slug@domain` token, sorted — the vocabulary the `slug`
+  argument of the `kelictl queue` commands completes to (`values: :queue_refs`
+  in `describe_control/0`, resolved on the node by
+  `Kelix.Control.module_arg_values/4`). The bare token is the form that binds
+  both the slug and its domain in one word (`queue show support@acd.example.com`).
+  """
+  @spec queue_refs() :: [String.t()]
+  def queue_refs() do
+    case queues(nil) do
+      queues when is_list(queues) ->
+        queues |> Enum.map(&"#{&1.slug}@#{&1.domain}") |> Enum.sort()
+
+      _ ->
+        []
+    end
+  end
+
+  @doc """
+  The members of the queue `slug` of `domain` as `user@domain` AORs, sorted —
+  the vocabulary the `aor` argument of `queue member add|rm|unpause` completes
+  to once the queue is bound on the line (`values: {:member_aors, ["slug",
+  "domain"]}`). Without a queue there is no member to offer: `[]`.
+  """
+  @spec member_aors(String.t() | nil, String.t() | nil) :: [String.t()]
+  def member_aors(slug, domain) when is_binary(slug) and is_binary(domain) do
+    case queues(domain) do
+      queues when is_list(queues) ->
+        case Enum.find(queues, &(&1.slug == String.downcase(slug))) do
+          %Definition{} = queue -> queue.members |> Enum.map(& &1.aor) |> Enum.sort()
+          nil -> []
+        end
+
+      _ ->
+        []
+    end
+  end
+
+  def member_aors(_slug, _domain), do: []
 
   @doc """
   The peer a script forwards a call to, to hunt in the queue `slug` of the

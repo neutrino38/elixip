@@ -1009,47 +1009,66 @@ defmodule Kelix.Control.CLITest do
 
   # A module may declare a command as several words (`member add`): the CLI form is
   # then `kelictl <module> member add …`, and the split between command name and
-  # arguments is resolved against the declared names, longest match first.
+  # arguments is resolved against the declared names, longest match first. An
+  # argument may also declare `values:` — a facade of the module returning the
+  # candidates for the value — which the shell completion offers for the bare
+  # positional token.
   describe "multi-word module commands" do
     defmodule MultiCtl do
-      def describe(), do: %{version: "1.0.0", exports: []}
+      def describe(), do: %{version: "1.0.0", exports: [thing_refs: 0, thing_members: 2]}
 
       def describe_control() do
+        key_args = [
+          %{name: "domain", required: true},
+          %{name: "slug", required: true, values: :thing_refs}
+        ]
+
         [
           %{
             name: "member add",
             rest: {:post, "/members"},
             status: 201,
             rw: :w,
-            args: [
-              %{name: "domain", required: true},
-              %{name: "slug", required: true},
-              %{name: "aor", required: true}
-            ],
+            args:
+              key_args ++
+                [
+                  %{name: "aor", required: true, values: {:thing_members, ["slug", "domain"]}}
+                ],
             help: "Add a member"
           },
           %{
             name: "member rm",
             rest: {:delete, "/members/:aor"},
             rw: :w,
-            args: [
-              %{name: "domain", required: true},
-              %{name: "slug", required: true},
-              %{name: "aor", required: true}
-            ],
+            args:
+              key_args ++
+                [
+                  %{name: "aor", required: true, values: {:thing_members, ["slug", "domain"]}}
+                ],
             help: "Remove a member"
           },
           %{
             name: "show",
             rest: {:get, "/things/:slug"},
             rw: :r,
-            args: [%{name: "slug", required: true}],
+            args: [%{name: "slug", required: true, values: :thing_refs}],
             help: "Show one thing"
           }
         ]
       end
 
       def handle_control(cmd, args), do: {:ok, %{cmd: cmd, args: Map.delete(args, "args")}}
+
+      # The value vocabularies the declarations point at: the things as
+      # `slug@domain` tokens, and — once the thing is bound — its members.
+      def thing_refs(), do: ["beta@test", "alpha@test"]
+
+      def thing_members(slug, domain) do
+        case {slug, domain} do
+          {"alpha", "test"} -> ["alice@test", "bob@test"]
+          _ -> []
+        end
+      end
     end
 
     setup do
@@ -1632,10 +1651,34 @@ defmodule Kelix.Control.CLITest do
       assert words(["multimod", "mem"]) == ["member"]
       assert words(["multimod", "member", ""]) == ["add", "rm"]
       assert words(["multimod", "member", "a"]) == ["add"]
-      assert words(["multimod", "member", "add", ""]) == ["aor=", "domain=", "slug="]
+
+      assert words(["multimod", "member", "add", ""]) ==
+               ["alpha@test", "aor=", "beta@test", "domain=", "slug="]
 
       # an argument already given is not offered twice
-      assert words(["multimod", "member", "add", "domain=x", ""]) == ["aor=", "slug="]
+      assert words(["multimod", "member", "add", "domain=x", ""]) ==
+               ["alpha@test", "aor=", "beta@test", "slug="]
+    end
+
+    # An argument declaring `values:` completes to them, as bare tokens — the
+    # `slug@domain` form — next to its `name=`.
+    test "an argument declaring a value vocabulary completes its values" do
+      assert words(["multimod", "show", ""]) == ["alpha@test", "beta@test", "slug="]
+      assert words(["multimod", "show", "a"]) == ["alpha@test"]
+      assert words(["multimod", "show", "zzz"]) == []
+    end
+
+    # A vocabulary declared as {fun, deps} is called with what the typed words
+    # already bound: once the slug@domain token named the thing, the aor position
+    # offers its members — and the bound arguments are not offered as `name=` again.
+    test "a vocabulary depending on bound arguments follows the typed words" do
+      assert words(["multimod", "member", "rm", "alpha@test", ""]) ==
+               ["alice@test", "aor=", "bob@test"]
+
+      assert words(["multimod", "member", "rm", "alpha@test", "b"]) == ["bob@test"]
+
+      # a queue the vocabulary does not know: no member to offer, the `aor=` stays
+      assert words(["multimod", "member", "rm", "beta@test", ""]) == ["aor="]
     end
 
     # The shell reads stdout as a word list: there is no way to show it an error, so

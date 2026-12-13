@@ -128,6 +128,13 @@ a waiting call or an agent's state. Reached from the control surface as
 | `member add <d> <s> <aor> [autologin=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists); also `member add <s>@<d> <aor>` |
 | `member rm <d> <s> <aor>` | `DELETE /queues/:domain/:slug/members/:aor` | Remove an agent; also `member rm <s>@<d> <aor>` |
 
+The shell completion follows the same tokens: `kelictl queue show <TAB>` (and
+create / update / delete / every member command) lists the existing queues as
+`slug@domain`, and once the queue is typed, `kelictl queue member rm <s>@<d> <TAB>`
+lists its members as `user@domain`. The module declares those vocabularies itself
+(`values:` on the `slug` and `aor` arguments, answered by the `queue_refs/0` and
+`member_aors/2` facades).
+
 A queue follows its domain: deleting the ACD domain deletes its queues, and
 deleting a users' domain removes its users from every queue.
 

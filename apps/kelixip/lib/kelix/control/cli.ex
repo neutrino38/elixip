@@ -699,11 +699,14 @@ defmodule Kelix.Control.CLI do
 
   # A module command takes `name=value` arguments, so once the command name is
   # fully typed the names it declares are the candidates, minus the ones already
-  # given. The typed words are resolved exactly as run/2 resolves them: when they
-  # are a strict prefix of a declared multi-word name, the next word of that name
-  # is offered instead (`queue member ⇥` → add, rm). A prefix that holds an `=`
-  # is a VALUE: its vocabulary is the module's business (`kelictl <module> help
-  # <cmd>` prints it), and guessing here would offer the wrong half of the pair.
+  # given — and so are the VALUES an argument declares a vocabulary for
+  # (`values:` in its declaration, resolved on the node: `queue show ⇥` →
+  # `support@acd.example.com`, one bare token binding both the slug and its
+  # domain). The typed words are resolved exactly as run/2 resolves them: when
+  # they are a strict prefix of a declared multi-word name, the next word of that
+  # name is offered instead (`queue member ⇥` → add, rm). A prefix that holds an
+  # `=` is the value of a `name=`: its vocabulary is the module's business and is
+  # not guessed here — the bare token is the form that carries one.
   defp complete([module | words], prefix) do
     if String.contains?(prefix, "=") do
       {:complete, nil, prefix, []}
@@ -722,6 +725,19 @@ defmodule Kelix.Control.CLI do
 
   defp dynamic_candidates(nil, _target), do: []
 
+  # The module-command context asks the node more than once: the declared
+  # commands, then — once the typed words resolve to one of them — the binding
+  # those words produce and the value vocabulary each still-free argument
+  # declares. All three are the node's business, the CLI only filters by prefix.
+  defp dynamic_candidates({:module_commands, [module], {:command_context, words}}, target) do
+    case call(target, :module_commands, [module]) do
+      {:ok, %{commands: commands}} -> command_context_candidates(module, words, commands, target)
+      _ -> []
+    end
+  catch
+    _, _ -> []
+  end
+
   defp dynamic_candidates({fun, args, kind}, target) do
     completion_names(kind, call(target, fun, args))
   catch
@@ -734,33 +750,6 @@ defmodule Kelix.Control.CLI do
 
   defp completion_names(:command_first_words, {:ok, %{commands: commands}}),
     do: commands |> Enum.map(&(&1.name |> String.split(" ") |> hd())) |> Enum.uniq()
-
-  defp completion_names({:command_context, words}, {:ok, %{commands: commands}}) do
-    names = Enum.map(commands, & &1.name)
-
-    case command_prefix(words, MapSet.new(names)) do
-      nil ->
-        # the words typed so far are not a command name: offer the next word of the
-        # declared names they extend
-        prefix = Enum.join(words, " ")
-
-        for name <- names, String.starts_with?(name, prefix <> " ") do
-          name |> String.slice(String.length(prefix) + 1..-1//1) |> String.split(" ") |> hd()
-        end
-        |> Enum.uniq()
-
-      {n, cmd} ->
-        given =
-          for arg <- Enum.drop(words, n),
-              [name, _value] <- [String.split(arg, "=", parts: 2)],
-              do: name
-
-        case Enum.find(commands, &(&1.name == cmd)) do
-          %{args: args} -> for a <- args, a.name not in given, do: a.name <> "="
-          _ -> []
-        end
-    end
-  end
 
   defp completion_names(:named_rows, rows) when is_list(rows), do: Enum.map(rows, & &1.name)
   defp completion_names(:strings, names) when is_list(names), do: names
@@ -777,6 +766,60 @@ defmodule Kelix.Control.CLI do
   # An unreachable node, an unknown domain, an unknown module: no candidate, no
   # error. The shell has no way to show one.
   defp completion_names(_kind, _other), do: []
+
+  # What a module command offers once its name is resolved: the `name=` of each
+  # argument still free, plus the values each of those arguments declares
+  # (`values:` in its declaration — `queue member rm support@acd ⇥` offers the
+  # members of that queue). The words already typed are split exactly as run/2
+  # splits them (positional_binding on the node), so an argument bound by a bare
+  # token is not offered again as `name=`.
+  defp command_context_candidates(module, words, commands, target) do
+    names = Enum.map(commands, & &1.name)
+
+    case command_prefix(words, MapSet.new(names)) do
+      nil ->
+        # the words typed so far are not a command name: offer the next word of the
+        # declared names they extend
+        prefix = Enum.join(words, " ")
+
+        for name <- names, String.starts_with?(name, prefix <> " ") do
+          name |> String.slice(String.length(prefix) + 1..-1//1) |> String.split(" ") |> hd()
+        end
+        |> Enum.uniq()
+
+      {n, cmd} ->
+        case Enum.find(commands, &(&1.name == cmd)) do
+          %{args: args} ->
+            rest = Enum.drop(words, n)
+            {named, tokens} = Enum.split_with(rest, &String.contains?(&1, "="))
+
+            bound =
+              Map.new(named, fn token ->
+                [name, value] = String.split(token, "=", parts: 2)
+                {name, value}
+              end)
+
+            {bound, free} =
+              case call(target, :positional_binding, [module, cmd, bound, tokens]) do
+                {b, f} when is_map(b) and is_list(f) -> {b, f}
+                _ -> {bound, Enum.map(args, & &1.name)}
+              end
+
+            arg_names = for a <- args, a.name in free, do: a.name <> "="
+
+            values =
+              case call(target, :module_arg_values, [module, cmd, free, bound]) do
+                vocabs when is_map(vocabs) -> vocabs |> Map.values() |> Enum.concat()
+                _ -> []
+              end
+
+            arg_names ++ values
+
+          _ ->
+            []
+        end
+    end
+  end
 
   # ── dispatch (local when targeting this node, else RPC) ──────────────────────
 

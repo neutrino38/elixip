@@ -149,3 +149,13 @@ An argument may carry its own `help:` (one line or several) for a value with a
 vocabulary of its own — a mosaic name, an enum, a compact syntax. It is printed
 under the command by the two `help` forms above and travels in the JSON, so the
 text an operator reads sits next to the parser that enforces it.
+
+An argument may also declare `values:` — the vocabulary its **value** completes to
+in the shell: an atom naming a 0-arity facade of the module returning the
+candidates, or `{fun, arg_names}` when the vocabulary depends on what the command
+line already holds (the facade is called with those arguments' bound values). The
+`queue` module declares it on `slug` (`queue_refs/0`: the queues as `slug@domain`)
+and on the members' `aor` (`member_aors/2`), so `kelictl queue member rm
+support@acd.example.com <TAB>` lists the members of that queue. The declaration
+stays the module's: the CLI only offers what the facade returns, filtered by the
+prefix.

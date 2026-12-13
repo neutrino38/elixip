@@ -448,6 +448,49 @@ defmodule Kelix.Mod.QueueTest do
       refute out =~ "alice@example.com"
     end
 
+    # The shell completion offers the queues as `slug@domain` tokens — the bare
+    # form that binds both — for every command taking a queue, and the members of
+    # the queue the line already named for the member commands.
+    test "completion lists the queues as slug@domain, and the members after the queue" do
+      {:ok, _} = support()
+
+      {:ok, _} =
+        control("member add", %{
+          "domain" => @acd_domain,
+          "slug" => "support",
+          "aor" => "alice@example.com"
+        })
+
+      {0, out} = Kelix.Control.CLI.run(["complete", "queue", "show", ""], node())
+      assert String.split(out, "\n") == ["domain=", "slug=", "support@#{@acd_domain}"]
+
+      {0, out} = Kelix.Control.CLI.run(["complete", "queue", "show", "sup"], node())
+      assert String.split(out, "\n") == ["support@#{@acd_domain}"]
+
+      # the member commands complete the queue the same way
+      {0, out} = Kelix.Control.CLI.run(["complete", "queue", "member", "rm", ""], node())
+
+      assert String.split(out, "\n") ==
+               ["aor=", "domain=", "slug=", "support@#{@acd_domain}"]
+
+      # once the queue is typed, the aor position offers its members
+      {0, out} =
+        Kelix.Control.CLI.run(
+          ["complete", "queue", "member", "rm", "support@#{@acd_domain}", ""],
+          node()
+        )
+
+      assert String.split(out, "\n") == ["alice@example.com", "aor="]
+
+      {0, out} =
+        Kelix.Control.CLI.run(
+          ["complete", "queue", "member", "rm", "support@#{@acd_domain}", "ali"],
+          node()
+        )
+
+      assert String.split(out, "\n") == ["alice@example.com"]
+    end
+
     # The CLI form of a multi-word command: the words after the module name are
     # split into command name + arguments against the declared names, so
     # `queue member add …` runs the command declared as "member add".

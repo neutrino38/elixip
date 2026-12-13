@@ -110,6 +110,9 @@ $ kelictl registration show acme.tld <TAB>  the AORs registered in acme.tld
 $ kelictl mcu <TAB>                         the commands the mcu module declares
 $ kelictl mcu conference.create <TAB>       domain=  name=  layout=  …
 $ kelictl queue member <TAB>                add  rm   (a command may be several words)
+$ kelictl queue show <TAB>                  domain=  slug=  and the queues as slug@domain
+$ kelictl queue member rm <TAB>             …the same queues, as slug@domain
+$ kelictl queue member rm support@acme.tld <TAB>   aor=  and the members of support
 $ kelictl stop <TAB>                        the ids of the scenarios in progress
 $ kelictl debug <TAB>                       the same ids, and list / show / trigger / help
 $ kelictl debug show <TAB>                  the ids that have a diagram kept
@@ -120,7 +123,12 @@ The script holds **no** command name: it calls `kelictl complete <words…>`, wh
 answers from the same command tree the CLI dispatches, plus what only the live node
 knows — the commands each loaded module declares, the served domains, the pool
 entries, the AORs, the scripts. A module gains a command and its completion follows,
-with nothing to install.
+with nothing to install. A module may also declare, on a command argument, the
+vocabulary its **values** come from (`values:` in `describe_control/0`, a facade of
+the module — possibly depending on the arguments already typed, as the members of
+the queue named before them): `kelictl queue show <TAB>` offers the existing queues
+as bare `slug@domain` tokens, the form that binds both the slug and its domain in
+one word.
 
 Each `TAB` costs one short-lived VM, about half a second on a live node. Nothing is
 cached: the first word is the only answer worth caching, and its module names are
@@ -784,6 +792,10 @@ kelictl queue delete qtest@acd.weshwesh.eu    # same, for delete
 kelictl queue member add qtest@acd.weshwesh.eu alice@example.com
                                                # = domain=… slug=qtest aor=alice@example.com
 ```
+
+The shell completion offers those bare tokens: `kelictl queue show <TAB>` lists the
+existing queues as `slug@domain`, and `kelictl queue member rm qtest@acd.weshwesh.eu
+<TAB>` the members of that queue (see [Shell completion](#shell-completion)).
 
 A bare token spelling a declared argument's name stays a flag (`force` =
 `force=true`).

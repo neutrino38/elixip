@@ -242,7 +242,11 @@ reporting ones.
 `location`, `errors` — and both frontals build themselves from that: the REST
 router mounts the routes, `kelictl` generates the sub-commands and their
 `--help`. Execution goes to `handle_control/2`, which **never checks auth** —
-that is enforced at the frontal boundary, keeping module logic pure.
+that is enforced at the frontal boundary, keeping module logic pure. An argument
+entry may also carry `values:` (a facade of the module naming the value
+vocabulary, optionally depending on other arguments' bound values) — what the
+shell completion offers for the bare positional token, e.g. the queues as
+`slug@domain` for `kelictl queue show <TAB>`.
 
 Path templates may carry `:param` segments, so a module exposes a resource tree
 rather than flat verbs. Routes resolve **most-literal-first**, an ambiguous pair
