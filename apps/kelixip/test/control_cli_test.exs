@@ -731,6 +731,20 @@ defmodule Kelix.Control.CLITest do
             name: "show",
             rw: :r,
             args: [%{name: "domain", required: true}, %{name: "aor", required: true}]
+          },
+          %{
+            name: "inspect",
+            rw: :r,
+            args: [%{name: "domain", required: true}, %{name: "slug", required: true}]
+          },
+          %{
+            name: "enroll",
+            rw: :w,
+            args: [
+              %{name: "domain", required: true},
+              %{name: "slug", required: true},
+              %{name: "aor", required: true}
+            ]
           }
         ]
 
@@ -739,6 +753,12 @@ defmodule Kelix.Control.CLITest do
 
       def handle_control("show", %{"domain" => d, "aor" => a, "args" => tokens}),
         do: {:ok, %{seen: "#{a}@#{d}", tokens: tokens}}
+
+      def handle_control("inspect", %{"domain" => d, "slug" => s, "args" => tokens}),
+        do: {:ok, %{seen: "#{s}@#{d}", tokens: tokens}}
+
+      def handle_control("enroll", %{"domain" => d, "slug" => s, "aor" => a, "args" => tokens}),
+        do: {:ok, %{seen: "#{s}@#{d} #{a}", tokens: tokens}}
 
       # the raw tokens stay reachable for a command that counts what it was not asked for
       def handle_control("raw", %{"args" => tokens}), do: {:ok, %{tokens: tokens}}
@@ -785,6 +805,41 @@ defmodule Kelix.Control.CLITest do
     test "an aor naming another domain is kept whole" do
       {0, out} = run(["namedargs", "show", "weshwesh.eu", "magali@other.net"])
       assert out =~ "magali@other.net@weshwesh.eu"
+    end
+
+    # `queue show qtest@acd.weshwesh.eu`: one token is the slug and its domain.
+    test "a bare slug@domain binds both the slug and the domain" do
+      {0, out} = run(["namedargs", "inspect", "qtest@acd.weshwesh.eu"])
+      assert out =~ "qtest@acd.weshwesh.eu"
+      assert out =~ "domain=acd.weshwesh.eu"
+      assert out =~ "slug=qtest"
+    end
+
+    test "with the domain already bound, the slug is the user part when the domains agree" do
+      {0, out} = run(["namedargs", "inspect", "acd.weshwesh.eu", "qtest@ACD.weshwesh.eu"])
+      assert out =~ "qtest@acd.weshwesh.eu"
+    end
+
+    test "a slug@domain naming another domain is kept whole" do
+      {0, out} = run(["namedargs", "inspect", "acd.weshwesh.eu", "qtest@other.net"])
+      assert out =~ "qtest@other.net@acd.weshwesh.eu"
+    end
+
+    # `queue member add qtest@acd.weshwesh.eu alice@example.com`: with both slug
+    # and aor declared, the first @ token is the queue (slug@domain), the second
+    # the agent — the declaration lists the queue first.
+    test "a slug@domain token binds the queue before the aor when both are declared" do
+      {0, out} = run(["namedargs", "enroll", "qtest@acd.weshwesh.eu", "alice@example.com"])
+      assert out =~ "qtest@acd.weshwesh.eu alice@example.com"
+      assert out =~ "slug=qtest"
+      assert out =~ "domain=acd.weshwesh.eu"
+      assert out =~ "aor=alice@example.com"
+    end
+
+    test "an aor on the queue's own domain then binds to its user part" do
+      {0, out} = run(["namedargs", "enroll", "qtest@acd.weshwesh.eu", "alice@ACD.weshwesh.eu"])
+      assert out =~ "qtest@acd.weshwesh.eu alice"
+      assert out =~ "aor=alice"
     end
 
     test "the raw tokens are still there" do

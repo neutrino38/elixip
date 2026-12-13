@@ -355,11 +355,14 @@ agent's NOTIFY carries a document: `open` while the queue exists.
 kelictl queue create domain=acd.example.com slug=support ring_timeout=20
 kelictl queue list [domain]
 kelictl queue show acd.example.com support
+kelictl queue show support@acd.example.com   # same: one token binds slug and domain
 kelictl queue update acd.example.com support wrapup=10
 kelictl queue delete acd.example.com support
+kelictl queue delete support@acd.example.com  # same
 kelictl queue member add acd.example.com support alice@example.com [autologin=true]
-kelictl queue member rm acd.example.com support alice@example.com
-kelictl queue member unpause acd.example.com support alice@example.com
+kelictl queue member add support@acd.example.com alice@example.com  # same: queue first, then the aor
+kelictl queue member rm support@acd.example.com alice@example.com
+kelictl queue member unpause support@acd.example.com alice@example.com
 ```
 
 Declared through `describe_control/0`, so the REST API has the same commands.

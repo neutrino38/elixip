@@ -120,13 +120,13 @@ a waiting call or an agent's state. Reached from the control surface as
 
 | Command | REST | What it does |
 |---|---|---|
-| `create domain=<d> slug=<s> …` | `POST /queues` | Declare a queue (201, 409 exists, 400 unknown domain) |
+| `create domain=<d> slug=<s> …` | `POST /queues` | Declare a queue (201, 409 exists, 400 unknown domain); also `create <s>@<d> …` |
 | `list [domain]` | `GET /queues` | List the queues, optionally of one domain |
-| `show <d> <s>` | `GET /queues/:domain/:slug` | One queue: definition and members (404) |
-| `update <d> <s> …` | `PUT/PATCH /queues/:domain/:slug` | Change a queue; the fields not given are kept |
-| `delete <d> <s>` | `DELETE /queues/:domain/:slug` | Delete a queue |
-| `member add <d> <s> <aor> [autologin=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists) |
-| `member rm <d> <s> <aor>` | `DELETE /queues/:domain/:slug/members/:aor` | Remove an agent |
+| `show <d> <s>` | `GET /queues/:domain/:slug` | One queue: definition and members (404) — also `show <s>@<d>` |
+| `update <d> <s> …` | `PUT/PATCH /queues/:domain/:slug` | Change a queue; the fields not given are kept; also `update <s>@<d> …` |
+| `delete <d> <s>` | `DELETE /queues/:domain/:slug` | Delete a queue — also `delete <s>@<d>` |
+| `member add <d> <s> <aor> [autologin=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists); also `member add <s>@<d> <aor>` |
+| `member rm <d> <s> <aor>` | `DELETE /queues/:domain/:slug/members/:aor` | Remove an agent; also `member rm <s>@<d> <aor>` |
 
 A queue follows its domain: deleting the ACD domain deletes its queues, and
 deleting a users' domain removes its users from every queue.

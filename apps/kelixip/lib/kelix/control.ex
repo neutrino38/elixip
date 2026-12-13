@@ -1688,6 +1688,13 @@ defmodule Kelix.Control do
   # bob@weshwesh.eu`). With the domain already bound, the user part alone is the
   # AOR when both name the same domain; otherwise the token is kept whole, and the
   # module answers for an AOR it does not hold rather than for another domain's bob.
+  #
+  # A bare `slug@domain` names a queue (or a SIP server) the same way: for a command
+  # declaring both `slug` and `domain` it binds the two (`queue show
+  # qtest@acd.weshwesh.eu`), with the same already-bound fallbacks as the AOR. It is
+  # tried BEFORE the AOR: a command declaring both (`queue member add`) declares
+  # the queue first, so `member add qtest@acd.weshwesh.eu alice@example.com` reads
+  # the first token as the queue and the second as the agent.
   defp bind_positional(module, cmd, %{"args" => tokens} = args) when is_list(tokens) do
     declared = declared_args(module, cmd)
     free = Enum.reject(declared, &Map.has_key?(args, &1))
@@ -1698,6 +1705,9 @@ defmodule Kelix.Control do
           cond do
             String.contains?(token, "=") or token in declared ->
               {[token], unchanged}
+
+            "slug" in free and String.contains?(token, "@") ->
+              bind_slug(token, Map.delete(acc, token), free)
 
             "aor" in free and String.contains?(token, "@") ->
               bind_aor(token, Map.delete(acc, token), free)
@@ -1730,6 +1740,26 @@ defmodule Kelix.Control do
 
       true ->
         {["aor=#{token}"], {Map.put(args, "aor", token), free}}
+    end
+  end
+
+  # `queue show qtest@acd.weshwesh.eu`: one token is the slug and its domain,
+  # exactly as `slug=qtest domain=acd.weshwesh.eu` spells them — same fallbacks
+  # as `bind_aor/3` when the domain is already bound.
+  defp bind_slug(token, args, free) do
+    [slug, domain] = String.split(token, "@", parts: 2)
+    free = List.delete(free, "slug")
+
+    cond do
+      "domain" in free ->
+        args = args |> Map.put("slug", slug) |> Map.put("domain", domain)
+        {["slug=#{slug}", "domain=#{domain}"], {args, List.delete(free, "domain")}}
+
+      same_domain?(domain, Map.get(args, "domain")) ->
+        {["slug=#{slug}"], {Map.put(args, "slug", slug), free}}
+
+      true ->
+        {["slug=#{token}"], {Map.put(args, "slug", token), free}}
     end
   end
 

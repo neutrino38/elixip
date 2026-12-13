@@ -773,6 +773,18 @@ the two domains agree, and is kept whole otherwise.
 kelictl presence show magali.buu@weshwesh.eu   # = domain=weshwesh.eu aor=magali.buu
 ```
 
+A bare `slug@domain` names a queue (or a SIP server): for a command declaring
+`slug` and `domain`, it binds both, with the same already-bound fallbacks. When a
+command declares `slug` AND `aor` (`queue member add`), the first `@` token is the
+queue and the next one the agent — the declaration lists the queue first.
+
+```
+kelictl queue show qtest@acd.weshwesh.eu        # = domain=acd.weshwesh.eu slug=qtest
+kelictl queue delete qtest@acd.weshwesh.eu    # same, for delete
+kelictl queue member add qtest@acd.weshwesh.eu alice@example.com
+                                               # = domain=… slug=qtest aor=alice@example.com
+```
+
 A bare token spelling a declared argument's name stays a flag (`force` =
 `force=true`).
 

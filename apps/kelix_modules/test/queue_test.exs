@@ -401,6 +401,53 @@ defmodule Kelix.Mod.QueueTest do
       assert out =~ "alice@example.com"
     end
 
+    # `queue show support@acd.example.com` is the slug@domain form of
+    # `domain=acd.example.com slug=support` — one token binds the two.
+    test "show accepts a bare slug@domain token" do
+      {:ok, _} = support()
+
+      {0, out} =
+        Kelix.Control.CLI.run(["queue", "show", "support@#{@acd_domain}"], node())
+
+      assert out =~ "acd.example.com"
+      assert out =~ "support"
+      assert out =~ ~r/^Strategy:\s+longest_idle$/m
+    end
+
+    # Same for create and delete, whose only key arguments are domain + slug.
+    test "create and delete accept a bare slug@domain token" do
+      {0, _} = Kelix.Control.CLI.run(["queue", "create", "qtest@#{@acd_domain}"], node())
+
+      {0, out} = Kelix.Control.CLI.run(["queue", "show", "qtest@#{@acd_domain}"], node())
+      assert out =~ "qtest"
+
+      {0, out} = Kelix.Control.CLI.run(["queue", "delete", "qtest@#{@acd_domain}"], node())
+      assert out =~ "deleted"
+      assert {3, _} = Kelix.Control.CLI.run(["queue", "show", "qtest@#{@acd_domain}"], node())
+    end
+
+    # `queue member add support@acd.example.com alice@example.com`: the first @
+    # token is the queue (slug@domain), the second the agent.
+    test "member add / member rm accept slug@domain then the aor" do
+      {:ok, _} = support()
+
+      {0, out} =
+        Kelix.Control.CLI.run(
+          ["queue", "member", "add", "support@#{@acd_domain}", "alice@example.com"],
+          node()
+        )
+
+      assert out =~ "alice@example.com"
+
+      {0, out} =
+        Kelix.Control.CLI.run(
+          ["queue", "member", "rm", "support@#{@acd_domain}", "alice@example.com"],
+          node()
+        )
+
+      refute out =~ "alice@example.com"
+    end
+
     # The CLI form of a multi-word command: the words after the module name are
     # split into command name + arguments against the declared names, so
     # `queue member add …` runs the command declared as "member add".
