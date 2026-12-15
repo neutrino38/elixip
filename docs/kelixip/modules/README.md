@@ -26,6 +26,7 @@ loads exactly the modules it needs.
 | `conversation` | `Kelix.Mod.Conversation` | Hibernated chat conversations, in SQL | `kelixip-mod-conversation` | [conversation.md](conversation.md) |
 | `sip_servers` | `Kelix.Mod.SipServers` | Remote SIP servers of a domain: application servers, proxies, trunks; liveness, trunk registration | `kelixip-mod-sip_servers` / `kelixip-mod-sip-servers` | [sip_servers.md](sip_servers.md) |
 | `captioning` | `Kelix.Mod.Captioning` | Correction of a captioned call: answers the client's captioning INFO, mints the speech-server token | `kelixip-mod-captioning` | [captioning.md](captioning.md) |
+| `queue` | `Kelix.Mod.Queue` | Call queues (ACD): distribution of an incoming call to the logged-in agents, agent login, live view (needs `registrar`, `presence` and `dialog_state`) | `kelixip-mod-queue` | [queue.md](queue.md) |
 
 The module name is the one to use in a `[module.<name>]` block and in a script's
 `uses_modules`; the Elixir module is what a script imports the facades from.
@@ -129,10 +130,12 @@ of the SIP response.
 
 ## Module administration (kelictl / REST API)
 
-A module may add `kelictl <name> <cmd>` sub-commands and `/modules/<name>/…`
+A module may add `kelictl <name> <cmd…>` sub-commands and `/modules/<name>/…`
 REST endpoints from a single declaration (`describe_control/0`); both frontals
 derive from it — see [administration.md](../administration.md) and
-[rest-api.md](../rest-api.md).
+[rest-api.md](../rest-api.md). A command name may be several words — the `queue`
+module declares `member add` and `member rm`, typed `kelictl queue member add …` —
+and its REST route stays the declared path template.
 
 
 ```console
@@ -146,3 +149,13 @@ An argument may carry its own `help:` (one line or several) for a value with a
 vocabulary of its own — a mosaic name, an enum, a compact syntax. It is printed
 under the command by the two `help` forms above and travels in the JSON, so the
 text an operator reads sits next to the parser that enforces it.
+
+An argument may also declare `values:` — the vocabulary its **value** completes to
+in the shell: an atom naming a 0-arity facade of the module returning the
+candidates, or `{fun, arg_names}` when the vocabulary depends on what the command
+line already holds (the facade is called with those arguments' bound values). The
+`queue` module declares it on `slug` (`queue_refs/0`: the queues as `slug@domain`)
+and on the members' `aor` (`member_aors/2`), so `kelictl queue member rm
+support@acd.example.com <TAB>` lists the members of that queue. The declaration
+stays the module's: the CLI only offers what the facade returns, filtered by the
+prefix.

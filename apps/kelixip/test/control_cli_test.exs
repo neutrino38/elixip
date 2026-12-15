@@ -731,6 +731,20 @@ defmodule Kelix.Control.CLITest do
             name: "show",
             rw: :r,
             args: [%{name: "domain", required: true}, %{name: "aor", required: true}]
+          },
+          %{
+            name: "inspect",
+            rw: :r,
+            args: [%{name: "domain", required: true}, %{name: "slug", required: true}]
+          },
+          %{
+            name: "enroll",
+            rw: :w,
+            args: [
+              %{name: "domain", required: true},
+              %{name: "slug", required: true},
+              %{name: "aor", required: true}
+            ]
           }
         ]
 
@@ -739,6 +753,12 @@ defmodule Kelix.Control.CLITest do
 
       def handle_control("show", %{"domain" => d, "aor" => a, "args" => tokens}),
         do: {:ok, %{seen: "#{a}@#{d}", tokens: tokens}}
+
+      def handle_control("inspect", %{"domain" => d, "slug" => s, "args" => tokens}),
+        do: {:ok, %{seen: "#{s}@#{d}", tokens: tokens}}
+
+      def handle_control("enroll", %{"domain" => d, "slug" => s, "aor" => a, "args" => tokens}),
+        do: {:ok, %{seen: "#{s}@#{d} #{a}", tokens: tokens}}
 
       # the raw tokens stay reachable for a command that counts what it was not asked for
       def handle_control("raw", %{"args" => tokens}), do: {:ok, %{tokens: tokens}}
@@ -785,6 +805,41 @@ defmodule Kelix.Control.CLITest do
     test "an aor naming another domain is kept whole" do
       {0, out} = run(["namedargs", "show", "weshwesh.eu", "magali@other.net"])
       assert out =~ "magali@other.net@weshwesh.eu"
+    end
+
+    # `queue show qtest@acd.weshwesh.eu`: one token is the slug and its domain.
+    test "a bare slug@domain binds both the slug and the domain" do
+      {0, out} = run(["namedargs", "inspect", "qtest@acd.weshwesh.eu"])
+      assert out =~ "qtest@acd.weshwesh.eu"
+      assert out =~ "domain=acd.weshwesh.eu"
+      assert out =~ "slug=qtest"
+    end
+
+    test "with the domain already bound, the slug is the user part when the domains agree" do
+      {0, out} = run(["namedargs", "inspect", "acd.weshwesh.eu", "qtest@ACD.weshwesh.eu"])
+      assert out =~ "qtest@acd.weshwesh.eu"
+    end
+
+    test "a slug@domain naming another domain is kept whole" do
+      {0, out} = run(["namedargs", "inspect", "acd.weshwesh.eu", "qtest@other.net"])
+      assert out =~ "qtest@other.net@acd.weshwesh.eu"
+    end
+
+    # `queue member add qtest@acd.weshwesh.eu alice@example.com`: with both slug
+    # and aor declared, the first @ token is the queue (slug@domain), the second
+    # the agent — the declaration lists the queue first.
+    test "a slug@domain token binds the queue before the aor when both are declared" do
+      {0, out} = run(["namedargs", "enroll", "qtest@acd.weshwesh.eu", "alice@example.com"])
+      assert out =~ "qtest@acd.weshwesh.eu alice@example.com"
+      assert out =~ "slug=qtest"
+      assert out =~ "domain=acd.weshwesh.eu"
+      assert out =~ "aor=alice@example.com"
+    end
+
+    test "an aor on the queue's own domain then binds to its user part" do
+      {0, out} = run(["namedargs", "enroll", "qtest@acd.weshwesh.eu", "alice@ACD.weshwesh.eu"])
+      assert out =~ "qtest@acd.weshwesh.eu alice"
+      assert out =~ "aor=alice"
     end
 
     test "the raw tokens are still there" do
@@ -949,6 +1004,112 @@ defmodule Kelix.Control.CLITest do
         end)
 
       assert out =~ "usage: kelictl module list"
+    end
+  end
+
+  # A module may declare a command as several words (`member add`): the CLI form is
+  # then `kelictl <module> member add …`, and the split between command name and
+  # arguments is resolved against the declared names, longest match first. An
+  # argument may also declare `values:` — a facade of the module returning the
+  # candidates for the value — which the shell completion offers for the bare
+  # positional token.
+  describe "multi-word module commands" do
+    defmodule MultiCtl do
+      def describe(), do: %{version: "1.0.0", exports: [thing_refs: 0, thing_members: 2]}
+
+      def describe_control() do
+        key_args = [
+          %{name: "domain", required: true},
+          %{name: "slug", required: true, values: :thing_refs}
+        ]
+
+        [
+          %{
+            name: "member add",
+            rest: {:post, "/members"},
+            status: 201,
+            rw: :w,
+            args:
+              key_args ++
+                [
+                  %{name: "aor", required: true, values: {:thing_members, ["slug", "domain"]}}
+                ],
+            help: "Add a member"
+          },
+          %{
+            name: "member rm",
+            rest: {:delete, "/members/:aor"},
+            rw: :w,
+            args:
+              key_args ++
+                [
+                  %{name: "aor", required: true, values: {:thing_members, ["slug", "domain"]}}
+                ],
+            help: "Remove a member"
+          },
+          %{
+            name: "show",
+            rest: {:get, "/things/:slug"},
+            rw: :r,
+            args: [%{name: "slug", required: true, values: :thing_refs}],
+            help: "Show one thing"
+          }
+        ]
+      end
+
+      def handle_control(cmd, args), do: {:ok, %{cmd: cmd, args: Map.delete(args, "args")}}
+
+      # The value vocabularies the declarations point at: the things as
+      # `slug@domain` tokens, and — once the thing is bound — its members.
+      def thing_refs(), do: ["beta@test", "alpha@test"]
+
+      def thing_members(slug, domain) do
+        case {slug, domain} do
+          {"alpha", "test"} -> ["alice@test", "bob@test"]
+          _ -> []
+        end
+      end
+    end
+
+    setup do
+      Kelix.Test.Fixtures.with_module("multimod", MultiCtl)
+      :ok = Kelix.Control.Registry.register("multimod", MultiCtl.describe_control())
+      on_exit(fn -> Kelix.Control.Registry.deregister("multimod") end)
+    end
+
+    test "the words after the module name split into command name + name=value args" do
+      {0, out} =
+        run([
+          "multimod",
+          "member",
+          "add",
+          "domain=example.com",
+          "slug=support",
+          "aor=alice@example.com"
+        ])
+
+      assert out =~ ~s("member add")
+      assert out =~ "alice@example.com"
+    end
+
+    test "positional args bind after a multi-word command name" do
+      {0, out} = run(["multimod", "member", "rm", "example.com", "support", "alice@example.com"])
+      assert out =~ ~s("member rm")
+      assert out =~ "alice"
+      assert out =~ "example.com"
+    end
+
+    test "a single-word command still resolves at the first word" do
+      {0, out} = run(["multimod", "show", "slug=support"])
+      assert out =~ ~s("show")
+      refute out =~ "member"
+    end
+
+    test "<module> help <cmd> takes a multi-word command name" do
+      {0, out} = run(["multimod", "help", "member", "add"])
+      assert out =~ "member add  [POST /modules/multimod/members]"
+      assert out =~ "Add a member"
+      refute out =~ "member rm"
     end
   end
 
@@ -1395,6 +1556,7 @@ defmodule Kelix.Control.CLITest do
 
       Kelix.Test.Fixtures.with_module("registrar", CompRegistrar)
       Kelix.Test.Fixtures.with_module("compmod", Kelix.Control.CLITest.HelpCtl)
+      Kelix.Test.Fixtures.with_module("multimod", Kelix.Control.CLITest.MultiCtl)
 
       :ok =
         Kelix.Control.Registry.register(
@@ -1402,7 +1564,16 @@ defmodule Kelix.Control.CLITest do
           Kelix.Control.CLITest.HelpCtl.describe_control()
         )
 
-      on_exit(fn -> Kelix.Control.Registry.deregister("compmod") end)
+      :ok =
+        Kelix.Control.Registry.register(
+          "multimod",
+          Kelix.Control.CLITest.MultiCtl.describe_control()
+        )
+
+      on_exit(fn ->
+        Kelix.Control.Registry.deregister("compmod")
+        Kelix.Control.Registry.deregister("multimod")
+      end)
 
       %{script: script}
     end
@@ -1471,6 +1642,43 @@ defmodule Kelix.Control.CLITest do
 
       # the value of an argument is the module's vocabulary, not ours to guess
       assert words(["compmod", "conference.create", "layout="]) == []
+    end
+
+    # A command declared as several words completes word by word: the first word
+    # after the module, then the next word of the command, then its arguments.
+    test "a multi-word command completes word by word, then its arguments" do
+      assert words(["multimod", ""]) == ["help", "member", "show"]
+      assert words(["multimod", "mem"]) == ["member"]
+      assert words(["multimod", "member", ""]) == ["add", "rm"]
+      assert words(["multimod", "member", "a"]) == ["add"]
+
+      assert words(["multimod", "member", "add", ""]) ==
+               ["alpha@test", "aor=", "beta@test", "domain=", "slug="]
+
+      # an argument already given is not offered twice
+      assert words(["multimod", "member", "add", "domain=x", ""]) ==
+               ["alpha@test", "aor=", "beta@test", "slug="]
+    end
+
+    # An argument declaring `values:` completes to them, as bare tokens — the
+    # `slug@domain` form — next to its `name=`.
+    test "an argument declaring a value vocabulary completes its values" do
+      assert words(["multimod", "show", ""]) == ["alpha@test", "beta@test", "slug="]
+      assert words(["multimod", "show", "a"]) == ["alpha@test"]
+      assert words(["multimod", "show", "zzz"]) == []
+    end
+
+    # A vocabulary declared as {fun, deps} is called with what the typed words
+    # already bound: once the slug@domain token named the thing, the aor position
+    # offers its members — and the bound arguments are not offered as `name=` again.
+    test "a vocabulary depending on bound arguments follows the typed words" do
+      assert words(["multimod", "member", "rm", "alpha@test", ""]) ==
+               ["alice@test", "aor=", "bob@test"]
+
+      assert words(["multimod", "member", "rm", "alpha@test", "b"]) == ["bob@test"]
+
+      # a queue the vocabulary does not know: no member to offer, the `aor=` stays
+      assert words(["multimod", "member", "rm", "beta@test", ""]) == ["aor="]
     end
 
     # The shell reads stdout as a word list: there is no way to show it an error, so

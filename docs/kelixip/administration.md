@@ -109,6 +109,10 @@ $ kelictl registration show <TAB>           the served domains
 $ kelictl registration show acme.tld <TAB>  the AORs registered in acme.tld
 $ kelictl mcu <TAB>                         the commands the mcu module declares
 $ kelictl mcu conference.create <TAB>       domain=  name=  layout=  …
+$ kelictl queue member <TAB>                add  rm   (a command may be several words)
+$ kelictl queue show <TAB>                  domain=  slug=  and the queues as slug@domain
+$ kelictl queue member rm <TAB>             …the same queues, as slug@domain
+$ kelictl queue member rm support@acme.tld <TAB>   aor=  and the members of support
 $ kelictl stop <TAB>                        the ids of the scenarios in progress
 $ kelictl debug <TAB>                       the same ids, and list / show / trigger / help
 $ kelictl debug show <TAB>                  the ids that have a diagram kept
@@ -119,7 +123,12 @@ The script holds **no** command name: it calls `kelictl complete <words…>`, wh
 answers from the same command tree the CLI dispatches, plus what only the live node
 knows — the commands each loaded module declares, the served domains, the pool
 entries, the AORs, the scripts. A module gains a command and its completion follows,
-with nothing to install.
+with nothing to install. A module may also declare, on a command argument, the
+vocabulary its **values** come from (`values:` in `describe_control/0`, a facade of
+the module — possibly depending on the arguments already typed, as the members of
+the queue named before them): `kelictl queue show <TAB>` offers the existing queues
+as bare `slug@domain` tokens, the form that binds both the slug and its domain in
+one word.
 
 Each `TAB` costs one short-lived VM, about half a second on a live node. Nothing is
 cached: the first word is the only answer worth caching, and its module names are
@@ -739,7 +748,16 @@ Modules may contribute their own sub-commands, declared once per module
 (`describe_control/0`):
 
 ```
-kelictl <module> <command> [args…]
+kelictl <module> <command…> [args…]
+```
+
+A command name may be **several words**, typed as several words: the CLI resolves
+the split against the names the module declared (longest match first), and every
+word after the command name is an argument.
+
+```
+kelictl queue create domain=acd.example.com slug=support
+kelictl queue member add acd.example.com support alice@example.com
 ```
 
 The positional `args…` are handed to the module's `handle_control/2` as
@@ -762,6 +780,22 @@ the two domains agree, and is kept whole otherwise.
 ```
 kelictl presence show magali.buu@weshwesh.eu   # = domain=weshwesh.eu aor=magali.buu
 ```
+
+A bare `slug@domain` names a queue (or a SIP server): for a command declaring
+`slug` and `domain`, it binds both, with the same already-bound fallbacks. When a
+command declares `slug` AND `aor` (`queue member add`), the first `@` token is the
+queue and the next one the agent — the declaration lists the queue first.
+
+```
+kelictl queue show qtest@acd.weshwesh.eu        # = domain=acd.weshwesh.eu slug=qtest
+kelictl queue delete qtest@acd.weshwesh.eu    # same, for delete
+kelictl queue member add qtest@acd.weshwesh.eu alice@example.com
+                                               # = domain=… slug=qtest aor=alice@example.com
+```
+
+The shell completion offers those bare tokens: `kelictl queue show <TAB>` lists the
+existing queues as `slug@domain`, and `kelictl queue member rm qtest@acd.weshwesh.eu
+<TAB>` the members of that queue (see [Shell completion](#shell-completion)).
 
 A bare token spelling a declared argument's name stays a flag (`force` =
 `force=true`).
@@ -808,8 +842,10 @@ $ kelictl mcu help conference.update      # one command, in full
 `*` marks a required argument; the bracketed route is the same command over REST
 (`GET /modules` and `GET /modules/<name>` serve the same declarations as JSON).
 `help` is therefore reserved on a module namespace, and so is
-`<module> help <cmd>` — which narrows the listing to one command, since a whole
-module's surface plus every vocabulary is a screenful.
+`<module> help <cmd…>` — which narrows the listing to one command, since a whole
+module's surface plus every vocabulary is a screenful. The command may be
+several words, exactly as typed on the command line:
+`kelictl queue help member add`.
 
 An argument whose **value** has a vocabulary of its own (a mosaic name, an enum, a
 compact syntax) is printed under the command, indented below its name. That text is
@@ -817,7 +853,8 @@ the module's, declared next to the parser that enforces it: the CLI has no idea 
 a mosaic is, and cannot show one the module would refuse.
 
 A module's whole namespace is its own: `kelictl mcu <cmd>` is the `mcu` module's
-(`kelictl mcu conference.list`), and enabling or disabling a media server is
+(`kelictl mcu conference.list`), `kelictl queue member add …` is the `queue`
+module's, and enabling or disabling a media server is
 `kelictl mediaserver enable|disable <name>` — it acts on a `[mediaserver.pool.*]`
 entry, of which the `mcu` module is only one consumer. `domain`, `mediaserver`
 and `module` are core nouns and never reach a module, so a mistyped sub-command
@@ -825,8 +862,8 @@ prints their usage rather than "unknown module".
 
 Of the shipped modules, [mcu](modules/mcu.md), [auth_db](modules/auth_db.md),
 [presence](modules/presence.md), [mcu_presence](modules/mcu_presence.md),
-[dialog_state](modules/dialog_state.md) and [sip_servers](modules/sip_servers.md)
-contribute commands today;
+[dialog_state](modules/dialog_state.md), [sip_servers](modules/sip_servers.md)
+and [queue](modules/queue.md) contribute commands today;
 [registrar](modules/registrar.md) contributes none — its registrations are a core
 noun, addressed as a sub-resource of their domain. The mechanism is documented in
 [modules/README.md](modules/README.md#module-administration-kelictl--rest-api).

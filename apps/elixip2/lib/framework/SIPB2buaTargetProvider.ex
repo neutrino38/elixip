@@ -60,10 +60,16 @@ defmodule SIP.B2bua.TargetProvider do
   @doc """
   The next target for this call, or why there is none yet.
 
-    * `{:ok, uri}` / `{:ok, uri, opts}` — try this one. `opts` may carry
-      `ring_timeout: ms`, which the scenario reads back with
-      `b2bua_ring_timeout/0`: how long to ring *this* target is the queue's to
-      decide, when to act on it stays the scenario's.
+    * `{:ok, target}` / `{:ok, target, opts}` — try this one. `target` is one
+      URI, or a **rung**: a non-empty list of URIs dialled together as branches
+      of the same request (the first 2xx wins). `opts` may carry:
+      * `ring_timeout: ms`, which the scenario reads back with
+        `b2bua_ring_timeout/0`: how long to ring *this* target is the queue's
+        to decide, when to act on it stays the scenario's;
+      * `aor: %SIP.Uri{}` — the served AOR this attempt is for. The leg is
+        stamped with it (`SIP.Dialog.set_remote_aor/2`) at EACH attempt, so the
+        dialog's call state is reported under that AOR; an attempt without
+        `aor:` clears the stamp of the previous one.
     * `{:wait, ms}` — nobody is available; the caller **waits** and the scenario
       asks again in `ms`. This is what separates a queue from a list of
       fallbacks: without it an empty queue reads as exhausted and the call is
@@ -72,8 +78,8 @@ defmodule SIP.B2bua.TargetProvider do
     * `{:error, reason}` — the same, and logged.
   """
   @callback next_target(server :: GenServer.server(), call, req :: map()) ::
-              {:ok, SIP.Uri.t()}
-              | {:ok, SIP.Uri.t(), opts :: keyword()}
+              {:ok, SIP.Uri.t() | [SIP.Uri.t()]}
+              | {:ok, SIP.Uri.t() | [SIP.Uri.t()], opts :: keyword()}
               | {:wait, milliseconds :: non_neg_integer()}
               | :exhausted
               | {:error, term()}
@@ -82,6 +88,9 @@ defmodule SIP.B2bua.TargetProvider do
   How the attempt this provider last handed out ended — including `:abandoned`
   when the call goes away without one. Its return value is ignored; what matters
   is that the reservation is released.
+
+  For a rung, the URI reported is the one that answered, or the first one of the
+  rung when none did.
   """
   @callback attempt_ended(server :: GenServer.server(), call, outcome) :: any()
 end

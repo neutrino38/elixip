@@ -37,7 +37,12 @@
 #                                         # a subscriber that does not PUBLISH is open
 #                                         # while registered (kelixip-mod-presence);
 #                                         # or "registrar-chat.exs": that, plus the
-#                                         # delivery of stored messages (kelixip-mod-silo)
+#                                         # delivery of stored messages (kelixip-mod-silo);
+#                                         # or "register-agent.exs": that, plus the
+#                                         # agent login by REGISTER for the queue members
+#                                         # declared autologin (kelixip-mod-queue): a queue
+#                                         # agent with autologin=true is logged in while
+#                                         # registered, logged out when the registration goes
 #  #default_expires = 3600       # per-domain override of [module.registrar]
 #  #min_expires     = 60
 #
@@ -120,6 +125,34 @@
 #max_contacts_per_aor = 10
 #min_expires          = 60
 #default_expires      = 3600
+
+# The ACD domain (docs/design/DESIGN-ACD.md, decision 8): the queues live here,
+# next to the users' domain above — support@acd.example.com is a queue,
+# support@example.com is whoever it is. Callers dial the queues, agents log in
+# by subscribing to them. Needs kelixip-mod-queue (with -registrar, -presence,
+# -dialog_state and -auth_db) and a queue declared on it:
+#   kelictl queue create domain=acd.example.com slug=support
+#   kelictl queue member add acd.example.com support alice@example.com
+# An agent declared autologin instead logs in by registering on its own domain
+# (register-agent.exs there) and needs no SUBSCRIBE here.
+#
+#[[domain]]
+#name = "acd.example.com"
+#
+#  # Callers dial a queue: acd.exs answers 180, hunts the queue's agents and
+#  # bridges the one that answers (lot A6 of docs/design/acd-plan.md).
+#  [[domain.call]]
+#  default = true
+#  script  = "acd.exs"
+#
+#  # The agent login (lot A5): a SUBSCRIBE to a queue on the presence package
+#  # authenticates the agent on the realm of its own domain, logs it in as a
+#  # member, and logs it out when the subscription ends.
+#  [[domain.presence]]
+#  event-package = "presence"
+#  subscribe     = "subscribe-agent.exs"
+#
+# [module.queue] lives in config.toml: queue_file, poll_ms.
 
 # [module.presence] lives in config.toml, not here: only `registrar` is read from
 # this file, and any other [module.*] block written here is ignored.

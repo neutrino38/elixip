@@ -105,6 +105,12 @@ defmodule Kelix.Module do
   # registered name used by facade resolution). `config` = the [module.<name>] map.
   @callback child_spec(name :: atom, config :: map) :: Supervisor.child_spec()
 
+  # Other modules this module reads at runtime — OPTIONAL. The supervisor starts
+  # them first: `queue` requires `registrar` but "queue" sorts before "registrar"
+  # alphabetically, and a module validated before its dependency is registered
+  # would be skipped ({:missing_module, ...}).
+  @callback required_modules() :: [String.t()]
+
   # Metadata: version + functions exported to scenarios.
   @callback describe() :: %{version: String.t(), exports: [{atom, arity :: non_neg_integer}]}
 
@@ -120,7 +126,7 @@ defmodule Kelix.Module do
   # boundary (§10), keeping the module logic pure.
   @callback handle_control(name :: String.t(), args :: map) :: {:ok, term} | {:error, term}
 
-  @optional_callbacks reload: 2, describe_control: 0, handle_control: 2
+  @optional_callbacks reload: 2, describe_control: 0, handle_control: 2, required_modules: 0
 
   @default_call_timeout_ms 5_000
 

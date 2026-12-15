@@ -5,8 +5,10 @@
 # It knows not one command name. `kelictl complete <words…> <prefix>` answers with
 # the candidates, one per line: the command tree lives in Kelix.Control.CLI, and the
 # live node adds what only it knows — the commands each loaded module declares, the
-# served domains, the media-server pool entries, the AORs of a domain. A word list
-# copied into this file would drift from the binary the day a module gains a command.
+# served domains, the media-server pool entries, the AORs of a domain, and the value
+# vocabularies the modules declare on their command arguments (`queue show <TAB>`
+# lists the queues as slug@domain). A word list copied into this file would drift
+# from the binary the day a module gains a command.
 #
 # Each TAB costs one short-lived VM (~0.5 s against a live node). Nothing is cached:
 # the only answer worth caching is the first word's, and its module names are exactly

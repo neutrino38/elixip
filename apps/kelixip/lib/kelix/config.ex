@@ -95,7 +95,7 @@ defmodule Kelix.Config do
   defstruct node_name: "kelixip@127.0.0.1",
             script_dir: "/usr/share/kelixip",
             module_dir: "/usr/lib/kelixip/modules",
-            user_agent: "Kelixip/1.9.1",
+            user_agent: "Kelixip/1.10.0",
             max_calls: nil,
             # The largest inbound SIP message this node accepts, in bytes. Past it a
             # request is answered 513 instead of being parsed. Read by the framework
@@ -572,14 +572,16 @@ defmodule Kelix.Config do
   # [metrics] — the Prometheus /metrics + /health frontal (design §11). Absent ⇒
   # disabled. Present ⇒ enabled by default, loopback (a separate port from the
   # control API). No auth: loopback-bound, scraped by a local Prometheus.
+  # `interval_ms` sets the gauge poller's tick (default 15 000).
   defp parse_metrics(nil), do: {:ok, %{enabled: false}}
 
   defp parse_metrics(%{} = m) do
-    with :ok <- reject_keys(m, ~w(enabled addr port), "[metrics]"),
+    with :ok <- reject_keys(m, ~w(enabled addr port interval_ms), "[metrics]"),
          {:ok, enabled} <- opt_bool(m, "enabled", true, "[metrics]"),
          {:ok, addr} <- opt_string(m, "addr", "127.0.0.1", "[metrics]"),
-         {:ok, port} <- opt_port(m, "port", 9095, "[metrics]") do
-      {:ok, %{enabled: enabled, addr: addr, port: port}}
+         {:ok, port} <- opt_port(m, "port", 9095, "[metrics]"),
+         {:ok, interval_ms} <- opt_pos_integer(m, "interval_ms", "[metrics]") do
+      {:ok, %{enabled: enabled, addr: addr, port: port, interval_ms: interval_ms || 15_000}}
     end
   end
 

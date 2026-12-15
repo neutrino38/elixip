@@ -1382,11 +1382,11 @@ defmodule SIP.Session.B2bua do
 
   defp ask_provider_and_arm(sip_ctx, %Hunt{} = hunt, on_exhausted) do
     case ask(hunt.provider, hunt.call_ref, hunt.orig_req) do
-      {:ok, uri} ->
-        arm_target(sip_ctx, hunt, normalize_uri(uri), [])
+      {:ok, target} ->
+        arm_target(sip_ctx, hunt, normalize_targets(target), [], on_exhausted)
 
-      {:ok, uri, opts} when is_list(opts) ->
-        arm_target(sip_ctx, hunt, normalize_uri(uri), opts)
+      {:ok, target, opts} when is_list(opts) ->
+        arm_target(sip_ctx, hunt, normalize_targets(target), opts, on_exhausted)
 
       {:wait, ms} when is_integer(ms) and ms >= 0 ->
         sip_ctx
@@ -1424,54 +1424,102 @@ defmodule SIP.Session.B2bua do
     end
   end
 
+  # A provider's target is one URI or a rung — a non-empty list of URIs dialled
+  # together as branches of the same request — normalized to a list.
+  defp normalize_targets(target) when is_list(target), do: Enum.map(target, &normalize_uri/1)
+  defp normalize_targets(target), do: [normalize_uri(target)]
+
   # The first target creates the leg; every later one is another branch of it.
-  defp arm_target(sip_ctx, %Hunt{} = hunt, uri, opts) do
+  # `uris` is the attempt's rung.
+  defp arm_target(sip_ctx, %Hunt{} = hunt, [], _opts, on_exhausted) do
+    Logger.error(
+      module: __MODULE__,
+      message: "b2bua: provider returned an empty rung; treating it as exhausted"
+    )
+
+    sip_ctx
+    |> put_hunt(%Hunt{hunt | waiting: false})
+    |> note_progress({:serial_exhausted, now()})
+    |> SIP.Context.set(:lasterr, :ok)
+    |> on_exhausted.()
+  end
+
+  defp arm_target(sip_ctx, %Hunt{} = hunt, [_ | _] = uris, opts, _on_exhausted) do
     hunt = %Hunt{hunt | waiting: false, ring_timeout: Keyword.get(opts, :ring_timeout)}
     sip_ctx = put_hunt(sip_ctx, hunt)
+    aor = Keyword.get(opts, :aor)
 
     case outbound_leg(sip_ctx) do
       nil ->
-        # A peer of one target, so the static machinery below builds the leg;
-        # the provider stays on it, which is what later asks read.
+        # The first rung creates the leg, through the static machinery below.
+        # `resolved` carries the rung as ONE rung: under `fork: :serial`,
+        # `expand_targets/1` would flatten a list entry of `uris` into rungs of
+        # one. The AOR goes on the peer, which stamps the leg at creation
+        # (`remote_aor:`).
+        rung = Enum.map(uris, &resolve_and_mark/1)
+
         sip_ctx
-        |> create_leg(hunt.orig_req, %Peer{hunt.peer | uris: [uri]}, hunt.media, hunt.opts)
-        |> note_progress({:serial_attempting, uri, now()})
+        |> create_leg(
+          hunt.orig_req,
+          %Peer{hunt.peer | resolved: [rung], aor: aor},
+          hunt.media,
+          hunt.opts
+        )
+        |> note_progress({:serial_attempting, hd(uris), now()})
 
       %Leg{} = leg ->
-        # A provider hands out one target at a time, so it is a rung of one — and
-        # its addressing profile applies exactly as a static rung's does.
-        {sip_ctx, fork_opts, profile, profiles_left, addr_profile} =
-          restart_ladder(sip_ctx, leg, [uri])
+        # The leg is stamped with the AOR of THIS attempt; an attempt without
+        # `aor:` clears the stamp of the previous one.
+        stamp_attempt_aor(leg, aor)
 
-        case call_leg(fn -> SIP.Dialog.fork_branch(leg.dialogpid, uri, fork_opts) end) do
+        # The rung's addressing profile applies exactly as a static rung's does.
+        {sip_ctx, fork_opts, profile, profiles_left, addr_profile} =
+          restart_ladder(sip_ctx, leg, uris)
+
+        case call_leg(fn -> SIP.Dialog.fork_branch(leg.dialogpid, uris, fork_opts) end) do
           {:ok, new_trans} ->
+            # A rung of one answers one transaction; a rung of several answers
+            # one per URI, dialled together. The correlation is filed under the
+            # first of them, which is what `pending_key/2` maps the rung back to.
+            new_transs = List.wrap(new_trans)
+            [rep | _] = new_transs
+
             sip_ctx
-            |> move_correlation(leg.initial_trans, new_trans)
+            |> move_correlation(leg.initial_trans, rep)
             |> put_leg(@outbound_tag, %Leg{
               leg
-              | target: uri,
-                initial_trans: new_trans,
-                branches: [{new_trans, uri}],
+              | target: hd(uris),
+                initial_trans: rep,
+                branches: Enum.zip(new_transs, uris),
                 profile: profile,
                 profiles_left: profiles_left,
                 addr_profile: addr_profile
             })
-            |> put_last_invite(@outbound_tag, leg.method, new_trans)
-            |> note_progress({:serial_attempting, uri, now()})
+            |> put_last_invite(@outbound_tag, leg.method, rep)
+            |> note_progress({:serial_attempting, hd(uris), now()})
             |> SIP.Context.set(:lasterr, :ok)
 
           {:error, reason} ->
             Logger.warning(
               module: __MODULE__,
-              message: "b2bua: cannot try #{uri} (#{inspect(reason)}); the search stops"
+              message: "b2bua: cannot try #{hd(uris)} (#{inspect(reason)}); the search stops"
             )
 
             sip_ctx
-            |> note_progress({:serial_not_reachable, uri, :transport_error, now()})
+            |> note_progress({:serial_not_reachable, hd(uris), :transport_error, now()})
             |> note_progress({:serial_exhausted, now()})
             |> SIP.Context.set(:lasterr, :ok)
         end
     end
+  end
+
+  # Stamp the outbound leg with the AOR the provider names for this attempt
+  # (`nil` clears the previous stamp). The provider is called from the scenario
+  # process, so a dialog that cannot be stamped must not take the call down.
+  defp stamp_attempt_aor(%Leg{dialogpid: pid}, aor) do
+    protect("stamp the leg with the attempt's AOR", fn ->
+      SIP.Dialog.set_remote_aor(pid, aor)
+    end)
   end
 
   # The caller is still waiting for an answer to the SAME request; only the

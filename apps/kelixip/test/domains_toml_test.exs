@@ -25,7 +25,13 @@ defmodule Kelix.Domains.TomlTest do
   describe "the shipped example" do
     test "is a real config once uncommented" do
       assert {:ok, snap} = Domains.parse(@example)
-      assert Enum.map(snap.domains, & &1.name) == ["example.com", "sip.linphone.org"]
+
+      assert Enum.map(snap.domains, & &1.name) == [
+               "example.com",
+               "sip.linphone.org",
+               "acd.example.com"
+             ]
+
       assert Map.has_key?(snap.modules, "registrar")
     end
 

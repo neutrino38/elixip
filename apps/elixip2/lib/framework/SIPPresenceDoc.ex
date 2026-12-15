@@ -230,6 +230,45 @@ defmodule SIP.Presence.Doc do
   def open?(%__MODULE__{} = doc), do: status(doc) == :open
 
   @doc """
+  Whether the document states the presentity is **available** — the ACD's reading
+  of `open?`: an agent whose composite document is open may be offered a call.
+
+      iex> SIP.Presence.Doc.new("sip:alice@example.com", :open) |> SIP.Presence.Doc.available?()
+      true
+      iex> SIP.Presence.Doc.new("sip:alice@example.com", :closed) |> SIP.Presence.Doc.available?()
+      false
+  """
+  @spec available?(t()) :: boolean()
+  def available?(%__MODULE__{} = doc), do: open?(doc)
+
+  # The RPID activities that ask for a pause, as the ACD reads them
+  # (docs/design/DESIGN-ACD.md, decision 2), by their wire name. `do-not-disturb`
+  # is not one of RFC 4480's names, so it arrives as the string the wire carried
+  # — see the note on atoms in the moduledoc; comparing `to_string/1` accepts
+  # both spellings.
+  @pausing_activities ["away", "busy", "do-not-disturb"]
+
+  @doc """
+  Whether the document **asks for a pause**: open, with the RPID activity `away`,
+  `busy` or `do-not-disturb`. An agent publishing one of these pauses itself —
+  the queue does not offer it a call. A closed document asks nothing: the agent
+  is absent, not paused.
+
+      iex> SIP.Presence.Doc.new("sip:alice@example.com", :open, activity: :away) |> SIP.Presence.Doc.pause?()
+      true
+      iex> SIP.Presence.Doc.new("sip:alice@example.com", :open, activity: :busy) |> SIP.Presence.Doc.pause?()
+      true
+      iex> SIP.Presence.Doc.new("sip:alice@example.com", :open, activity: "do-not-disturb") |> SIP.Presence.Doc.pause?()
+      true
+      iex> SIP.Presence.Doc.new("sip:alice@example.com", :open) |> SIP.Presence.Doc.pause?()
+      false
+      iex> SIP.Presence.Doc.new("sip:alice@example.com", :closed, activity: :away) |> SIP.Presence.Doc.pause?()
+      false
+  """
+  @spec pause?(t()) :: boolean()
+  def pause?(%__MODULE__{} = doc), do: open?(doc) and to_string(doc.activity) in @pausing_activities
+
+  @doc """
   Every contact the document offers, best first.
 
   The order is RFC 3863 §4.1.4's `priority`: highest first, and a tuple without

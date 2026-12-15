@@ -42,21 +42,28 @@ defmodule Kelix.Metrics do
   defp start_children(cfg) do
     children = [
       {TelemetryMetricsPrometheus.Core, metrics: metrics(), name: @reporter_name},
-      Kelix.Metrics.Poller,
+      {Kelix.Metrics.Poller,
+       interval_ms: Map.get(cfg, :interval_ms) || Kelix.Metrics.Poller.default_interval()},
       {Kelix.Metrics.Endpoint, cfg}
     ]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: __MODULE__)
   end
 
-  @doc "Render the current metrics in Prometheus text format (`\"\"` if no reporter)."
-  @spec scrape() :: String.t()
+  @doc """
+  Render the current metrics in Prometheus text format.
+
+  `{:ok, text}` while the reporter runs, `:error` when it does not (metrics
+  disabled or the supervisor down) — the router answers `503` in that case, so
+  a failed scrape is never mistaken for an empty `200`.
+  """
+  @spec scrape() :: {:ok, String.t()} | :error
   def scrape() do
-    TelemetryMetricsPrometheus.Core.scrape(@reporter_name)
+    {:ok, TelemetryMetricsPrometheus.Core.scrape(@reporter_name)}
   rescue
-    _ -> ""
+    _ -> :error
   catch
-    _, _ -> ""
+    _, _ -> :error
   end
 
   # ── metric definitions ───────────────────────────────────────────────────────
@@ -79,6 +86,34 @@ defmodule Kelix.Metrics do
         # the Prometheus exporter needs string label values; `code` is an integer
         tag_values: fn m -> %{m | code: Integer.to_string(m.code)} end,
         description: "Out-of-dialog requests rejected (404/405 routing, 503 quota, 500 load)"
+      ),
+      distribution("kelix.dispatch.duration.seconds",
+        event_name: [:kelix, :dispatch, :duration],
+        measurement: :duration,
+        tags: [:domain, :function, :outcome],
+        unit: {:native, :second},
+        reporter_options: [buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5]],
+        description:
+          "Time from dispatch entry to the routing decision (resolve + quota + spawn), by outcome"
+      ),
+      counter("kelix.instance.ended.count",
+        event_name: [:kelix, :instance, :ended],
+        measurement: :count,
+        tags: [:outcome],
+        description: "Scenario instances that ended, by outcome (succeeded / failed / aborted)"
+      ),
+      counter("kelix.security.incident.count",
+        event_name: [:kelix, :security, :incident],
+        measurement: :count,
+        tags: [:type, :realm],
+        description:
+          "Security incidents retained by the node's reporter (after [security] ignore), by type and realm"
+      ),
+      last_value("kelix.build.info",
+        event_name: [:kelix, :poll, :build_info],
+        measurement: :value,
+        tags: [:version],
+        description: "Build information — always 1, the version label carries the release"
       ),
 
       # Registrations — the location-service lifecycle, per domain.
@@ -193,11 +228,13 @@ defmodule Kelix.Metrics do
         tags: [:mcu],
         description: "Conferences held per media server"
       ),
-      last_value("kelix.mcu.participants",
+      distribution("kelix.mcu.participants",
         event_name: [:kelix, :poll, :mcu_participants],
         measurement: :count,
-        tags: [:mcu, :conference],
-        description: "Participants per conference"
+        tags: [:mcu],
+        reporter_options: [buckets: [1, 2, 5, 10, 20, 50, 100, 200, 500]],
+        description:
+          "Participants per conference, as a histogram — the conference uid is deliberately NOT a label (unbounded cardinality)"
       ),
       last_value("kelix.mcu.mediaserver.up",
         event_name: [:kelix, :poll, :mcu_up],

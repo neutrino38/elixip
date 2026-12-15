@@ -1,0 +1,699 @@
+defmodule Kelix.Mod.Queue.Server do
+  @moduledoc """
+  One queue's process, registered under `{domain, slug}` in
+  `Kelix.Mod.Queue.Servers` (design `docs/design/DESIGN-ACD.md`, decision 3):
+  the members, the waiting calls and the counters live here, so one queue's
+  hunt never waits behind another queue's.
+
+  Lot A4 of `docs/design/acd-plan.md` makes it the queue's
+  `SIP.B2bua.TargetProvider`: `next_target/3` keeps the waiting calls from
+  their first ask, monitors the calling process, and hands the policy
+  (`Kelix.Mod.Queue.Policy`, decision 4) the waiting calls and the available
+  agents — the policy answers which call gets which agent, and this process
+  only applies the answer: reserve the agent in `Kelix.Mod.Queue.Agents`,
+  resolve its AOR through `Kelix.Mod.Registrar.targets_aor/1`, and hand back
+  the rung with `ring_timeout:` and the per-attempt `aor:`. `attempt_ended/3`
+  releases the reservation and records the outcome — answered starts the
+  wrap-up, refused/no-answer parks the agent in the call's `tried` round.
+
+  The queue never holds a leg (invariant 1): it answers questions, the scenario
+  acts.
+  """
+
+  use GenServer
+  require Logger
+
+  alias Kelix.Mod.Queue.{Agents, Definition, Policy}
+
+  @registry Kelix.Mod.Queue.Servers
+
+  @sweep_ms 500
+
+  # How many of the last served calls the announcement's estimate averages over
+  # (lot A10).
+  @duration_window 20
+
+  # state:
+  #   key            {domain, slug}
+  #   definition     Definition.t()
+  #   poll_ms        the {:wait, ms} answered when nobody is available
+  #   waiting        %{call => %{caller: pid, from: aor | nil, callid: binary,
+  #                             arrived_at: ms, tried: MapSet,
+  #                             retry_until: nil | ms,
+  #                             offered: nil | aor, offered_at: nil | ms,
+  #                             abandoned: bool}}
+  #   mons           %{monitor_ref => call} of the calling processes watched
+  #   last_offered   aor | nil — the round_robin rotation point
+  #   last_call_ended  %{aor => ms} — the longest_idle ranking
+  #   answered       MapSet of aors that answered a queue call (wrap-up starts
+  #                  when their last dialog terminates)
+  #   wrapup_until   %{aor => ms}
+  #   call_durations  the last @duration_window served calls' lengths, in ms —
+  #                  the estimate of the announcements (lot A10)
+  defstruct key: nil,
+            definition: nil,
+            poll_ms: 1000,
+            waiting: %{},
+            mons: %{},
+            last_offered: nil,
+            last_call_ended: %{},
+            answered: MapSet.new(),
+            wrapup_until: %{},
+            call_durations: []
+
+  def start_link(opts) when is_list(opts) do
+    key = Keyword.fetch!(opts, :key)
+    GenServer.start_link(__MODULE__, opts, name: {:via, Registry, {@registry, key}})
+  end
+
+  def child_spec(opts) when is_list(opts) do
+    key = Keyword.fetch!(opts, :key)
+
+    %{
+      id: {:queue_server, key},
+      start: {__MODULE__, :start_link, [opts]},
+      # the service recreates the server on every change; one that crashes is
+      # rebuilt by the next sync, not by the supervisor
+      restart: :temporary
+    }
+  end
+
+  defp via(key), do: {:via, Registry, {@registry, key}}
+
+  @doc "The pid of the server of `key = {domain, slug}`, or nil."
+  @spec whereis({String.t(), String.t()}) :: pid() | nil
+  def whereis(key), do: GenServer.whereis(via(key))
+
+  @doc "The definition the server of `key` currently holds."
+  @spec definition({String.t(), String.t()}) :: Definition.t() | {:error, :not_found}
+  def definition(key) do
+    case whereis(key) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.call(pid, :definition)
+    end
+  end
+
+  @doc """
+  The whole row of the queue — what `show` renders, plus each member's
+  live `state` and the `waiting` calls with their `position`, `wait`, `caller`
+  (the From AOR) and `offered` agent — the row `subscribe_queues/2` pushes to
+  kelescope (lot A7 of `acd-plan.md`).
+  """
+  @spec row({String.t(), String.t()}) :: map() | {:error, :not_found}
+  def row(key) do
+    case whereis(key) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.call(pid, :row)
+    end
+  end
+
+  @doc false
+  def update(key, %Definition{} = definition, poll_ms) do
+    case whereis(key) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.call(pid, {:update, definition, poll_ms})
+    end
+  end
+
+  @doc """
+  The check `Kelix.Mod.Queue.peer/2` makes before handing out the peer:
+  `:ok` when the queue may take a call now (a member is logged in, or
+  `join_empty` is set), `:empty` when no member is logged in and `join_empty`
+  is false, `:not_found` when the server is down.
+  """
+  @spec peer_check({String.t(), String.t()}) :: :ok | :empty | :not_found
+  def peer_check(key) do
+    case whereis(key) do
+      nil -> :not_found
+      pid -> GenServer.call(pid, :peer_check)
+    end
+  end
+
+  @doc """
+  `SIP.B2bua.TargetProvider.next_target/3`: the next target for `call`, or
+  `{:wait, ms}` while nobody is available, or `:exhausted` when `max_wait`
+  is over or no member is logged in and `join_empty` is false. Called from the
+  scenario process, whose pid (`from`) is monitored: a scenario that dies
+  without reporting frees its place and its reservation.
+  """
+  @spec next_target({String.t(), String.t()}, reference(), map()) ::
+          {:ok, SIP.Uri.t() | [SIP.Uri.t()], keyword()}
+          | {:wait, non_neg_integer()}
+          | :exhausted
+          | {:error, term()}
+  def next_target(key, call, req) do
+    GenServer.call(via(key), {:next_target, call, req})
+  end
+
+  @doc "`SIP.B2bua.TargetProvider.attempt_ended/3`: release the reservation, record the outcome."
+  @spec attempt_ended({String.t(), String.t()}, reference(), SIP.B2bua.TargetProvider.outcome()) ::
+          :ok
+  def attempt_ended(key, call, outcome) do
+    GenServer.call(via(key), {:attempt_ended, call, outcome})
+  end
+
+  @doc """
+  The announcement figures of the call `callid` waiting in the queue `key` (lot
+  A10): its 1-based `position` in the waiting list, how many calls `waiting`,
+  how long it has `wait`ed (seconds), and the `estimate` — the average length
+  of the last served calls, in seconds (`0` when none). `{:error,
+  :not_found}` when the call is not waiting (already served or gone).
+  """
+  @spec announcement({String.t(), String.t()}, String.t()) ::
+          {:ok,
+           %{
+             announce: non_neg_integer,
+             position: pos_integer,
+             waiting: non_neg_integer,
+             wait: non_neg_integer,
+             estimate: non_neg_integer
+           }}
+          | {:error, :not_found}
+  def announcement(key, callid) when is_binary(callid) do
+    case whereis(key) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.call(pid, {:announcement, callid})
+    end
+  end
+
+  # ── GenServer ───────────────────────────────────────────────────────────────
+
+  @impl GenServer
+  def init(opts) do
+    state = %__MODULE__{
+      key: Keyword.fetch!(opts, :key),
+      definition: Keyword.fetch!(opts, :definition),
+      poll_ms: Keyword.get(opts, :poll_ms, 1000)
+    }
+
+    Process.send_after(self(), :sweep, @sweep_ms)
+    {:ok, state}
+  end
+
+  @impl GenServer
+  def handle_call(:definition, _from, state), do: {:reply, state.definition, state}
+
+  def handle_call(:row, _from, state), do: {:reply, compute_row(state), state}
+
+  def handle_call({:update, %Definition{} = definition, poll_ms}, _from, state) do
+    {:reply, :ok, %{state | definition: definition, poll_ms: poll_ms}}
+  end
+
+  def handle_call(:peer_check, _from, state) do
+    logged_in? =
+      Enum.any?(state.definition.members, fn m ->
+        case Agents.member(m.aor) do
+          %{logged_in: true} -> true
+          _ -> false
+        end
+      end)
+
+    reply = if logged_in? or state.definition.join_empty, do: :ok, else: :empty
+    {:reply, reply, state}
+  end
+
+  def handle_call({:next_target, call, req}, {caller, _tag}, state) do
+    before = state.waiting
+    now = now_ms()
+    state = monitor_caller(state, call, caller)
+
+    state =
+      case Map.get(state.waiting, call) do
+        nil ->
+          put_in(state.waiting[call], %{
+            caller: caller,
+            from: SIP.Msg.Ops.address_of_record(req, :from),
+            callid: Map.get(req, :callid),
+            arrived_at: now,
+            tried: MapSet.new(),
+            retry_until: nil,
+            offered: nil,
+            offered_at: nil,
+            abandoned: false
+          })
+
+        # a re-poll of a parked call: the search is alive again
+        %{abandoned: true} = w ->
+          put_in(state.waiting[call], %{w | abandoned: false})
+
+        _ ->
+          state
+      end
+
+    state = sweep_wrapup(state, now)
+
+    def = state.definition
+
+    with :ok <- max_wait_over?(state, call, now),
+         :ok <- join_empty?(def) do
+      {reply, new_state} = distribute(state, call, now)
+      {:reply, reply, maybe_notify(before, new_state)}
+    else
+      :exhausted -> {:reply, :exhausted, maybe_notify(before, state)}
+    end
+  end
+
+  def handle_call({:attempt_ended, call, outcome}, _from, state) do
+    new_state = do_attempt_ended(state, call, outcome)
+    {:reply, :ok, maybe_notify(state.waiting, new_state)}
+  end
+
+  # Lot A10: the announcement figures of one waiting call, by its Call-ID —
+  # the scenario knows the INVITE's Call-ID, the framework's call reference is
+  # internal.
+  def handle_call({:announcement, callid}, _from, state) do
+    now = now_ms()
+    waiting_sorted = Enum.sort_by(state.waiting, fn {_c, w} -> w.arrived_at end)
+
+    case Enum.find_index(waiting_sorted, fn {_c, w} -> w.callid == callid end) do
+      nil ->
+        {:reply, {:error, :not_found}, state}
+
+      idx ->
+        {_call, w} = Enum.at(waiting_sorted, idx)
+
+        {:reply,
+         {:ok,
+          %{
+            announce: state.definition.announce,
+            position: idx + 1,
+            waiting: map_size(state.waiting),
+            wait: div(now - w.arrived_at, 1000),
+            estimate: estimate_seconds(state.call_durations)
+          }}, state}
+    end
+  end
+
+  # The estimate of the announcements: the average length of the last served
+  # calls, in whole seconds — `0` when none was served yet. Pure, so the unit
+  # test does not need a running server.
+  @doc false
+  @spec estimate_seconds([non_neg_integer]) :: non_neg_integer
+  def estimate_seconds([]), do: 0
+
+  def estimate_seconds(durations) when is_list(durations),
+    do: div(Enum.sum(durations), length(durations) * 1000)
+
+  @impl GenServer
+  def handle_info(:sweep, state) do
+    Process.send_after(self(), :sweep, @sweep_ms)
+    {:noreply, sweep_wrapup(state, now_ms())}
+  end
+
+  # the calling process died: its place and its reservation go with it
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    case Map.pop(state.mons, ref) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {call, mons} ->
+        new_state = drop_call(%{state | mons: mons}, call)
+        {:noreply, maybe_notify(state.waiting, new_state)}
+    end
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  # ── next_target ─────────────────────────────────────────────────────────────
+
+  defp max_wait_over?(state, call, now) do
+    def = state.definition
+
+    if def.max_wait > 0 and is_map_key(state.waiting, call) do
+      waited = now - state.waiting[call].arrived_at
+
+      if waited >= def.max_wait * 1000, do: :exhausted, else: :ok
+    else
+      :ok
+    end
+  end
+
+  defp join_empty?(def) do
+    logged_in? =
+      Enum.any?(def.members, fn m ->
+        case Agents.member(m.aor) do
+          %{logged_in: true} -> true
+          _ -> false
+        end
+      end)
+
+    if logged_in? or def.join_empty, do: :ok, else: :exhausted
+  end
+
+  # Ask the policy which call gets which agent, and apply the answer for THIS
+  # call only: the other pairs are taken when their own call polls again.
+  defp distribute(state, call, now) do
+    def = state.definition
+
+    # retry bookkeeping: a parked round restarts when retry is over
+    state =
+      update_in(state.waiting, fn waiting ->
+        Map.new(waiting, fn
+          {id, w} when is_integer(w.retry_until) and now >= w.retry_until ->
+            {id, %{w | tried: MapSet.new(), retry_until: nil}}
+
+          other ->
+            other
+        end)
+      end)
+
+    agents = available_agents(state)
+    calls = waiting_calls(state, now)
+
+    {pairs, ctx} =
+      Policy.choose(def.strategy, calls, agents, %{
+        last_offered: state.last_offered,
+        members: Enum.map(def.members, & &1.aor)
+      })
+
+    state = %{state | last_offered: ctx.last_offered}
+
+    case Enum.find(pairs, fn {id, _aor} -> id == call end) do
+      nil ->
+        # nobody chosen for this call: if its round is complete, park it for retry
+        state = park_if_round_complete(state, call, agents, now)
+        {{:wait, state.poll_ms}, state}
+
+      {^call, aor} ->
+        serve(state, call, aor, agents, calls, now)
+    end
+  end
+
+  # The available agents, in member order: logged in, present, not paused, no
+  # live dialog, not reserved, out of wrap-up — and not autopaused (lot A9):
+  # the queue's own pause flag excludes the agent until it is lifted.
+  defp available_agents(state) do
+    def = state.definition
+    now = now_ms()
+
+    for member <- def.members,
+        not member.autopaused,
+        row = Agents.member(member.aor),
+        row != nil,
+        row.logged_in,
+        row.present,
+        not row.paused,
+        row.dialogs == %{},
+        row.reservation == nil,
+        not wrapup_active?(state, member.aor, now),
+        do: %{aor: member.aor, last_call_ended_at: Map.get(state.last_call_ended, member.aor)}
+  end
+
+  defp wrapup_active?(state, aor, now) do
+    case Map.get(state.wrapup_until, aor) do
+      nil -> false
+      until -> now < until
+    end
+  end
+
+  # The calls the policy may serve now, in arrival order: a call being rung
+  # (`offered` set) or parked for `retry` is not in the running.
+  defp waiting_calls(state, now) do
+    state.waiting
+    |> Enum.filter(fn {_id, w} ->
+      w.offered == nil and not w.abandoned and (is_nil(w.retry_until) or now >= w.retry_until)
+    end)
+    |> Enum.map(fn {id, w} -> %{id: id, tried: w.tried} end)
+    |> Enum.sort_by(fn c -> {state.waiting[c.id].arrived_at, c.id} end)
+  end
+
+  # All the available agents are in the call's tried list: the round is
+  # complete — clear it and park the call for `retry` seconds.
+  defp park_if_round_complete(state, call, agents, now) do
+    case Map.get(state.waiting, call) do
+      %{tried: tried} = w when agents != [] ->
+        if Enum.all?(agents, &MapSet.member?(tried, &1.aor)) do
+          put_in(state.waiting[call], %{
+            w
+            | tried: MapSet.new(),
+              retry_until: now + state.definition.retry * 1000
+          })
+        else
+          state
+        end
+
+      _ ->
+        state
+    end
+  end
+
+  # Reserve the agent and resolve its AOR into a rung. A reservation lost to a
+  # race, or an AOR with no live binding any more, parks the agent in this
+  # call's tried list and the policy is asked again without it — bounded by the
+  # number of agents.
+  defp serve(state, call, aor, agents, calls, now) do
+    case Agents.reserve(aor, call) do
+      {:ok, ^call} ->
+        case Kelix.Mod.Registrar.targets_aor(aor) do
+          {:ok, peer} ->
+            rung = hd(peer.uris)
+            def = state.definition
+
+            state =
+              state
+              |> put_in([Access.key(:waiting), call, Access.key(:offered)], aor)
+              |> put_in([Access.key(:waiting), call, Access.key(:offered_at)], now)
+              |> put_in([Access.key(:last_offered)], aor)
+
+            {{:ok, rung, [ring_timeout: def.ring_timeout * 1000, aor: peer.aor]}, state}
+
+          :notfound ->
+            Logger.info(
+              module: __MODULE__,
+              message:
+                "queue #{inspect(state.key)}: #{aor} has no live binding; skipped for this call"
+            )
+
+            Agents.release(aor, call)
+            retry_serve(state, call, aor, agents, calls, now)
+
+          :no_aor ->
+            Agents.release(aor, call)
+            retry_serve(state, call, aor, agents, calls, now)
+
+          :unavailable ->
+            Agents.release(aor, call)
+            {{:wait, state.poll_ms}, state}
+        end
+
+      {:error, :reserved} ->
+        retry_serve(state, call, aor, agents, calls, now)
+
+      {:error, _} ->
+        {{:wait, state.poll_ms}, state}
+    end
+  end
+
+  defp retry_serve(state, call, aor, agents, calls, now) do
+    state = put_in(state.waiting[call].tried, MapSet.put(state.waiting[call].tried, aor))
+    agents = Enum.reject(agents, &(&1.aor == aor))
+
+    {pairs, ctx} =
+      Policy.choose(state.definition.strategy, calls, agents, %{
+        last_offered: state.last_offered,
+        members: Enum.map(state.definition.members, & &1.aor)
+      })
+
+    state = %{state | last_offered: ctx.last_offered}
+
+    case Enum.find(pairs, fn {id, _} -> id == call end) do
+      nil ->
+        state = park_if_round_complete(state, call, agents, now)
+        {{:wait, state.poll_ms}, state}
+
+      {^call, next_aor} ->
+        serve(state, call, next_aor, agents, calls, now)
+    end
+  end
+
+  # ── attempt_ended ───────────────────────────────────────────────────────────
+
+  # Lot A9: an agent who lets a call ring out is paused when the queue asks for
+  # it. §4 point 1, decided: the ring timeout only — a 486 or a 603 is an
+  # answer and does not pause, so {:rejected, _, _} stays on ended_unanswered.
+  # The flag is the queue's, kept in the state file: the service owns the
+  # definition, so it is the one told, and it persists and re-syncs this server.
+  defp do_attempt_ended(state, call, {:no_answer, _uri}) do
+    offered = case Map.get(state.waiting, call), do: (%{offered: aor} -> aor)
+    state = ended_unanswered(state, call)
+
+    if state.definition.autopause and is_binary(offered) do
+      if pid = Process.whereis(Kelix.Mod.Queue), do: send(pid, {:autopause, state.key, offered})
+    end
+
+    state
+  end
+
+  defp do_attempt_ended(state, call, {:answered, _uri}) do
+    case Map.get(state.waiting, call) do
+      %{offered: aor, offered_at: offered_at} when is_binary(aor) ->
+        :ok = Agents.release(aor, call)
+
+        state = drop_call(state, call)
+
+        # Lot A10: the served call's length feeds the announcements' estimate.
+        durations =
+          case offered_at do
+            nil -> state.call_durations
+            at -> [now_ms() - at | state.call_durations] |> Enum.take(@duration_window)
+          end
+
+        %{
+          state
+          | call_durations: durations,
+            last_call_ended: Map.put(state.last_call_ended, aor, now_ms()),
+            answered: MapSet.put(state.answered, aor)
+        }
+
+      _ ->
+        drop_call(state, call)
+    end
+  end
+
+  defp do_attempt_ended(state, call, {:rejected, _uri, _code}), do: ended_unanswered(state, call)
+
+  # `:abandoned` while an attempt was in flight (offered set): the caller gave up
+  # — release the reservation and the place. `:abandoned` while parked (no
+  # attempt in flight) is what a RE-POLL reports — the framework has no leg to
+  # report as `{:no_answer, uri}` when a hunt parked on `{:wait, ms}` is asked
+  # again — so the call keeps its place (arrival order, max_wait, tried round);
+  # a real abandon is then the caller process's DOWN, which drops the call.
+  defp do_attempt_ended(state, call, :abandoned) do
+    case Map.get(state.waiting, call) do
+      %{offered: aor} when is_binary(aor) -> drop_call(state, call)
+      %{} = w -> put_in(state.waiting[call], %{w | abandoned: true})
+      nil -> state
+    end
+  end
+
+  # Refused or rang out: the reservation goes, the agent joins the call's tried
+  # round, and the call keeps its place — it will poll again.
+  defp ended_unanswered(state, call) do
+    case Map.get(state.waiting, call) do
+      %{offered: aor} = w when is_binary(aor) ->
+        :ok = Agents.release(aor, call)
+        put_in(state.waiting[call], %{w | offered: nil, tried: MapSet.put(w.tried, aor)})
+
+      _ ->
+        state
+    end
+  end
+
+  # Release the reservation the call holds (if any) and forget the call.
+  defp drop_call(state, call) do
+    case Map.get(state.waiting, call) do
+      %{offered: aor} when is_binary(aor) ->
+        :ok = Agents.release(aor, call)
+        %{state | waiting: Map.delete(state.waiting, call)}
+
+      _ ->
+        %{state | waiting: Map.delete(state.waiting, call)}
+    end
+  end
+
+  # ── wrap-up ─────────────────────────────────────────────────────────────────
+
+  # The wrap-up of an agent who answered a queue call starts when its last
+  # dialog terminates (design §4): the agents table holds the dialogs, so the
+  # row going empty is the signal. Expired wrap-ups are cleared.
+  defp sweep_wrapup(state, now) do
+    state =
+      Enum.reduce(state.answered, state, fn aor, st ->
+        row = Agents.member(aor)
+
+        if row != nil and row.dialogs == %{} do
+          st = %{st | answered: MapSet.delete(st.answered, aor)}
+
+          if st.definition.wrapup > 0 do
+            until = now + st.definition.wrapup * 1000
+            :ok = Agents.set_wrapup(aor, until)
+            %{st | wrapup_until: Map.put(st.wrapup_until, aor, until)}
+          else
+            st
+          end
+        else
+          st
+        end
+      end)
+
+    Enum.reduce(state.wrapup_until, state, fn {aor, until}, st ->
+      if now >= until do
+        :ok = Agents.set_wrapup(aor, nil)
+        %{st | wrapup_until: Map.delete(st.wrapup_until, aor)}
+      else
+        st
+      end
+    end)
+  end
+
+  # ── the row kelescope reads (lot A7) ────────────────────────────────────────
+
+  # The whole row, as `show` renders it plus the live state of each member
+  # and the waiting calls in arrival order with their position, wait, caller
+  # (the From AOR) and offered agent (the AOR being rung, `nil` while parked).
+  # A row is pushed whole, never a diff.
+  defp compute_row(state) do
+    now = now_ms()
+    def = state.definition
+
+    members =
+      for %Kelix.Mod.Queue.Member{} = m <- def.members do
+        %{
+          aor: m.aor,
+          autopaused: m.autopaused,
+          autologin: m.autologin,
+          # an autopaused agent reads as paused, whatever the feeds say (lot A9)
+          state: if(m.autopaused, do: :paused, else: Agents.state(m.aor))
+        }
+      end
+
+    waiting =
+      state.waiting
+      |> Enum.sort_by(fn {_call, w} -> w.arrived_at end)
+      |> Enum.with_index(1)
+      |> Enum.map(fn {{_call, w}, position} ->
+        %{
+          position: position,
+          wait: div(now - w.arrived_at, 1000),
+          caller: w.from,
+          offered: w.offered
+        }
+      end)
+
+    def
+    |> Definition.public()
+    |> Map.merge(%{members: members, waiting: waiting})
+  end
+
+  # Tell the queue service this queue's row changed (a call entered or left), so
+  # it pushes the row to the `subscribe_queues/2` subscribers — but only when the
+  # waiting list actually changed, not on every poll of a parked call.
+  defp maybe_notify(old_waiting, new) do
+    if old_waiting != new.waiting, do: notify_service(new.key)
+    new
+  end
+
+  defp notify_service(key) do
+    case Process.whereis(Kelix.Mod.Queue) do
+      nil -> :ok
+      pid -> send(pid, {:queue_changed, key})
+    end
+  end
+
+  # ── monitoring ──────────────────────────────────────────────────────────────
+
+  defp monitor_caller(state, call, caller) do
+    case Enum.find(state.mons, fn {_ref, c} -> c == call end) do
+      {ref, ^call} ->
+        # already watched; make sure the pid matches (a reused reference is not
+        # expected, but a stale monitor on a dead pid would leak)
+        if Process.alive?(caller), do: state, else: %{state | mons: Map.delete(state.mons, ref)}
+
+      nil ->
+        ref = Process.monitor(caller)
+        %{state | mons: Map.put(state.mons, ref, call)}
+    end
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
+end

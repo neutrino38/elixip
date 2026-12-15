@@ -148,6 +148,7 @@ defmodule Kelix.Mod.Registrar do
         save: 4,
         lookup: 1,
         targets: 2,
+        targets_aor: 1,
         subscribe_register_event: 2,
         unsubscribe_register_event: 2,
         subscribe_domain_counters: 1,
@@ -298,6 +299,40 @@ defmodule Kelix.Mod.Registrar do
           message:
             "targets for #{inspect(SIP.Msg.Ops.target_aor(req))}@#{domain} " <>
               "unavailable: #{inspect(reason)}"
+        )
+
+        :unavailable
+    end
+  end
+
+  @doc """
+  Where to call an AOR, **without a request that names it** — the call-queue
+  case (acd-plan item 2): the caller's request names the queue, the queue
+  chooses `alice@example.com`, and the registrar is asked for that AOR alone.
+
+  Same answer as `targets/2`, same peer: the live contacts of
+  `user@domain`, grouped by Contact `q`, the `aor` field stamped. Accepts the
+  bare AOR string (`"alice@example.com"`, with or without the `sip:` scheme),
+  downcased; the domain is folded to its nominal name.
+
+  Returns `{:ok, peer}`, or `:notfound` (no live binding), `:no_aor` (not a
+  `user@domain`), `:unavailable` (the store or this module could not answer —
+  logged here rather than returned).
+  """
+  @spec targets_aor(String.t()) ::
+          {:ok, %SIP.B2bua.Peer{}} | :notfound | :no_aor | :unavailable
+  def targets_aor(aor) when is_binary(aor) do
+    case Kelix.Module.safe_call(__MODULE__, {:targets_aor, aor}) do
+      {:ok, _peer} = ok ->
+        ok
+
+      atom when atom in [:notfound, :no_aor] ->
+        atom
+
+      {:error, reason} ->
+        Logger.warning(
+          module: __MODULE__,
+          message: "targets for #{inspect(aor)} unavailable: #{inspect(reason)}"
         )
 
         :unavailable
@@ -510,6 +545,10 @@ defmodule Kelix.Mod.Registrar do
 
   def handle_call({:targets, domain, req}, _from, state) do
     {:reply, do_targets(state, domain, req), state}
+  end
+
+  def handle_call({:targets_aor, aor}, _from, state) do
+    {:reply, do_targets_aor(state, aor), state}
   end
 
   def handle_call({:min_expires, domain}, _from, state),
@@ -947,31 +986,54 @@ defmodule Kelix.Mod.Registrar do
 
   defp do_targets(state, domain, req) when is_binary(domain) do
     case SIP.Msg.Ops.target_aor(req) do
-      aor when is_binary(aor) ->
-        domain = fold_alias(domain)
-        aor = downcase(aor)
-
-        case live_contacts(state, domain, aor) do
-          [] ->
-            :notfound
-
-          contacts ->
-            {:ok,
-             %SIP.B2bua.Peer{
-               uris: q_groups(contacts),
-               use_srv: false,
-               ruri: :peer,
-               fork: :parallel,
-               aor: %SIP.Uri{scheme: "sip:", userpart: aor, domain: domain}
-             }}
-        end
-
-      _no_aor ->
-        :no_aor
+      aor when is_binary(aor) -> peer_for(state, domain, aor)
+      _no_aor -> :no_aor
     end
   end
 
   defp do_targets(_state, _domain, _req), do: :no_aor
+
+  # The AOR given whole, as a queue names an agent: `user@domain`.
+  defp do_targets_aor(state, aor) when is_binary(aor) do
+    aor = String.trim(aor)
+
+    aor =
+      if String.slice(aor, 0, 4) |> String.downcase() == "sip:",
+        do: String.slice(aor, 4..-1//1),
+        else: aor
+
+    case String.split(aor, "@") do
+      [user, domain] when user != "" and domain != "" ->
+        peer_for(state, String.downcase(domain), user)
+
+      _ ->
+        :no_aor
+    end
+  end
+
+  defp do_targets_aor(_state, _aor), do: :no_aor
+
+  # One reading of "the peer for this AOR on this domain": fold the alias,
+  # downcase, read the live contacts, group them by q.
+  defp peer_for(state, domain, aor) do
+    domain = fold_alias(domain)
+    aor = downcase(aor)
+
+    case live_contacts(state, domain, aor) do
+      [] ->
+        :notfound
+
+      contacts ->
+        {:ok,
+         %SIP.B2bua.Peer{
+           uris: q_groups(contacts),
+           use_srv: false,
+           ruri: :peer,
+           fork: :parallel,
+           aor: %SIP.Uri{scheme: "sip:", userpart: aor, domain: domain}
+         }}
+    end
+  end
 
   # The contacts as RFC 3261 §16.6 says to try them: one group per q value,
   # highest first, each group a list to ring **together**. Equal q keeps

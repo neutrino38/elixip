@@ -29,18 +29,21 @@ The user-facing counterparts live at the repository root —
 
 | Document | Subject |
 |---|---|
-| [kelixip_roadmap.md](kelixip_roadmap.md) | `queue()` and its objects (trunks, agents, `queue_log`), `Path` generation, usrloc persistence, HA, `radius_billing` |
+| [kelixip_roadmap.md](kelixip_roadmap.md) | `queue()` and its objects (trunks, agents), `Path` generation, usrloc persistence, HA, `radius_billing` |
 | [mcu_server_evolutions.md](mcu_server_evolutions.md) | media-server increments the conferencing module waits on |
 | [sbb_evolutions.md](sbb_evolutions.md) | service building blocks: the catalogue, the published view, the TypeScript side |
 | [integration-fail2ban.md](integration-fail2ban.md) | making kelixip trivially protectable |
 | [fail2ban-plan.md](fail2ban-plan.md) | the build order of the above: the incident struct and its one reporting function, the security log, the shipped filters and jails, what each phase proves |
 | [liveview-adapter.md](liveview-adapter.md) | a real-time web console over kelixip |
 | [moteli-reboot.md](moteli-reboot.md) | RabbitMQ + protobuf control plane for the media servers (2.0) |
-| [DESIGN-PRESENCE.md](DESIGN-PRESENCE.md) | presence: the subscription layer, event packages, the composite state, the ACD |
+| [DESIGN-PRESENCE.md](DESIGN-PRESENCE.md) | presence: the subscription layer, event packages, the composite state |
+| [DESIGN-ACD.md](DESIGN-ACD.md) | call queues: the queue as a target provider, agent login, distribution, announcements |
+| [acd-plan.md](acd-plan.md) | its build order: the framework gaps first, ringback before waiting media |
 | [DESIGN-CHAT.md](DESIGN-CHAT.md) | instant messaging: MESSAGE dispatch, the Silo, chatrooms, attachments, bots |
 | [chat-basic-plan.md](chat-basic-plan.md) | the build order of basic chat: the `chat` function, the page relay, the Silo, phase by phase |
 | [DESIGN-CHAT-MEDIA.md](DESIGN-CHAT-MEDIA.md) | chat attachments: the RCS `fthttp` contract Linphone speaks, the file store behind Apache, the web client |
 | [chat-media-plan.md](chat-media-plan.md) | its build order: the PHP reference server first, Trix, then the Elixir store |
+| [matrix-high-level-plan.md](matrix-high-level-plan.md) | Matrix interop via an HTTPS/JSON client in Trix (Tchap target): chat over the Client-Server API, calls as WebRTC to the MatrixRTC SFU — high level only, the detailed server-side track is [XMPP.md](XMPP.md) |
 
 ## Designed elsewhere
 

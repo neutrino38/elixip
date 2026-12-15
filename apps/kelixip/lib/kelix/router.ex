@@ -200,6 +200,7 @@ defmodule Kelix.Router do
   @spec dispatch(pid | nil, map, Domains.t() | nil) ::
           {:accept, pid} | {:reject, integer, String.t()} | {:reject, integer, String.t(), list}
   def dispatch(dialog_id, req, domains \\ nil) do
+    started = System.monotonic_time()
     domains = domains || Domains.current()
 
     resolved =
@@ -213,14 +214,15 @@ defmodule Kelix.Router do
       # the core would have given, carried by the refusal of the dialog.
       :core ->
         {:reply, code, reason, fields} = Kelix.Options.core_answer()
+        reject_metric(req, code, started)
         {:reject, code, reason, fields}
 
       {:reject, code, reason} ->
-        reject_metric(req, code)
+        reject_metric(req, code, started)
         {:reject, code, reason}
 
       {:reject, code, reason, fields} ->
-        reject_metric(req, code)
+        reject_metric(req, code, started)
         {:reject, code, reason, fields}
 
       {:route, %{domain: domain, function: function, script: script} = resolved} ->
@@ -249,26 +251,52 @@ defmodule Kelix.Router do
         emit_accept(
           InstancePool.accept(route, dialog_id, req, overrides_for(domain, req, conversation)),
           domain.name,
-          function
+          function,
+          started
         )
     end
   end
 
   # routing reject (404 no-domain / 405 method / 489 event package): label by host
   # + method, since no domain or no block was resolved to label it by.
-  defp reject_metric(req, code),
-    do:
-      Kelix.Metrics.Emit.dispatch_rejected(req_host(req) || "unknown", method_function(req), code)
+  defp reject_metric(req, code, started) do
+    domain = req_host(req) || "unknown"
+    function = method_function(req)
+    Kelix.Metrics.Emit.dispatch_rejected(domain, function, code)
+
+    Kelix.Metrics.Emit.dispatch_duration(
+      domain,
+      function,
+      :rejected,
+      System.monotonic_time() - started
+    )
+  end
 
   # single dispatch-metric funnel: label the InstancePool outcome (accepted, or
   # 503 quota / 500 load reject) by the resolved domain + function
-  defp emit_accept({:accept, _pid} = ok, domain, function) do
+  defp emit_accept({:accept, _pid} = ok, domain, function, started) do
     Kelix.Metrics.Emit.dispatch_accepted(domain, function)
+
+    Kelix.Metrics.Emit.dispatch_duration(
+      domain,
+      function,
+      :accepted,
+      System.monotonic_time() - started
+    )
+
     ok
   end
 
-  defp emit_accept({:reject, code, _reason} = rej, domain, function) do
+  defp emit_accept({:reject, code, _reason} = rej, domain, function, started) do
     Kelix.Metrics.Emit.dispatch_rejected(domain, function, code)
+
+    Kelix.Metrics.Emit.dispatch_duration(
+      domain,
+      function,
+      :rejected,
+      System.monotonic_time() - started
+    )
+
     rej
   end
 

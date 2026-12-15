@@ -1,0 +1,251 @@
+# queue
+
+Call queues (ACD, automatic call distribution): a caller dials a **queue** — a
+named object of a dedicated ACD domain — waits, and is connected to the next
+available agent, chosen by the queue's distribution policy. The model is
+asterisk's `app_queue`; the design is
+[docs/design/DESIGN-ACD.md](../../design/DESIGN-ACD.md).
+
+The queue never holds a call leg itself: it answers questions, the scenario
+acts. A script hands a call to a queue with `peer/2` and walks the hunt the
+queue drives (`provider`, `fork: :serial`).
+
+## Loading
+
+```toml
+# config.toml
+[module.registrar]
+[module.presence]
+[module.dialog_state]
+
+[module.queue]
+```
+
+The module reads the registrar (where an agent is reached), the presence
+collection (an agent's own pause) and the dialog feed (is the agent already on
+a call): `validate_config/1` refuses the block when any of the three modules is
+not loaded. The ACD domain is a domain of its own, next to the domain of the
+users (`acd.example.com` next to `example.com`).
+
+Scripts that drive a queue declare it, so they are refused at load time when
+the module is missing instead of failing on the first call:
+
+```elixir
+config(uses_modules: [:queue])
+```
+
+## Parameters
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `queue_file` | path | — (in memory) | Where the queues and their members are kept. Absent: the queues live in memory and a restart forgets them, which the module says at start |
+| `poll_ms` | positive integer | `1000` | How often a waiting call is re-examined, in milliseconds |
+
+## Facades
+
+```elixir
+import Kelix.Mod.Queue
+```
+
+### `peer/2`
+
+```elixir
+peer(sip_ctx, slug) :: {:ok, %SIP.B2bua.Peer{}} | {:error, :unknown_queue | :empty | :down | :timeout}
+```
+
+The peer to forward a call to, to hunt in the queue `slug` of the context's
+(ACD) domain. The peer carries `provider: {Kelix.Mod.Queue, {domain, slug}}`,
+`fork: :serial` and `notify_progress: true`. `{:error, :unknown_queue}` when no
+such queue exists, `{:error, :empty}` when no agent is logged in.
+
+### `Queue.SBB.queue/1` (block) and `announcement/3`
+
+```elixir
+use Kelix.Mod.Queue   # in the script: aliases Queue, requires Queue.SBB
+
+state placing do
+  Queue.SBB.queue()        # slug defaults to the Request-URI's user part
+
+  on_events do
+    {:queue, :connected, _} -> goto(connected, "an agent took the call")
+    {:queue, :exhausted, _} -> scenario_success("no agent took the call")
+    {:queue, :unknown_queue, %{slug: slug}} -> scenario_failure("no such queue")
+    ...
+  end
+end
+```
+
+The whole hunt as one verb (lot A11): the block forwards to the queue, walks
+the hunt the queue drives, answers the caller itself on the outcomes that end the
+call (404/480/503/500), and returns `{:queue, :connected | :exhausted |
+:unknown_queue | :empty | :unavailable | :cancelled | :caller_hung_up |
+:caller_gone | :failed, …}`. The reference scripts are `acd.exs` (ringback),
+`acd-media.exs` (183 + prompt + `182` announcements) and
+`queue-with-auth.exs` (digest first, `@realm` choosing the challenged domain).
+
+```elixir
+announcement(sip_ctx, slug, callid) ::
+  {:ok, %{announce: _, position: _, waiting: _, wait: _, estimate: _}} | {:error, _}
+```
+
+The figures of the announcement document (annex below), read by the script
+that sends the `182 Queued`.
+
+### `agent_login/2,3` and `agent_logout/2,3`
+
+```elixir
+agent_login(sip_ctx, aor, opts \\ []) :: :ok | {:error, :unknown_queue | :not_a_member | :autologin | :bad_aor | :down | :timeout}
+agent_logout(sip_ctx, aor, opts \\ []) :: :ok | {:error, :down | :timeout}
+```
+
+The agent login, called by the login scripts — `register-agent.exs` on the
+REGISTER vector, `subscribe-agent.exs` on the SUBSCRIBE vector with
+`queue: "<slug>"` — the member's `autologin` flag deciding which vector
+applies. A login is an identity the digest proved (`auth_db`).
+
+### `subscribe_queues/2` and `unsubscribe_queues/2`
+
+```elixir
+subscribe_queues(pid, domain) :: {:ok, %{owner: pid(), queues: [map]}} | {:error, :down | :timeout}
+unsubscribe_queues(pid, domain) :: :ok | {:error, :down | :timeout}
+```
+
+The live view: the queues of `domain`, then a push on every change of a queue,
+a waiting call or an agent's state. Reached from the control surface as
+`Kelix.Control.subscribe_queues/2` (what kelescope displays).
+
+## Control commands
+
+`kelictl queue …` / `POST|GET|PUT|PATCH|DELETE /queues…`:
+
+| Command | REST | What it does |
+|---|---|---|
+| `create domain=<d> slug=<s> …` | `POST /queues` | Declare a queue (201, 409 exists, 400 unknown domain); also `create <s>@<d> …` |
+| `list [domain]` | `GET /queues` | List the queues, optionally of one domain |
+| `show <d> <s>` | `GET /queues/:domain/:slug` | One queue: definition and members (404) — also `show <s>@<d>` |
+| `update <d> <s> …` | `PUT/PATCH /queues/:domain/:slug` | Change a queue; the fields not given are kept; also `update <s>@<d> …` |
+| `delete <d> <s>` | `DELETE /queues/:domain/:slug` | Delete a queue — also `delete <s>@<d>` |
+| `member add <d> <s> <aor> [autologin=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists); also `member add <s>@<d> <aor>` |
+| `member rm <d> <s> <aor>` | `DELETE /queues/:domain/:slug/members/:aor` | Remove an agent; also `member rm <s>@<d> <aor>` |
+
+The shell completion follows the same tokens: `kelictl queue show <TAB>` (and
+create / update / delete / every member command) lists the existing queues as
+`slug@domain`, and once the queue is typed, `kelictl queue member rm <s>@<d> <TAB>`
+lists its members as `user@domain`. The module declares those vocabularies itself
+(`values:` on the `slug` and `aor` arguments, answered by the `queue_refs/0` and
+`member_aors/2` facades).
+
+A queue follows its domain: deleting the ACD domain deletes its queues, and
+deleting a users' domain removes its users from every queue.
+
+### Queue fields
+
+| Field | Default | Meaning |
+|---|---|---|
+| `strategy` | `longest_idle` | Distribution policy: `round_robin` or `longest_idle`. Both serve the callers first come, first served |
+| `ring_timeout` | `15` | Seconds one agent rings before the next is tried |
+| `wrapup` | `0` | Seconds an agent is left alone after a call, before it is offered the next one |
+| `max_wait` | `0` (unbounded) | Seconds a caller may wait before the queue gives up |
+| `join_empty` | `false` | May a caller join a queue with no agent logged in |
+| `retry` | `5` | How many agents are tried before the call is failed |
+| `autopause` | `false` | An agent who does not answer is paused automatically |
+| `announce` | `0` (off) | Seconds between two estimated-wait announcements (`182 Queued`) to a waiting caller |
+
+A member carries two flags: `autologin` — `true`: a REGISTER logs the agent in
+(`register-agent.exs`); `false` (default): the login is the SUBSCRIBE to the
+queue (`subscribe-agent.exs`) — and `autopaused`, the queue's own pause flag.
+Login, presence, call occupancy and wrap-up are runtime state and never reach
+the state file.
+
+## Events
+
+`{:kelix_queues, …}` pushes to the subscribers of `subscribe_queues/2` (through
+`Kelix.Control.subscribe_queues/2`): the queues of a domain, their waiting
+calls and the state of their agents, on every change. Each waiting call in a
+pushed row carries its `position`, its `wait` in seconds, its `caller` (the
+INVITE's From AOR, `nil` when the request carried no usable From) and its
+`offered` agent (the AOR being rung, `nil` while the call is parked).
+
+## Examples
+
+```toml
+# config.toml
+[module.registrar]
+[module.presence]
+[module.dialog_state]
+
+[module.queue]
+queue_file = "/var/lib/kelixip/queues.json"
+poll_ms    = 1000
+```
+
+```toml
+# domains.toml — the ACD domain serves the queue with the reference script,
+# the agent login with the SUBSCRIBE vector
+[[domain]]
+name = "acd.example.com"
+
+  [[domain.call]]
+  default = true
+  script  = "acd.exs"
+
+  [[domain.presence]]
+  event-package = "presence"
+  subscribe     = "subscribe-agent.exs"
+```
+
+```bash
+kelictl queue create domain=acd.example.com slug=support ring_timeout=20
+kelictl queue member add acd.example.com support alice@example.com
+```
+
+```elixir
+# acd.exs — the queue is the Request-URI's user part: support@acd.example.com
+case Kelix.Mod.Queue.peer(sip_ctx, "support") do
+  {:ok, peer} -> b2bua_forward(req, peer, false)
+  {:error, :unknown_queue} -> b2bua_reply(req, 404, "Not Found")
+  {:error, :empty} -> b2bua_reply(req, 480, "Temporarily Unavailable")
+end
+```
+
+## Annex — the announcement document (`application/queue+xml`)
+
+With `announce > 0`, a waiting caller is told where it stands: a `182 Queued`
+at entry in the queue, then one every `announce` seconds, carrying this
+document as its body (and a human-readable form of the same figures in its
+reason phrase). All durations are whole **seconds**.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<queue xmlns="urn:ives:kelixip:queue:announcement"
+       domain="acd.example.com" slug="support">
+  <position>2</position>
+  <waiting>3</waiting>
+  <wait>47</wait>
+  <estimate>180</estimate>
+</queue>
+```
+
+| Element | Meaning |
+|---|---|
+| `position` | The call's 1-based rank in the waiting list — `1` is served next |
+| `waiting` | How many calls are waiting in the queue, this one included |
+| `wait` | How long this call has been waiting |
+| `estimate` | Average length of the queue's last served calls (sliding window kept by the queue server), `0` when none was served yet |
+
+The matching reason phrase of the `182` is the same figures in plain text,
+e.g. `Queued: position 2 of 3, waited 47s, estimated wait 3min`.
+
+Rules of emission (lot A10 of `docs/design/acd-plan.md`):
+
+- the `182` is sent on the caller's INVITE **as long as no final response was
+  sent** — the reference scripts stay on `183` early media until an agent
+  answers, so the announcement rides the open INVITE transaction, keeps it
+  alive (beside the periodic `180` of the waiting-media form), and never
+  repeats the SDP of the `183`;
+- if the scenario **has answered `200 OK`** (call already picked up, e.g. by
+  an external SVI), no provisional can ride that INVITE any more: the same
+  document is then sent **in-dialog, in an `INFO`** (`Content-Type:
+  application/queue+xml`), every `announce` seconds — no REFER, no new call;
+- the figures come from the queue server and are read by the script through
+  `Kelix.Mod.Queue.announcement/2` (`position`, `waiting`, `wait`, `estimate`).

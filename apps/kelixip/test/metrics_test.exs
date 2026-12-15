@@ -58,6 +58,30 @@ defmodule Kelix.MetricsTest do
       assert_receive {:event, [:kelix, :dispatch, :rejected], %{count: 1}, %{code: 503}}
     end
 
+    test "dispatch_duration carries domain + function + outcome" do
+      forward([[:kelix, :dispatch, :duration]])
+      Emit.dispatch_duration("example.com", :calls, :accepted, 1234)
+      assert_receive {:event, [:kelix, :dispatch, :duration], %{duration: 1234}, meta}
+      assert meta == %{domain: "example.com", function: :calls, outcome: "accepted"}
+    end
+
+    test "instance_ended emits the bounded outcome label" do
+      forward([[:kelix, :instance, :ended]])
+      Emit.instance_ended(:succeeded)
+      assert_receive {:event, [:kelix, :instance, :ended], %{count: 1}, %{outcome: "succeeded"}}
+    end
+
+    test "security_incident labels by bounded type and realm ('none' when absent)" do
+      forward([[:kelix, :security, :incident]])
+      Emit.security_incident(:auth_failure, "example.com")
+
+      assert_receive {:event, [:kelix, :security, :incident], %{count: 1},
+                      %{type: "auth_failure", realm: "example.com"}}
+
+      Emit.security_incident(:invalid_packet, nil)
+      assert_receive {:event, [:kelix, :security, :incident], %{count: 1}, %{realm: "none"}}
+    end
+
     test "registrar_event carries domain + event" do
       forward([[:kelix, :registrar, :event]])
       Emit.registrar_event("example.com", :registered)
@@ -93,10 +117,11 @@ defmodule Kelix.MetricsTest do
       Emit.mcu_conferences("mcu1", 3)
       assert_receive {:event, [:kelix, :poll, :mcu_conferences], %{count: 3}, %{mcu: "mcu1"}}
 
-      Emit.mcu_participants("mcu1", "c-1", 7)
-
-      assert_receive {:event, [:kelix, :poll, :mcu_participants], %{count: 7},
-                      %{mcu: "mcu1", conference: "c-1"}}
+      # the conference uid is deliberately not in the metadata: the exported
+      # `kelix_mcu_participants` is a histogram, a per-conference label would be
+      # unbounded cardinality
+      Emit.mcu_participants("mcu1", 7)
+      assert_receive {:event, [:kelix, :poll, :mcu_participants], %{count: 7}, %{mcu: "mcu1"}}
 
       # a boolean gauge is exported as 1/0, which is what Prometheus wants
       Emit.mcu_mediaserver_up("mcu1", false)
@@ -105,6 +130,13 @@ defmodule Kelix.MetricsTest do
   end
 
   describe "Poller" do
+    test "sample/0 emits build_info with the app version (always 1)" do
+      forward([[:kelix, :poll, :build_info]])
+      assert :ok = Poller.sample()
+      assert_receive {:event, [:kelix, :poll, :build_info], %{value: 1}, %{version: version}}
+      assert is_binary(version) and version != ""
+    end
+
     test "sample/0 emits the total-active gauge from InstancePool" do
       forward([[:kelix, :poll, :calls_total]])
       assert :ok = Poller.sample()
@@ -150,6 +182,12 @@ defmodule Kelix.MetricsTest do
       Emit.dispatch_accepted("example.com", :registrar)
       Emit.dispatch_rejected("example.com", :calls, 503)
 
+      # the poller's build_info gauge and the participants histogram aggregate too
+      wait_for_handlers([:kelix, :poll, :build_info])
+      wait_for_handlers([:kelix, :poll, :mcu_participants])
+      assert :ok = Poller.sample()
+      Emit.mcu_participants("mcu1", 7)
+
       text = TelemetryMetricsPrometheus.Core.scrape(name)
 
       assert text =~
@@ -157,10 +195,14 @@ defmodule Kelix.MetricsTest do
 
       assert text =~ "kelix_dispatch_rejected_count"
       assert text =~ ~s(code="503")
+      assert text =~ "kelix_build_info{version=\""
+      assert text =~ "kelix_mcu_participants_bucket"
+      # no per-conference label anywhere in the exposition
+      refute text =~ "conference="
     end
 
-    test "scrape/0 returns a string (\"\" when no reporter is attached)" do
-      assert is_binary(Metrics.scrape())
+    test "scrape/0 is :error when no reporter is attached (never an empty 200)" do
+      assert :error = Metrics.scrape()
     end
   end
 
@@ -168,10 +210,20 @@ defmodule Kelix.MetricsTest do
     @opts Kelix.Metrics.Router.init([])
     defp call(conn), do: Kelix.Metrics.Router.call(conn, @opts)
 
-    test "GET /metrics returns Prometheus text (200)" do
+    test "GET /metrics returns Prometheus text (200, version=0.0.4) when the reporter runs" do
+      start_supervised!({TelemetryMetricsPrometheus.Core, metrics: Metrics.metrics(), name: :kelix_prometheus})
+      wait_for_handlers([:kelix, :poll, :build_info])
+      assert :ok = Poller.sample()
+
       conn = call(conn(:get, "/metrics"))
       assert conn.status == 200
-      assert get_resp_header(conn, "content-type") |> hd() =~ "text/plain"
+      assert get_resp_header(conn, "content-type") |> hd() =~ "text/plain; version=0.0.4; charset=utf-8"
+      assert conn.resp_body =~ "kelix_build_info{version=\""
+    end
+
+    test "GET /metrics is 503 when no reporter is attached" do
+      conn = call(conn(:get, "/metrics"))
+      assert conn.status == 503
     end
 
     test "GET /health is 200 ready when the config surfaces are up" do

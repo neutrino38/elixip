@@ -445,6 +445,7 @@ defmodule Kelix.InstancePool do
         _ -> :failed
       end
 
+    Kelix.Metrics.Emit.instance_ended(key)
     {:noreply, bump(state, key)}
   end
 

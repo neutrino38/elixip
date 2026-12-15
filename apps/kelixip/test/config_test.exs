@@ -475,7 +475,12 @@ defmodule Kelix.ConfigTest do
 
     test "present → enabled with loopback defaults" do
       assert {:ok, cfg} = Config.parse("[metrics]\nport = 9095")
-      assert cfg.metrics == %{enabled: true, addr: "127.0.0.1", port: 9095}
+      assert cfg.metrics == %{enabled: true, addr: "127.0.0.1", port: 9095, interval_ms: 15_000}
+    end
+
+    test "interval_ms overrides the poller's tick" do
+      assert {:ok, cfg} = Config.parse("[metrics]\ninterval_ms = 5000")
+      assert cfg.metrics.interval_ms == 5_000
     end
 
     test "unknown key is rejected" do
@@ -487,12 +492,17 @@ defmodule Kelix.ConfigTest do
       assert {:error, msg} = Config.parse("[metrics]\nport = 0")
       assert msg =~ "must be a port"
     end
+
+    test "non-positive interval_ms is rejected" do
+      assert {:error, msg} = Config.parse("[metrics]\ninterval_ms = 0")
+      assert msg =~ "interval_ms"
+    end
   end
 
   test "defaults when sections are absent" do
     assert {:ok, cfg} = Config.parse("")
     assert cfg.node_name == "kelixip@127.0.0.1"
-    assert cfg.user_agent == "Kelixip/1.9.1"
+    assert cfg.user_agent == "Kelixip/1.10.0"
     assert cfg.log.target == "stdout"
     assert cfg.listen == []
   end

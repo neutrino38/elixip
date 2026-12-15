@@ -632,10 +632,10 @@ defmodule Kelix.Mod.McuAdminTest do
       assert_received {:telemetry, [:kelix, :poll, :mcu_up], %{up: 1}, %{mcu: "mcu1"}}
       assert_received {:telemetry, [:kelix, :poll, :mcu_conferences], %{count: 1}, %{mcu: "mcu1"}}
 
+      # no conference label: kelix_mcu_participants is a histogram, a per-conference
+      # label would be unbounded cardinality
       assert_received {:telemetry, [:kelix, :poll, :mcu_participants], %{count: 1},
-                       %{mcu: "mcu1", conference: uid}}
-
-      assert uid == ctx.uid
+                       %{mcu: "mcu1"}}
     end
 
     test "the call funnel counts a join and a rejection by its SIP code", ctx do

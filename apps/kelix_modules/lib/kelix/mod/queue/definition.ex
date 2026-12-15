@@ -1,0 +1,241 @@
+defmodule Kelix.Mod.Queue.Member do
+  @moduledoc """
+  One member (agent) of a queue: a full AOR on a domain this node serves —
+  `alice@example.com` — plus two flags that live in the state file (design
+  `docs/design/DESIGN-ACD.md` §4, decision 6):
+
+    * `autopaused` — the queue's own pause flag;
+    * `autologin` — the agent's login mode (lot A5): when `true` a REGISTER
+      logs the agent in (register = login, `register-agent.exs`); when `false`
+      (the default) the login is the SUBSCRIBE to the queue
+      (`subscribe-agent.exs`).
+
+  Login, presence, call occupancy and wrap-up are runtime state and never
+  reach the file.
+  """
+
+  defstruct aor: nil, autopaused: false, autologin: false
+
+  @type t :: %__MODULE__{aor: String.t(), autopaused: boolean(), autologin: boolean()}
+
+  @doc """
+  Parse `user@domain` as kelictl (a string) and the API (JSON) give it.
+  Downcased. `fields` may carry `"autologin"` (a boolean, or `"true"` /
+  `"false"` from kelictl) to set the agent's login mode; absent leaves the
+  default, login by SUBSCRIBE.
+  """
+  @spec parse(term(), map()) :: {:ok, t()} | {:error, String.t()}
+  def parse(value, fields \\ %{}) when is_map(fields) do
+    with {:ok, %__MODULE__{} = member} <- parse_aor(value) do
+      case Map.fetch(fields, "autologin") do
+        :error ->
+          {:ok, member}
+
+        {:ok, v} when is_boolean(v) ->
+          {:ok, %{member | autologin: v}}
+
+        {:ok, "true"} ->
+          {:ok, %{member | autologin: true}}
+
+        {:ok, "false"} ->
+          {:ok, %{member | autologin: false}}
+
+        {:ok, v} ->
+          {:error, "autologin must be true or false, got #{inspect(v)}"}
+      end
+    end
+  end
+
+  defp parse_aor(value) when is_binary(value) do
+    case String.split(String.trim(value), "@") do
+      [user, host] when user != "" and host != "" ->
+        {:ok, %__MODULE__{aor: String.downcase(String.trim(value))}}
+
+      _ ->
+        {:error, "aor must be user@domain, got #{inspect(value)}"}
+    end
+  end
+
+  defp parse_aor(other), do: {:error, "aor must be user@domain, got #{inspect(other)}"}
+
+  @doc "The member's own domain, read off its AOR."
+  @spec domain(t()) :: String.t()
+  def domain(%__MODULE__{aor: aor}), do: aor |> String.split("@") |> List.last()
+end
+
+defmodule Kelix.Mod.Queue.Definition do
+  @moduledoc """
+  One call queue: its definition and its members — never a runtime state (no
+  login, no waiting call, no counter, no wrap-up timer), design
+  `docs/design/DESIGN-ACD.md` §4.
+
+  `build/2` is the single reading of what an operator typed, from kelictl
+  (every value a string) or from the API (JSON values), for a creation as for a
+  partial update — so the two frontals, and the state file, cannot disagree on
+  what a field means.
+  """
+
+  alias Kelix.Mod.Queue.Member
+
+  @strategies ~w(round_robin longest_idle)
+
+  @fields ~w(domain slug strategy ring_timeout wrapup max_wait join_empty retry autopause announce)
+
+  @type t :: %__MODULE__{}
+
+  defstruct domain: nil,
+            slug: nil,
+            strategy: "longest_idle",
+            ring_timeout: 15,
+            wrapup: 0,
+            max_wait: 0,
+            join_empty: false,
+            retry: 5,
+            autopause: false,
+            announce: 0,
+            members: []
+
+  @doc "The argument names `build/2` reads, for the control declarations."
+  def fields(), do: @fields
+
+  @doc "The distribution policies."
+  def strategies(), do: @strategies
+
+  @doc """
+  A queue from `args` laid over `base` (a creation starts from the defaults, an
+  update from the queue as it stands). `{:ok, queue}` or `{:error, message}`.
+  """
+  @spec build(map(), t()) :: {:ok, t()} | {:error, String.t()}
+  def build(args, %__MODULE__{} = base \\ %__MODULE__{}) when is_map(args) do
+    with {:ok, q} <- put_string(base, args, "domain", &String.downcase/1),
+         {:ok, q} <- put_string(q, args, "slug", &String.downcase/1),
+         {:ok, q} <- put_enum(q, args, "strategy", @strategies),
+         {:ok, q} <- put_non_neg_int(q, args, "ring_timeout"),
+         {:ok, q} <- put_non_neg_int(q, args, "wrapup"),
+         {:ok, q} <- put_non_neg_int(q, args, "max_wait"),
+         {:ok, q} <- put_bool(q, args, "join_empty"),
+         {:ok, q} <- put_pos_int(q, args, "retry"),
+         {:ok, q} <- put_bool(q, args, "autopause"),
+         {:ok, q} <- put_non_neg_int(q, args, "announce"),
+         :ok <- check_required(q),
+         :ok <- check_slug(q.slug) do
+      {:ok, q}
+    end
+  end
+
+  @doc "What `show` and `list` display: the whole definition, members as rows."
+  @spec public(t()) :: map()
+  def public(%__MODULE__{} = q) do
+    q
+    |> Map.from_struct()
+    |> Map.update(:members, [], fn members ->
+      for %Member{} = m <- members,
+          do: %{aor: m.aor, autopaused: m.autopaused, autologin: m.autologin}
+    end)
+  end
+
+  # ── fields ──────────────────────────────────────────────────────────────────
+
+  # A key absent leaves the field as it was.
+  defp fetch(args, key) do
+    case Map.fetch(args, key) do
+      {:ok, value} -> {:ok, value}
+      :error -> :absent
+    end
+  end
+
+  defp put_string(q, args, key, norm) do
+    case fetch(args, key) do
+      :absent -> {:ok, q}
+      {:ok, v} when v in [nil, ""] -> {:ok, Map.put(q, field(key), nil)}
+      {:ok, v} when is_binary(v) -> {:ok, Map.put(q, field(key), norm.(String.trim(v)))}
+      {:ok, v} -> {:error, "#{key} must be a string, got #{inspect(v)}"}
+      error -> error
+    end
+  end
+
+  defp put_enum(q, args, key, values) do
+    case fetch(args, key) do
+      :absent ->
+        {:ok, q}
+
+      {:ok, v} when is_binary(v) ->
+        v = String.trim(v)
+
+        if v in values do
+          {:ok, Map.put(q, field(key), v)}
+        else
+          {:error, "#{key} must be one of #{Enum.join(values, " | ")}, got #{inspect(v)}"}
+        end
+
+      {:ok, v} ->
+        {:error, "#{key} must be a string, got #{inspect(v)}"}
+
+      error ->
+        error
+    end
+  end
+
+  defp put_bool(q, args, key) do
+    case fetch(args, key) do
+      :absent -> {:ok, q}
+      {:ok, v} when is_boolean(v) -> {:ok, Map.put(q, field(key), v)}
+      {:ok, "true"} -> {:ok, Map.put(q, field(key), true)}
+      {:ok, "false"} -> {:ok, Map.put(q, field(key), false)}
+      {:ok, v} -> {:error, "#{key} must be true or false, got #{inspect(v)}"}
+      error -> error
+    end
+  end
+
+  defp put_pos_int(q, args, key), do: put_int(q, args, key, &(&1 > 0), "a positive integer")
+
+  defp put_non_neg_int(q, args, key),
+    do: put_int(q, args, key, &(&1 >= 0), "a non-negative integer")
+
+  defp put_int(q, args, key, accept, what) do
+    case fetch(args, key) do
+      :absent ->
+        {:ok, q}
+
+      {:ok, v} when is_integer(v) ->
+        if accept.(v),
+          do: {:ok, Map.put(q, field(key), v)},
+          else: {:error, "#{key} must be #{what}, got #{inspect(v)}"}
+
+      {:ok, v} when is_binary(v) ->
+        case Integer.parse(String.trim(v)) do
+          {n, ""} ->
+            if accept.(n),
+              do: {:ok, Map.put(q, field(key), n)},
+              else: {:error, "#{key} must be #{what}, got #{inspect(v)}"}
+
+          _ ->
+            {:error, "#{key} must be #{what}, got #{inspect(v)}"}
+        end
+
+      {:ok, v} ->
+        {:error, "#{key} must be #{what}, got #{inspect(v)}"}
+
+      error ->
+        error
+    end
+  end
+
+  defp field(key), do: String.to_existing_atom(key)
+
+  defp check_required(q) do
+    cond do
+      is_nil(q.domain) or q.domain == "" -> {:error, "domain is required"}
+      is_nil(q.slug) or q.slug == "" -> {:error, "slug is required"}
+      true -> :ok
+    end
+  end
+
+  defp check_slug(slug) do
+    if slug =~ ~r/^[a-z0-9][a-z0-9._-]*$/ do
+      :ok
+    else
+      {:error, "slug must be a lowercase name (letters, digits, . _ -), got #{inspect(slug)}"}
+    end
+  end
+end

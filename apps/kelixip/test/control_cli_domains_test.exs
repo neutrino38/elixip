@@ -42,6 +42,7 @@ defmodule Kelix.Control.CLIDomainsTest do
                    "domain first.example deleted (v#{Kelix.Domains.current().version}): " <>
                      "0 scenario(s) asked to stop\n" <>
                      "  presence: not loaded, nothing held\n" <>
+                     "  queue: not loaded, nothing held\n" <>
                      "  registrar: not loaded, nothing held"
         end)
 
