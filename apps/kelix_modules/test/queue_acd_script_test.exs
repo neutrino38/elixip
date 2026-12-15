@@ -275,4 +275,42 @@ defmodule Kelix.Mod.Queue.AcdScriptTest do
     # after max_wait (1 s) of waiting the hunt is exhausted: a final response
     assert_receive {:sip_mockup, {:response_sent, 480, _}}, 5_000
   end
+
+  # Regression: a ring timeout makes b2bua_try_next/0 CANCEL the ringing branch;
+  # the 487 answering that CANCEL used to be relayed to the caller (the framework
+  # never hunts on a 487), ending the call at once instead of re-hunting until
+  # max_wait.
+  test "a ring timeout re-hunts until max_wait: the cancelled branch's 487 never reaches the caller" do
+    {:ok, _} =
+      Queue.handle_control("update", %{
+        "domain" => @acd_domain,
+        "slug" => @slug,
+        "ring_timeout" => "1",
+        "retry" => "1",
+        "max_wait" => "4"
+      })
+
+    {_aor, bob_handset} = agent("bob-d", "a6-bob-d")
+    alice_tp = peer!(handset("alice", "a6-d"))
+    _bob_tp = peer!(bob_handset)
+
+    Mockup.inject(alice_tp, invite("a6-d", "a6-call-4"))
+
+    assert_receive {:sip_mockup, {:response_sent, 180, _}}, 5_000
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, first}}, 5_000
+    assert first.ruri.userpart == "bob-d"
+
+    # ring timeout (1 s): the hunt CANCELs the branch and parks the call for
+    # retry (1 s). The mockup answers 200 to the CANCEL then 487 to the INVITE —
+    # that 487 must NOT be relayed to the caller while the hunt is on.
+    refute_receive {:sip_mockup, {:response_sent, 487, _}}, 2_000
+
+    # after retry, the same agent is rung again
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, second}}, 5_000
+    assert second.ruri.userpart == "bob-d"
+    refute_receive {:sip_mockup, {:response_sent, 487, _}}, 1_500
+
+    # max_wait (4 s) over: the caller finally gets the final — 480, not a 487
+    assert_receive {:sip_mockup, {:response_sent, 480, _}}, 10_000
+  end
 end

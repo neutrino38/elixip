@@ -137,6 +137,20 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
         b2bua_forward_reply(resp)
         goto(wait_ack, "an agent took the call")
 
+      # A 487 answers the CANCEL b2bua_try_next/0 sent the ringing branch, and
+      # the framework never hunts on a 487 (@never_retry): forward_reply would
+      # relay it to the caller and end his INVITE. While the hunt is still on
+      # (parked for retry, or another agent ringing) it is NOT the call's
+      # answer — the final comes from :serial_exhausted or an agent's 200.
+      {:outbound, {487, resp, _trans, _dlg}} ->
+        if b2bua_hunting?() do
+          stay("487 from the branch we cancelled; the hunt goes on")
+        else
+          b2bua_forward_reply(resp)
+          b2bua_reply_on(:caller, last_uas_req(), 480, "Temporarily Unavailable")
+          sbb_return({:queue, :exhausted, %{code: 487}})
+        end
+
       {:outbound, {code, resp, _trans, _dlg}} when code >= 300 ->
         b2bua_forward_reply(resp)
 
