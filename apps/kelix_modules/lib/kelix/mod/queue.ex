@@ -514,7 +514,9 @@ defmodule Kelix.Mod.Queue do
   queue view, through `Kelix.Control.subscribe_queues/2`. Answers
   `{:ok, %{owner: pid, queues: rows}}`, one row per queue as `show` renders
   it plus each member's live `state` and the `waiting` calls with their
-  `position` and `wait`; `pid` then receives `{:kelix_queues, domain, {:upsert, row}}`
+  `position`, `wait`, `caller` (the From AOR, `nil` when the request carried
+  no usable From) and `offered` (the agent AOR being rung, `nil` while parked);
+  `pid` then receives `{:kelix_queues, domain, {:upsert, row}}`
   (a whole row, never a diff) at each member state change and each call entering
   or leaving, and `{:kelix_queues, domain, {:remove, slug}}` when a queue is
   deleted. Plus the facade errors `:down` / `:timeout`.

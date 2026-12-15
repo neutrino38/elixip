@@ -196,8 +196,8 @@ when one logs in; `max_wait` ends the call with a final response.
 ### A7 — the push
 
 - `Kelix.Control.subscribe_queues/2` and the `{:kelix_queues, …}` push: the
-  definition, each member with its state, the waiting calls with their position
-  and wait.
+  definition, each member with its state, the waiting calls with their position,
+  wait, caller (From AOR) and offered agent.
 
 Proves: a subscriber receives the row at each member state change and at each
 call entering or leaving.

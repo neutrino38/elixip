@@ -161,7 +161,10 @@ the state file.
 
 `{:kelix_queues, …}` pushes to the subscribers of `subscribe_queues/2` (through
 `Kelix.Control.subscribe_queues/2`): the queues of a domain, their waiting
-calls and the state of their agents, on every change.
+calls and the state of their agents, on every change. Each waiting call in a
+pushed row carries its `position`, its `wait` in seconds, its `caller` (the
+INVITE's From AOR, `nil` when the request carried no usable From) and its
+`offered` agent (the AOR being rung, `nil` while the call is parked).
 
 ## Examples
 

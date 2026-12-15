@@ -37,8 +37,9 @@ defmodule Kelix.Mod.Queue.Server do
   #   key            {domain, slug}
   #   definition     Definition.t()
   #   poll_ms        the {:wait, ms} answered when nobody is available
-  #   waiting        %{call => %{caller: pid, callid: binary, arrived_at: ms,
-  #                             tried: MapSet, retry_until: nil | ms,
+  #   waiting        %{call => %{caller: pid, from: aor | nil, callid: binary,
+  #                             arrived_at: ms, tried: MapSet,
+  #                             retry_until: nil | ms,
   #                             offered: nil | aor, offered_at: nil | ms,
   #                             abandoned: bool}}
   #   mons           %{monitor_ref => call} of the calling processes watched
@@ -94,8 +95,9 @@ defmodule Kelix.Mod.Queue.Server do
 
   @doc """
   The whole row of the queue — what `show` renders, plus each member's
-  live `state` and the `waiting` calls with their `position` and `wait` — the
-  row `subscribe_queues/2` pushes to kelescope (lot A7 of `acd-plan.md`).
+  live `state` and the `waiting` calls with their `position`, `wait`, `caller`
+  (the From AOR) and `offered` agent — the row `subscribe_queues/2` pushes to
+  kelescope (lot A7 of `acd-plan.md`).
   """
   @spec row({String.t(), String.t()}) :: map() | {:error, :not_found}
   def row(key) do
@@ -220,6 +222,7 @@ defmodule Kelix.Mod.Queue.Server do
         nil ->
           put_in(state.waiting[call], %{
             caller: caller,
+            from: SIP.Msg.Ops.address_of_record(req, :from),
             callid: Map.get(req, :callid),
             arrived_at: now,
             tried: MapSet.new(),
@@ -626,8 +629,9 @@ defmodule Kelix.Mod.Queue.Server do
   # ── the row kelescope reads (lot A7) ────────────────────────────────────────
 
   # The whole row, as `show` renders it plus the live state of each member
-  # and the waiting calls in arrival order with their position and wait. A row is
-  # pushed whole, never a diff.
+  # and the waiting calls in arrival order with their position, wait, caller
+  # (the From AOR) and offered agent (the AOR being rung, `nil` while parked).
+  # A row is pushed whole, never a diff.
   defp compute_row(state) do
     now = now_ms()
     def = state.definition
@@ -648,7 +652,12 @@ defmodule Kelix.Mod.Queue.Server do
       |> Enum.sort_by(fn {_call, w} -> w.arrived_at end)
       |> Enum.with_index(1)
       |> Enum.map(fn {{_call, w}, position} ->
-        %{position: position, wait: div(now - w.arrived_at, 1000)}
+        %{
+          position: position,
+          wait: div(now - w.arrived_at, 1000),
+          caller: w.from,
+          offered: w.offered
+        }
       end)
 
     def

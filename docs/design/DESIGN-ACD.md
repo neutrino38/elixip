@@ -369,7 +369,8 @@ Declared through `describe_control/0`, so the REST API has the same commands.
 
 `show` is whole: the definition, each member with its state (`available`,
 `ringing`, `on_call`, `wrapup`, `paused`, `absent`, `logged_out`) and the
-waiting calls with their position and wait.
+waiting calls with their position, wait, caller (the From AOR) and offered
+agent (the AOR being rung, `nil` while parked).
 
 **Push.** `Kelix.Control.subscribe_queues(pid, domain)` answers the queues of a
 domain as `show` renders them, then pushes

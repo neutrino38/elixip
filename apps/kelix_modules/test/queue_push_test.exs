@@ -8,7 +8,8 @@ defmodule Kelix.Mod.Queue.PushTest do
   `{:kelix_queues, domain, {:remove, slug}}` when a queue is deleted.
 
   The row is what `show` renders plus each member's live `state` and the
-  `waiting` calls with their `position` and `wait`.
+  `waiting` calls with their `position`, `wait`, `caller` (the From AOR) and
+  `offered` agent.
   """
   use ExUnit.Case, async: false
   import SIP.Test.Wait
@@ -162,17 +163,67 @@ defmodule Kelix.Mod.Queue.PushTest do
 
     # a call asks for a target and is parked: it enters the waiting list
     call = make_ref()
-    assert {:wait, _} = Queue.next_target(@support, call, %{method: :INVITE, callid: "push-1"})
+
+    assert {:wait, _} =
+             Queue.next_target(@support, call, %{
+               method: :INVITE,
+               callid: "push-1",
+               from: %SIP.Uri{userpart: "+33612345678", domain: @domain}
+             })
 
     row = wait_waiting(1)
-    assert [%{position: 1, wait: wait}] = row.waiting
+
+    assert [%{position: 1, wait: wait, caller: caller, offered: offered}] = row.waiting
     assert is_integer(wait) and wait >= 0
+    assert caller == "+33612345678@#{@domain}"
+    # parked: nobody is being rung
+    assert offered == nil
 
     # the call is answered and leaves: the waiting list is empty again
     assert :ok =
              Queue.attempt_ended(@support, call, {:answered, %SIP.Uri{userpart: "bob", domain: @domain}})
 
     assert wait_waiting(0).waiting == []
+  end
+
+  test "a call being rung pushes the row with the offered agent" do
+    {:ok, %{queues: [_]}} = Kelix.Control.subscribe_queues(self(), @acd_domain)
+
+    register("bob")
+    publish("bob")
+    assert :ok = Agents.login(@bob)
+    assert wait_member_state(@bob, :available)
+
+    call = make_ref()
+
+    assert {:ok, _rung, _opts} =
+             Queue.next_target(@support, call, %{
+               method: :INVITE,
+               callid: "push-2",
+               from: %SIP.Uri{userpart: "+33698765432", domain: @domain}
+             })
+
+    row = wait_offered()
+
+    assert [%{position: 1, caller: caller, offered: offered}] = row.waiting
+    assert caller == "+33698765432@#{@domain}"
+    assert offered == @bob
+  end
+
+  # Wait for an upsert of the support queue whose first waiting call has an
+  # offered agent, consuming the intermediate rows.
+  defp wait_offered do
+    receive do
+      {:kelix_queues, @acd_domain, {:upsert, row}} ->
+        if row.slug == "support" and
+             match?([%{offered: offered} | _] when offered != nil, row.waiting) do
+          row
+        else
+          wait_offered()
+        end
+    after
+      5_000 -> flunk("no upsert of support with an offered agent")
+    end
   end
 
   test "deleting the queue pushes :remove" do
