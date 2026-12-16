@@ -97,9 +97,7 @@ defmodule Kelix.Mod.Queue.Definition do
   what a field means.
   """
 
-  alias Kelix.Mod.Queue.Member
-
-  @strategies ~w(round_robin longest_idle)
+  alias Kelix.Mod.Queue.{Member, Policy}
 
   @fields ~w(domain slug strategy ring_timeout wrapup max_wait join_empty retry autopause announce)
 
@@ -120,8 +118,8 @@ defmodule Kelix.Mod.Queue.Definition do
   @doc "The argument names `build/2` reads, for the control declarations."
   def fields(), do: @fields
 
-  @doc "The distribution policies."
-  def strategies(), do: @strategies
+  @doc "The distribution policies — the names the registered modules declare."
+  def strategies(), do: Policy.names()
 
   @doc """
   A queue from `args` laid over `base` (a creation starts from the defaults, an
@@ -131,7 +129,7 @@ defmodule Kelix.Mod.Queue.Definition do
   def build(args, %__MODULE__{} = base \\ %__MODULE__{}) when is_map(args) do
     with {:ok, q} <- put_string(base, args, "domain", &String.downcase/1),
          {:ok, q} <- put_string(q, args, "slug", &String.downcase/1),
-         {:ok, q} <- put_enum(q, args, "strategy", @strategies),
+         {:ok, q} <- put_enum(q, args, "strategy", Policy.names()),
          {:ok, q} <- put_non_neg_int(q, args, "ring_timeout"),
          {:ok, q} <- put_non_neg_int(q, args, "wrapup"),
          {:ok, q} <- put_non_neg_int(q, args, "max_wait"),
