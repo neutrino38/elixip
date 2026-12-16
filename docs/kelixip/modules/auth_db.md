@@ -334,6 +334,89 @@ that does not answer within `call_timeout_ms` is reported, never joined. The one
 thing it refuses is an argument (it takes none), which exits `2` rather than being
 silently ignored.
 
+### The `user …` commands — the registered accounts
+
+The same table the verdicts read can be listed and edited from `kelictl` / REST
+(kelescope's `/users` panel). The **realm of an account is the domain's canonical
+name** (aliases fold to it), exactly as `lookup_ha1/2` reads it.
+
+```
+kelictl auth_db user list [domain]
+kelictl auth_db user show <user@domain>
+kelictl auth_db user create <user@domain> <password>        # or username=… domain=…
+kelictl auth_db user update <user@domain> [new_aor=…] [password=…]
+kelictl auth_db user delete <user@domain>
+```
+
+REST, on the declarations (`GET /modules/auth_db` lists them):
+
+| Command | Route |
+|---|---|
+| `user list` | `GET /modules/auth_db/users?domain=…` |
+| `user show` | `GET /modules/auth_db/users/:aor` |
+| `user create` | `POST /modules/auth_db/users` → `201` |
+| `user update` | `PUT`/`PATCH /modules/auth_db/users/:aor` |
+| `user delete` | `DELETE /modules/auth_db/users/:aor` |
+
+Args are string-keyed on both frontals (`aor`, `username` + `domain`, `password`,
+`new_aor`, `domain`, plus `admin` — the operator identity, traced in the node's
+audit log like every module command). The refusals, in this order — the base, the
+arguments, the domain, then the write:
+
+| Command | Errors |
+|---|---|
+| `user list` | `:unknown_domain` (400), `:down` (503) |
+| `user show` | `:not_found` (404), `:down` |
+| `user create` | `:invalid`, `:unknown_domain` (400), `:exists` (409), `:down` (503) |
+| `user update` | `:invalid`, `:not_found` (404), `:exists` (409), `:unknown_domain` (400), `:down` |
+| `user delete` | `:not_found` (404), `:down` |
+
+`kelictl` maps them to its existing exit codes (2 usage, 3 not found, 4 conflict,
+5 unavailable). `user update` needs at least one of `new_aor` / `password`; moving an
+account to another served domain re-salts its HA1 with the new realm when a
+password is given.
+
+**The cleartext password only ever transits in `create`/`update`**: the node
+hashes it to `ha1 = H(username : realm : password)` (`md5` or `sha256`, per
+`password_hash`) *before* the INSERT/UPDATE. It is never stored in clear, never
+returned by `list`/`show`, never logged — not even partially; the audit line
+carries the command, the AOR and the `admin`, nothing else. On a command line the
+password lands in the shell history (`kelictl auth_db help user create` says so);
+prefer the REST API. And **no reply ever carries the HA1**: a row is
+`%{username, domain, ha1_set}` — `ha1_set` only says whether a password is
+defined.
+
+Every successful write also pushes the change to the domain's subscribers (below).
+
+## Live view: `subscribe_subscribers/2`
+
+`Kelix.Control.subscribe_subscribers(pid, domain)` /
+`unsubscribe_subscribers(pid, domain)` — kelescope's `/users` panel subscribes
+per domain; `domain` is matched like inbound traffic (name **and** aliases,
+case-insensitively) and answered with the canonical name:
+
+```elixir
+{:ok, %{domain: String.t(), owner: pid() | nil, subscribers: [row]}} | {:error, :not_found}
+```
+
+`row` is `%{username: String.t(), domain: String.t(), ha1_set: boolean()}` — never
+the HA1 nor any secret. `pid` then receives, at each change of an account of that
+domain only:
+
+```elixir
+{:kelix_subscribers, domain, {:upsert, row}}     # account created or changed
+{:kelix_subscribers, domain, {:remove, aor}}      # account deleted; aor = "user@domain"
+```
+
+`owner` is the module's service process holding the subscription — monitor it and
+re-subscribe on `:DOWN` (a module restart drops the subscribers with the pool).
+`owner: nil` with an empty list means the module runs without a link to its base;
+`{:error, :down}` means the base did not answer the snapshot's SELECT (tell the two
+apart with `auth_db show`). A node that does not load `auth_db` at all answers
+`owner: nil, subscribers: []`; an older node without the function answers
+`{:badrpc, :undef}` over RPC, read the same way. Subscribers are monitored and
+dropped on their `:DOWN`.
+
 ## Events
 
 None.
