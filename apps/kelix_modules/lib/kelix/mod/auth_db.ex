@@ -28,11 +28,33 @@ defmodule Kelix.Mod.AuthDb do
   The link itself — a permanent pool, opened over **TLS first** and only falling
   back to cleartext when `allow_insecure_db_connection` says so — belongs to
   `Kelix.Mod.AuthDb.Pool`, which is also what `kelictl auth_db show` reports.
+
+  ## The registered accounts (kelescope's `/users` panel)
+
+  On top of the verdict, the module reads and writes the `subscriber` table
+  itself — the SQL lives in `Kelix.Mod.AuthDb.Users`:
+
+    * `subscribe_subscribers/2` / `unsubscribe_subscribers/2` — the live view,
+      through `Kelix.Control.subscribe_subscribers/2`: a snapshot of the domain's
+      accounts (`%{username, domain, ha1_set}` — **never the HA1**), then
+      `{:kelix_subscribers, domain, {:upsert, row}}` /
+      `{:kelix_subscribers, domain, {:remove, aor}}` at each change;
+    * the `user list|show|create|update|delete` control commands
+      (`describe_control/0`), the write ones hashing the cleartext password into
+      HA1 before it reaches the base — the password is never stored in clear,
+      never returned, never logged.
+
+  The module is therefore a GenServer service (`Kelix.Mod.AuthDb`) supervising the
+  pool (`:rest_for_one`: a pool that restarts takes the subscriptions with it),
+  exactly like `queue`. The verdict facades never go through the service — a
+  REGISTER is never queued behind a kelictl command.
   """
+  use GenServer
   @behaviour Kelix.Module
   require Logger
 
   alias Kelix.Mod.AuthDb.Pool
+  alias Kelix.Mod.AuthDb.Users
 
   @doc """
   Take this module's verbs into a scenario: the alias, and the service building
@@ -113,7 +135,13 @@ defmodule Kelix.Mod.AuthDb do
 
   @doc """
   Supervised child spec: the connection pool to the subscriber DB, opened by
-  `Kelix.Mod.AuthDb.Pool` (which negotiates the transport — TLS first).
+  `Kelix.Mod.AuthDb.Pool` (which negotiates the transport — TLS first), then the
+  module's own service (`Kelix.Mod.AuthDb`, registered) holding the live-view
+  subscriptions and running the `user …` control commands. `:rest_for_one`: the
+  service reads the pool, and one that outlived it would answer for a base it
+  can no longer reach — a pool restart drops the subscriptions with it, which is
+  what kelescope re-subscribes to on `:DOWN` of the owner.
+
   `child_spec/2` also stashes the facade config (table/columns/hash) into app env,
   so the stateless facades resolve it without the pid.
 
@@ -125,7 +153,19 @@ defmodule Kelix.Mod.AuthDb do
     config = Kelix.DB.Pool.with_defaults(config)
     configure(config)
 
-    %{id: __MODULE__, start: {Pool, :start_link, [config]}}
+    %{
+      id: __MODULE__,
+      type: :supervisor,
+      start:
+        {Supervisor, :start_link,
+         [
+           [
+             %{id: Pool.conn(), start: {Pool, :start_link, [config]}},
+             %{id: :service, start: {__MODULE__, :start_link, [config]}}
+           ],
+           [strategy: :rest_for_one]
+         ]}
+    }
   end
 
   @impl Kelix.Module
@@ -145,7 +185,7 @@ defmodule Kelix.Mod.AuthDb do
   @impl Kelix.Module
   def describe(),
     do: %{
-      version: "1.3",
+      version: "1.4",
       exports: [
         authenticate: 3,
         challengeable?: 1,
@@ -153,11 +193,30 @@ defmodule Kelix.Mod.AuthDb do
         do_registration_auth: 3,
         fetch_credential: 2,
         lookup_ha1: 2,
-        subscriber?: 2
+        subscriber?: 2,
+        subscribe_subscribers: 2,
+        unsubscribe_subscribers: 2,
+        subscriber_aors: 1
       ]
     }
 
   # ── control surface (§8.1, §10) ──────────────────────────────────────────────
+
+  @user_path "/users/:aor"
+
+  @admin_arg %{name: "admin", required: false, help: "operator identity, traced in this node's logs"}
+
+  @aor_arg %{
+    name: "aor",
+    required: true,
+    help: "user@domain",
+    values: {:subscriber_aors, ["domain"]}
+  }
+
+  # The cleartext password, and the warning that belongs with it on a command
+  # line: `kelictl` puts its arguments in the shell history.
+  @password_help_create "cleartext password — hashed to HA1 by the node before the INSERT, never stored in clear, returned or logged. On a command line it lands in the shell history: prefer the REST API"
+  @password_help_update "new cleartext password — hashed to HA1 by the node, never stored in clear, returned or logged; empty keeps the current one. On a command line it lands in the shell history"
 
   @impl Kelix.Module
   def describe_control() do
@@ -173,6 +232,68 @@ defmodule Kelix.Mod.AuthDb do
                      pool_size query_timeout_ms error)
         },
         help: "The subscriber-DB link: does it answer, where does it point, is it encrypted"
+      },
+      %{
+        name: "user list",
+        rest: {:get, "/users"},
+        rw: :r,
+        args: [
+          %{name: "domain", required: false, help: "only this domain (name or alias)"},
+          @admin_arg
+        ],
+        render: %{kind: :table, columns: ~w(username domain ha1_set)},
+        errors: %{unknown_domain: 400, down: 503},
+        help:
+          "List the registered accounts — user@domain and whether a password is set, never the HA1"
+      },
+      %{
+        name: "user show",
+        rest: {:get, @user_path},
+        rw: :r,
+        args: [@aor_arg, @admin_arg],
+        render: %{kind: :detail, fields: ~w(username domain ha1_set)},
+        errors: %{not_found: 404, down: 503},
+        help: "Show one account — never the HA1"
+      },
+      %{
+        name: "user create",
+        rest: {:post, "/users"},
+        status: 201,
+        rw: :w,
+        args: [
+          %{
+            name: "aor",
+            required: false,
+            help: "user@domain — or give username and domain separately"
+          },
+          %{name: "password", required: true, help: @password_help_create},
+          %{name: "username", required: false, help: "user part, with domain — alternative to aor"},
+          %{name: "domain", required: false, help: "domain, with username — alternative to aor"},
+          @admin_arg
+        ],
+        errors: %{exists: 409, unknown_domain: 400, invalid: 400, down: 503},
+        help: "Create an account in the subscriber table (realm = the domain's canonical name)"
+      },
+      %{
+        name: "user update",
+        rest: {[:put, :patch], @user_path},
+        rw: :w,
+        args: [
+          @aor_arg,
+          %{name: "new_aor", required: false, help: "user@domain to move the account to (same domain: rename)"},
+          %{name: "password", required: false, help: @password_help_update},
+          @admin_arg
+        ],
+        errors: %{not_found: 404, exists: 409, unknown_domain: 400, invalid: 400, down: 503},
+        help: "Change an account's AOR and/or its password — at least one of new_aor, password"
+      },
+      %{
+        name: "user delete",
+        rest: {:delete, @user_path},
+        rw: :w,
+        args: [@aor_arg, @admin_arg],
+        errors: %{not_found: 404, down: 503},
+        help: "Delete an account from the subscriber table"
       }
     ]
   end
@@ -183,7 +304,14 @@ defmodule Kelix.Mod.AuthDb do
   `show` never fails on a base that is down — "down, and here is why" is its
   answer, not its error. What it does refuse is an argument: it takes none, and
   silently ignoring one would let `kelictl auth_db show verbose` read as a
-  different view.
+  different view. It also stays off the service on purpose: `show` is the
+  command an operator runs when things are stuck, so it answers as long as the
+  pool does.
+
+  The `user …` commands run in the module's service (`Kelix.Module.safe_call/3`):
+  they read and write the subscriber table and push the change to the
+  subscribers of the domain. `{:error, :down}` / `:timeout` when the service is
+  not running or does not answer.
   """
   @impl Kelix.Module
   def handle_control("show", args) when is_map(args) do
@@ -193,7 +321,21 @@ defmodule Kelix.Mod.AuthDb do
     end
   end
 
+  def handle_control("user " <> _rest = command, args) when is_map(args) do
+    Kelix.Module.safe_call(
+      __MODULE__,
+      {:control, command, Map.delete(args, "args")},
+      timeout: control_timeout()
+    )
+  end
+
   def handle_control(command, _args), do: {:error, {:unknown_command, command}}
+
+  # A command is one probe plus at most two queries (find, then the write), each
+  # bounded by call_timeout_ms — the facade call gets room for all of them.
+  defp control_timeout do
+    4 * Map.get(cfg(), :call_timeout_ms, Kelix.Module.default_call_timeout_ms())
+  end
 
   # `kelictl` hands the leftover tokens under "args"; REST merges the path, query
   # and body keys at the top level. A command with no argument reduces both shapes
@@ -201,6 +343,62 @@ defmodule Kelix.Mod.AuthDb do
   defp extra_args(args) do
     tokens = args |> Map.get("args", []) |> List.wrap() |> Enum.map(&to_string/1)
     tokens ++ (Map.keys(args) -- ["args"])
+  end
+
+  # ── the live view of the accounts (kelescope's /users panel) ────────────────
+
+  @doc """
+  Subscribe `pid` to the registered accounts (the `subscriber` table) of
+  `domain` as they change — kelescope's live /users view, reached through
+  `Kelix.Control.subscribe_subscribers/2`. `domain` is folded to the canonical
+  name (name or alias, any case), which is also the realm of the accounts.
+
+  Answers `{:ok, %{domain: canonical, owner: pid() | nil, subscribers: rows}}`,
+  one `%{username, domain, ha1_set}` row per account — **never the HA1 nor any
+  secret** — and `pid` then receives `{:kelix_subscribers, domain, {:upsert,
+  row}}` and `{:kelix_subscribers, domain, {:remove, aor}}` (`aor` is
+  `user@domain`) at each change, no polling needed. The snapshot and the
+  registration happen in one message of the service, so no change falls between
+  them.
+
+  `owner: nil` with an empty list means there is no link to the base at the
+  moment of the subscription; `{:error, :down}` when the base did not answer the
+  SELECT. Plus the facade errors `:down` / `:timeout` when the service is not
+  running. Subscribers are monitored: a dead `pid` is dropped on its `:DOWN`.
+  """
+  @spec subscribe_subscribers(pid(), String.t()) ::
+          {:ok, %{domain: String.t(), owner: pid() | nil, subscribers: [map]}}
+          | {:error, :down | :timeout}
+  def subscribe_subscribers(pid, domain) when is_pid(pid) and is_binary(domain) do
+    domain = Kelix.Domains.nominal(domain)
+
+    Kelix.Module.safe_call(
+      __MODULE__,
+      {:subscribe_subscribers, domain, pid},
+      timeout: 2 * Map.get(cfg(), :call_timeout_ms, Kelix.Module.default_call_timeout_ms())
+    )
+  end
+
+  @doc "Stop a subscription started by `subscribe_subscribers/2`."
+  @spec unsubscribe_subscribers(pid(), String.t()) :: :ok | {:error, :down | :timeout}
+  def unsubscribe_subscribers(pid, domain) when is_pid(pid) and is_binary(domain) do
+    domain = Kelix.Domains.nominal(domain)
+    _ = Kelix.Module.safe_call(__MODULE__, {:unsubscribe_subscribers, domain, pid})
+    :ok
+  end
+
+  @doc """
+  Every account as a `user@domain` token, sorted — the vocabulary the `aor`
+  argument of the `user show|update|delete` commands completes to
+  (`values: {:subscriber_aors, ["domain"]}` in `describe_control/0`). Never
+  the HA1. `[]` when the base does not answer.
+  """
+  @spec subscriber_aors(String.t() | nil) :: [String.t()]
+  def subscriber_aors(domain \\ nil) do
+    case Users.list(domain && Kelix.Domains.nominal(domain)) do
+      {:ok, rows} -> rows |> Enum.map(&Users.aor_of(&1.username, &1.domain)) |> Enum.sort()
+      {:error, _} -> []
+    end
   end
 
   defp hash_ok(config) do
@@ -282,7 +480,10 @@ defmodule Kelix.Mod.AuthDb do
   }
 
   # Anything but a map (unset, or explicitly set to nil) means "not configured".
-  defp cfg() do
+  # Public (`@doc false`) so the submodule `Kelix.Mod.AuthDb.Users` reads the same
+  # config as the facades.
+  @doc false
+  def cfg() do
     case Application.get_env(:kelixip, __MODULE__) do
       %{} = cfg -> cfg
       _ -> Map.put(@default_cfg, :call_timeout_ms, Kelix.Module.default_call_timeout_ms())
@@ -711,4 +912,393 @@ defmodule Kelix.Mod.AuthDb do
     do: :crypto.hash_equals(a, b)
 
   defp secure_equal?(_, _), do: false
+
+  # ── the service: the live view and the `user …` commands ────────────────────
+  #
+  # The verdict facades never come here — a REGISTER is not queued behind a
+  # kelictl command. What runs in this process is the /users panel's subscription
+  # and the account writes, which must be serialized (the push goes out in the
+  # same breath as the write that caused it).
+
+  @doc false
+  def start_link(config \\ %{}), do: GenServer.start_link(__MODULE__, config, name: __MODULE__)
+
+  @impl GenServer
+  def init(_config), do: {:ok, %{subs: %{}}}
+
+  @impl GenServer
+  def handle_call({:control, command, args}, _from, state) do
+    case user_command(command, args) do
+      {:ok, result, pushes} ->
+        Enum.each(pushes, fn {domain, msg} -> push_subs(state, domain, msg) end)
+        {:reply, {:ok, result}, state}
+
+      {:ok, result} ->
+        {:reply, {:ok, result}, state}
+
+      {:error, _} = error ->
+        {:reply, error, state}
+    end
+  end
+
+  # The snapshot and the registration in one call, so no change falls between
+  # them. Without a link to the base at all, the answer is "no owner, no rows";
+  # a base that does not answer the SELECT is `{:error, :down}`.
+  def handle_call({:subscribe_subscribers, domain, pid}, _from, state) when is_pid(pid) do
+    if Process.whereis(Pool.conn()) == nil do
+      {:reply, {:ok, %{domain: domain, owner: nil, subscribers: []}}, state}
+    else
+      case Users.list(domain) do
+        {:ok, rows} ->
+          mon = Process.monitor(pid)
+
+          subs =
+            Map.update(state.subs, pid, %{mon: mon, domains: MapSet.new([domain])}, fn sub ->
+              %{sub | mon: mon, domains: MapSet.put(sub.domains, domain)}
+            end)
+
+          {:reply, {:ok, %{domain: domain, owner: self(), subscribers: rows}}, %{state | subs: subs}}
+
+        {:error, _reason} ->
+          {:reply, {:error, :down}, state}
+      end
+    end
+  end
+
+  def handle_call({:unsubscribe_subscribers, domain, pid}, _from, state) when is_pid(pid) do
+    state =
+      case Map.get(state.subs, pid) do
+        nil ->
+          state
+
+        %{mon: mon, domains: domains} = sub ->
+          domains = MapSet.delete(domains, domain)
+
+          if MapSet.size(domains) == 0 do
+            Process.demonitor(mon, [:flush])
+            %{state | subs: Map.delete(state.subs, pid)}
+          else
+            put_in(state.subs[pid], %{sub | domains: domains})
+          end
+      end
+
+    {:reply, :ok, state}
+  end
+
+  @impl GenServer
+  # a live-view subscriber went away: its subscription ends with it
+  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+    case Map.get(state.subs, pid) do
+      %{mon: ^ref} -> {:noreply, %{state | subs: Map.delete(state.subs, pid)}}
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  # ── the `user …` commands ────────────────────────────────────────────────────
+  #
+  # Same refusal order as kelescope's stub: the base, the arguments, the
+  # domain, then the write.
+
+  defp user_command(command, args) do
+    with :ok <- base_up() do
+      do_user_command(command, args)
+    end
+  end
+
+  defp base_up do
+    case Users.probe() do
+      :ok -> :ok
+      {:error, _reason} -> {:error, :down}
+    end
+  end
+
+  defp do_user_command("user list", args) do
+    case Map.get(args, "domain") do
+      nil ->
+        list_reply(nil)
+
+      domain when is_binary(domain) ->
+        case served_domain(domain) do
+          {:ok, canonical} -> list_reply(canonical)
+          {:error, :unknown_domain} -> {:error, :unknown_domain}
+        end
+
+      _other ->
+        {:error, :invalid}
+    end
+  end
+
+  defp do_user_command("user show", args) do
+    case find_target(Map.get(args, "aor")) do
+      {:ok, username, canonical} ->
+        case Users.find(username, canonical) do
+          {:ok, row} -> {:ok, row}
+          :notfound -> {:error, :not_found}
+          {:error, _reason} -> {:error, :down}
+        end
+
+      :not_found ->
+        {:error, :not_found}
+    end
+  end
+
+  defp do_user_command("user create", args) do
+    admin = Map.get(args, "admin")
+    aor = Users.aor_arg(args)
+    password = Map.get(args, "password")
+
+    result =
+      cond do
+        is_nil(aor) or is_nil(password) or password == "" ->
+          {:error, :invalid}
+
+        true ->
+          case Users.split_aor(aor) do
+            nil ->
+              {:error, :invalid}
+
+            {username, domain_part} ->
+              case served_domain(domain_part) do
+                {:error, :unknown_domain} ->
+                  {:error, :unknown_domain}
+
+                {:ok, canonical} ->
+                  case Users.find(username, canonical) do
+                    {:ok, _row} ->
+                      {:error, :exists}
+
+                    :notfound ->
+                      ha1 = SIP.Auth.compute_ha1(hash_algorithm(cfg()), username, canonical, password)
+
+                      case Users.insert(username, canonical, ha1) do
+                        :ok ->
+                          row = %{username: username, domain: canonical, ha1_set: true}
+                          {:ok, %{aor: Users.aor_of(username, canonical)}, [{canonical, {:upsert, row}}]}
+
+                        {:error, _reason} ->
+                          {:error, :down}
+                      end
+
+                    {:error, _reason} ->
+                      {:error, :down}
+                  end
+              end
+          end
+      end
+
+    audit("user create", aor, admin, result)
+  end
+
+  defp do_user_command("user update", args) do
+    admin = Map.get(args, "admin")
+    aor = Map.get(args, "aor") || ""
+    new_aor = Map.get(args, "new_aor")
+    password = Map.get(args, "password")
+
+    result =
+      cond do
+        new_aor in [nil, ""] and (is_nil(password) or password == "") ->
+          {:error, :invalid}
+
+        true ->
+          case find_target(aor) do
+            :not_found ->
+              {:error, :not_found}
+
+            {:ok, username, canonical} ->
+              case Users.find(username, canonical) do
+                :notfound ->
+                  {:error, :not_found}
+
+                {:error, _reason} ->
+                  {:error, :down}
+
+                {:ok, row} ->
+                  with {:ok, target} <- moved_target(row, new_aor) do
+                    apply_update(row, target, password)
+                  end
+              end
+          end
+      end
+
+    audit("user update", aor, admin, result)
+  end
+
+  defp do_user_command("user delete", args) do
+    admin = Map.get(args, "admin")
+    aor = Map.get(args, "aor") || ""
+
+    result =
+      case find_target(aor) do
+        :not_found ->
+          {:error, :not_found}
+
+        {:ok, username, canonical} ->
+          case Users.find(username, canonical) do
+            :notfound ->
+              {:error, :not_found}
+
+            {:error, _reason} ->
+              {:error, :down}
+
+            {:ok, _row} ->
+              case Users.delete(username, canonical) do
+                :ok ->
+                  {:ok, %{aor: Users.aor_of(username, canonical), deleted: true},
+                   [{canonical, {:remove, Users.aor_of(username, canonical)}}]}
+
+                {:error, _reason} ->
+                  {:error, :down}
+              end
+          end
+      end
+
+    audit("user delete", aor, admin, result)
+  end
+
+  defp do_user_command(command, _args), do: {:error, {:unknown_command, command}}
+
+  defp list_reply(domain) do
+    case Users.list(domain) do
+      {:ok, rows} -> {:ok, rows}
+      {:error, _reason} -> {:error, :down}
+    end
+  end
+
+  # The `aor` of a show/update/delete: split, and the domain folded to the
+  # canonical name when this node serves it. An unserved domain is :not_found
+  # here (there is no account to name on it), not :unknown_domain — that refusal
+  # belongs to the writes that would create one.
+  defp find_target(aor) do
+    case Users.split_aor(aor) do
+      nil ->
+        :not_found
+
+      {username, domain_part} ->
+        case served_domain(domain_part) do
+          {:ok, canonical} -> {:ok, username, canonical}
+          {:error, :unknown_domain} -> :not_found
+        end
+    end
+  end
+
+  # Where `new_aor` lands: the account kept (nil target) when `new_aor` is absent
+  # or the account's own AOR, renamed/moved otherwise — refused when it is not
+  # an AOR, names an unserved domain, or is already taken.
+  defp moved_target(_row, new_aor) when new_aor in [nil, ""], do: {:ok, nil}
+
+  defp moved_target(row, new_aor) do
+    if new_aor == Users.aor_of(row.username, row.domain) do
+      {:ok, nil}
+    else
+      case Users.split_aor(new_aor) do
+        nil ->
+          {:error, :invalid}
+
+        {username, domain_part} ->
+          case served_domain(domain_part) do
+            {:error, :unknown_domain} ->
+              {:error, :unknown_domain}
+
+            {:ok, canonical} ->
+              case Users.find(username, canonical) do
+                {:ok, _row} -> {:error, :exists}
+                :notfound -> {:ok, %{username: username, domain: canonical}}
+                {:error, _reason} -> {:error, :down}
+              end
+          end
+      end
+    end
+  end
+
+  defp apply_update(row, target, password) do
+    {new_username, new_domain} =
+      case target do
+        nil -> {row.username, row.domain}
+        %{username: u, domain: d} -> {u, d}
+      end
+
+    changes =
+      if target do
+        %{"username" => new_username, "domain" => new_domain}
+      else
+        %{}
+      end
+
+    # The HA1 is re-salted with the account's (possibly new) realm — the realm
+    # is the domain's canonical name. Without a new password there is no
+    # cleartext to re-hash with, so the stored HA1 is kept as it is.
+    changes =
+      if is_binary(password) and password != "" do
+        ha1 = SIP.Auth.compute_ha1(hash_algorithm(cfg()), new_username, new_domain, password)
+        Map.put(changes, "ha1", ha1)
+      else
+        changes
+      end
+
+    case Users.update(row.username, row.domain, changes) do
+      :ok ->
+        new_row = %{
+          username: new_username,
+          domain: new_domain,
+          ha1_set: if(is_binary(password) and password != "", do: true, else: row.ha1_set)
+        }
+
+        pushes =
+          if target do
+            [
+              {row.domain, {:remove, Users.aor_of(row.username, row.domain)}},
+              {new_domain, {:upsert, new_row}}
+            ]
+          else
+            [{new_domain, {:upsert, new_row}}]
+          end
+
+        {:ok, %{aor: Users.aor_of(new_username, new_domain)}, pushes}
+
+      {:error, _reason} ->
+        {:error, :down}
+    end
+  end
+
+  # The domain of an AOR, folded to the canonical name when this node serves it
+  # (name or alias, any case) — the same reading the router makes, and the realm
+  # the accounts are keyed on. Without the domain table (a bare unit test) there
+  # is nothing to check and the name is taken as given.
+  defp served_domain(domain) when is_binary(domain) do
+    if Process.whereis(Kelix.Domains) do
+      canonical = Kelix.Domains.nominal(domain)
+
+      if Enum.any?(Kelix.Domains.current().domains, &(&1.name == canonical)),
+        do: {:ok, canonical},
+        else: {:error, :unknown_domain}
+    else
+      {:ok, domain}
+    end
+  end
+
+  # The audit line: the command, the AOR it was about, who ran it, what came of
+  # it. Never the args — the cleartext password of create/update is in them,
+  # and a result carries no secret (a row is username + domain + ha1_set).
+  defp audit(command, aor, admin, result) do
+    Logger.info(
+      module: __MODULE__,
+      message:
+        "auth_db #{command} aor=#{aor} by admin=#{admin || "unknown"}: #{inspect(result)}"
+    )
+
+    result
+  end
+
+  # ── the live-view push ───────────────────────────────────────────────────────
+
+  defp push_subs(state, domain, msg) do
+    for {pid, %{domains: domains}} <- state.subs, MapSet.member?(domains, domain) do
+      send(pid, {:kelix_subscribers, domain, msg})
+    end
+
+    :ok
+  end
 end
