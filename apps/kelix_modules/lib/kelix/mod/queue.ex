@@ -1060,8 +1060,7 @@ defmodule Kelix.Mod.Queue do
   # queues: a queue added or changed is started or told, a queue gone is stopped,
   # and the members the queues declare are handed to the agents table.
   defp sync(old, new) do
-    gone = Map.keys(old.queues) -- Map.keys(new.queues)
-    changed = for {k, q} <- new.queues, Map.get(old.queues, k) != q, do: k
+    {gone, changed} = diff_queues(old, new)
 
     aors = for {_key, queue} <- new.queues, member <- queue.members, do: member.aor
 
@@ -1150,11 +1149,18 @@ defmodule Kelix.Mod.Queue do
 
   # ── the live-view push (lot A7) ─────────────────────────────────────────────
 
+  # The queues that left and the ones that changed between two states — the
+  # sync and the live-view push read the same diff.
+  defp diff_queues(old, new) do
+    gone = Map.keys(old.queues) -- Map.keys(new.queues)
+    changed = for {key, queue} <- new.queues, Map.get(old.queues, key) != queue, do: key
+    {gone, changed}
+  end
+
   # After a control command: the queues gone push `:remove`, the ones added or
   # changed push their whole row.
   defp push_queue_changes(old, new) do
-    gone = Map.keys(old.queues) -- Map.keys(new.queues)
-    changed = for {key, queue} <- new.queues, Map.get(old.queues, key) != queue, do: key
+    {gone, changed} = diff_queues(old, new)
 
     Enum.each(gone, &push_remove(new, &1))
     Enum.each(changed, &push_upsert(new, &1))
@@ -1173,18 +1179,13 @@ defmodule Kelix.Mod.Queue do
     end
   end
 
+  # The row of a queue whose server is down: the definition's plus the same
+  # member rows the server answers (an autopaused member reads as `:paused`
+  # there too), an empty waiting list.
   defp base_row(%Definition{} = queue) do
-    members =
-      for member <- queue.members do
-        %{
-          aor: member.aor,
-          autopaused: member.autopaused,
-          autologin: member.autologin,
-          state: Agents.state(member.aor)
-        }
-      end
-
-    queue |> Definition.public() |> Map.merge(%{members: members, waiting: []})
+    queue
+    |> Definition.public()
+    |> Map.merge(%{members: Server.member_rows(queue.members), waiting: []})
   end
 
   defp push_to_subs(state, domain, event) do

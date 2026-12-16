@@ -217,17 +217,7 @@ defmodule Kelix.Mod.Queue.Server do
     state =
       case Map.get(state.waiting, call) do
         nil ->
-          put_in(state.waiting[call], %{
-            caller: caller,
-            from: SIP.Msg.Ops.address_of_record(req, :from),
-            callid: Map.get(req, :callid),
-            arrived_at: now,
-            tried: MapSet.new(),
-            retry_until: nil,
-            offered: nil,
-            offered_at: nil,
-            abandoned: false
-          })
+          put_in(state.waiting[call], new_waiting(caller, req, now))
 
         # a re-poll of a parked call: the search is alive again
         %{abandoned: true} = w ->
@@ -400,12 +390,8 @@ defmodule Kelix.Mod.Queue.Server do
   # The wrap-up deadline is the agents table's — the single source, so a server
   # that restarts empty keeps no second copy to diverge from the row whose
   # fold (`Agents.state/1`) says `:wrapup`.
-  defp wrapup_active?(row, now) do
-    case row do
-      %{wrapup_until: until} when is_integer(until) -> now < until
-      _other -> false
-    end
-  end
+  defp wrapup_active?(%{wrapup_until: until}, now) when is_integer(until), do: now < until
+  defp wrapup_active?(_row, _now), do: false
 
   # The calls the policy may serve now, in arrival order: a call being rung
   # (`offered` set) or parked for `retry` is not in the running.
@@ -451,11 +437,9 @@ defmodule Kelix.Mod.Queue.Server do
             rung = hd(peer.uris)
             def = state.definition
 
-            state =
-              state
-              |> put_in([Access.key(:waiting), call, Access.key(:offered)], aor)
-              |> put_in([Access.key(:waiting), call, Access.key(:offered_at)], now)
-              |> put_in([Access.key(:last_offered)], aor)
+            state = put_in(state.waiting[call].offered, aor)
+            state = put_in(state.waiting[call].offered_at, now)
+            state = %{state | last_offered: aor}
 
             {{:ok, rung, [ring_timeout: def.ring_timeout * 1000, aor: peer.aor]}, state}
 
@@ -490,7 +474,7 @@ defmodule Kelix.Mod.Queue.Server do
   # agent is parked in this call's tried list and the policy is asked again
   # without it — bounded by the number of agents.
   defp retry_serve(state, call, aor, agents, calls, now) do
-    state = put_in(state.waiting[call].tried, MapSet.put(state.waiting[call].tried, aor))
+    state = update_in(state.waiting[call].tried, &MapSet.put(&1, aor))
     offer(state, call, Enum.reject(agents, &(&1.aor == aor)), calls, now)
   end
 
@@ -628,6 +612,24 @@ defmodule Kelix.Mod.Queue.Server do
 
   # ── the row kelescope reads (lot A7) ────────────────────────────────────────
 
+  @doc """
+  The members as the live view reads them (lot A7): the flags of the state
+  file and each member's live `state` — an autopaused agent reads as `:paused`,
+  whatever the feeds say (lot A9). The service answers the same rows when a
+  queue's server is down (`base_row`), so a pushed row never changes shape.
+  """
+  @spec member_rows([Kelix.Mod.Queue.Member.t()]) :: [map()]
+  def member_rows(members) do
+    for %Kelix.Mod.Queue.Member{} = m <- members do
+      %{
+        aor: m.aor,
+        autopaused: m.autopaused,
+        autologin: m.autologin,
+        state: if(m.autopaused, do: :paused, else: Agents.state(m.aor))
+      }
+    end
+  end
+
   # The waiting calls in arrival order — the announcements' positions and the
   # pushed row's `waiting` are the same reading.
   defp waiting_sorted(state) do
@@ -641,17 +643,7 @@ defmodule Kelix.Mod.Queue.Server do
   defp compute_row(state) do
     now = now_ms()
     def = state.definition
-
-    members =
-      for %Kelix.Mod.Queue.Member{} = m <- def.members do
-        %{
-          aor: m.aor,
-          autopaused: m.autopaused,
-          autologin: m.autologin,
-          # an autopaused agent reads as paused, whatever the feeds say (lot A9)
-          state: if(m.autopaused, do: :paused, else: Agents.state(m.aor))
-        }
-      end
+    members = member_rows(def.members)
 
     waiting =
       state
@@ -687,6 +679,22 @@ defmodule Kelix.Mod.Queue.Server do
   end
 
   # ── monitoring ──────────────────────────────────────────────────────────────
+
+  # A call's waiting entry, at its first ask: the caller to watch, the order it
+  # arrived in, the round of agents it has tried, and its live offer state.
+  defp new_waiting(caller, req, now) do
+    %{
+      caller: caller,
+      from: SIP.Msg.Ops.address_of_record(req, :from),
+      callid: Map.get(req, :callid),
+      arrived_at: now,
+      tried: MapSet.new(),
+      retry_until: nil,
+      offered: nil,
+      offered_at: nil,
+      abandoned: false
+    }
+  end
 
   defp monitor_caller(state, call, caller) do
     case Enum.find(state.mons, fn {_ref, c} -> c == call end) do
