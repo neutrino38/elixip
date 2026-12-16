@@ -37,8 +37,6 @@ defmodule Kelix.Mod.Queue.Policy do
   """
   @spec choose(String.t(), [call()], [agent()], ctx()) :: {[pair()], ctx()}
   def choose(strategy, calls, agents, ctx) do
-    eligible = Map.new(agents, &{&1.aor, &1})
-
     {pairs, ctx, _taken} =
       Enum.reduce(calls, {[], ctx, MapSet.new()}, fn call, {pairs, ctx, taken} ->
         free =
@@ -48,7 +46,7 @@ defmodule Kelix.Mod.Queue.Policy do
           end)
           |> Map.new(&{&1.aor, &1})
 
-        case pick(strategy, free, ctx, eligible) do
+        case pick(strategy, free, ctx) do
           nil -> {pairs, ctx, taken}
           {aor, ctx} -> {[{call.id, aor} | pairs], ctx, MapSet.put(taken, aor)}
         end
@@ -58,7 +56,7 @@ defmodule Kelix.Mod.Queue.Policy do
   end
 
   # round_robin: the member after the last one offered a call, in member order.
-  defp pick("round_robin", free, ctx, _all) do
+  defp pick("round_robin", free, ctx) do
     order = ctx.members
     n = length(order)
 
@@ -87,7 +85,7 @@ defmodule Kelix.Mod.Queue.Policy do
 
   # longest_idle: the member whose last queue call ended earliest; a member who
   # never took one comes first.
-  defp pick("longest_idle", free, ctx, _all) do
+  defp pick("longest_idle", free, ctx) do
     case free
          |> Map.values()
          |> Enum.sort_by(&{&1.last_call_ended_at != nil, &1.last_call_ended_at || 0}) do
@@ -96,5 +94,5 @@ defmodule Kelix.Mod.Queue.Policy do
     end
   end
 
-  defp pick(_unknown, _free, _ctx, _all), do: nil
+  defp pick(_unknown, _free, _ctx), do: nil
 end

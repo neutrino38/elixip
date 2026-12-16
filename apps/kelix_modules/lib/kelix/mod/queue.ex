@@ -74,6 +74,9 @@ defmodule Kelix.Mod.Queue do
 
   @config_keys ~w(module queue_file poll_ms)
   @default_poll_ms 1000
+  # How often the service looks for a queue whose server is gone — a server is
+  # `restart: :temporary` and the supervisor does not bring it back.
+  @sweep_ms 5_000
   @required_modules ~w(registrar presence dialog_state)
   @presence_retry_ms 1_000
 
@@ -347,15 +350,8 @@ defmodule Kelix.Mod.Queue do
   @spec peer(SIP.Context.t() | map(), String.t()) ::
           {:ok, %SIP.B2bua.Peer{}} | {:error, :unknown_queue | :empty | :down | :timeout}
   def peer(ctx, slug) when is_map(ctx) and is_binary(slug) do
-    domain = normalize_name(Map.get(ctx, :domain))
-    slug = normalize_name(slug)
-    key = {domain, slug}
-
-    cond do
-      not (is_binary(domain) and domain != "" and is_binary(slug) and slug != "") ->
-        {:error, :unknown_queue}
-
-      Server.whereis(key) != nil ->
+    case find_server(ctx, slug) do
+      {:ok, key} ->
         case Server.peer_check(key) do
           :ok ->
             {:ok,
@@ -365,6 +361,30 @@ defmodule Kelix.Mod.Queue do
             {:error, :empty}
         end
 
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp normalize_name(nil), do: nil
+  defp normalize_name(s) when is_binary(s), do: s |> String.trim() |> String.downcase()
+
+  # The common dispatch of `peer/2` and `announcement/3`: the key of the queue
+  # `slug` of the context's (ACD) domain — `{:ok, key}` when its server runs,
+  # `{:error, :unknown_queue}` when the names are unusable or no such queue is
+  # declared, `{:error, :down}` when it is declared but its server does not run.
+  defp find_server(ctx, slug) do
+    domain = normalize_name(Map.get(ctx, :domain))
+    slug = normalize_name(slug)
+    key = {domain, slug}
+
+    cond do
+      not (is_binary(domain) and domain != "" and is_binary(slug) and slug != "") ->
+        {:error, :unknown_queue}
+
+      Server.whereis(key) != nil ->
+        {:ok, key}
+
       queue_declared?(domain, slug) ->
         {:error, :down}
 
@@ -372,9 +392,6 @@ defmodule Kelix.Mod.Queue do
         {:error, :unknown_queue}
     end
   end
-
-  defp normalize_name(nil), do: nil
-  defp normalize_name(s) when is_binary(s), do: s |> String.trim() |> String.downcase()
 
   @doc """
   The announcement figures of the call `callid` waiting in the queue `slug` of
@@ -394,23 +411,7 @@ defmodule Kelix.Mod.Queue do
            }}
           | {:error, :unknown_queue | :not_found}
   def announcement(ctx, slug, callid) when is_map(ctx) and is_binary(slug) and is_binary(callid) do
-    domain = normalize_name(Map.get(ctx, :domain))
-    slug = normalize_name(slug)
-    key = {domain, slug}
-
-    cond do
-      not (is_binary(domain) and domain != "" and is_binary(slug) and slug != "") ->
-        {:error, :unknown_queue}
-
-      Server.whereis(key) != nil ->
-        Server.announcement(key, callid)
-
-      queue_declared?(domain, slug) ->
-        {:error, :down}
-
-      true ->
-        {:error, :unknown_queue}
-    end
+    with {:ok, key} <- find_server(ctx, slug), do: Server.announcement(key, callid)
   end
 
   defp queue_declared?(domain, slug) do
@@ -572,7 +573,9 @@ defmodule Kelix.Mod.Queue do
       subs: %{}
     }
 
-    {:ok, sync(state, %{state | queues: queues})}
+    state = %{state | queues: queues}
+    Process.send_after(self(), :sweep, @sweep_ms)
+    {:ok, sync(%{state | queues: %{}}, state)}
   end
 
   @impl GenServer
@@ -781,12 +784,7 @@ defmodule Kelix.Mod.Queue do
     case Map.get(state.queues, key) do
       %Definition{autopause: true} = queue ->
         if Enum.any?(queue.members, &(&1.aor == aor and not &1.autopaused)) do
-          members =
-            Enum.map(queue.members, fn
-              %{aor: ^aor} = m -> %{m | autopaused: true}
-              m -> m
-            end)
-
+          members = Member.set_autopaused(queue.members, aor, true)
           new_state = put(state, %Definition{queue | members: members})
 
           Logger.info(
@@ -830,6 +828,12 @@ defmodule Kelix.Mod.Queue do
   # presence not up yet, or a report refused: try again shortly
   def handle_info(:report_presence, state), do: {:noreply, report_presence(state)}
 
+  # a queue's server is `restart: :temporary`: bring back one that crashed
+  def handle_info(:sweep, state) do
+    Process.send_after(self(), :sweep, @sweep_ms)
+    {:noreply, sweep_servers(state)}
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
 
   # Lot A9, the other lifting: the agent published `open` with no pausing
@@ -837,18 +841,13 @@ defmodule Kelix.Mod.Queue do
   # document the agents table uses (`available?/1`, `pause?/1`). Returns the
   # state with the flags lifted, and whether anything was lifted.
   defp lift_autopause(state, aor) do
-    with [user, domain] <- String.split(aor, "@"),
+    with {user, domain} when is_binary(domain) <- Agents.split_aor(aor),
          %SIP.Presence.Doc{} = doc <- Presence.state_of(domain, {user, "presence"}),
          true <- SIP.Presence.Doc.available?(doc),
          false <- SIP.Presence.Doc.pause?(doc) do
       Enum.reduce(state.queues, {state, false}, fn {_key, queue}, {st, lifted?} ->
         if Enum.any?(queue.members, &(&1.aor == aor and &1.autopaused)) do
-          members =
-            Enum.map(queue.members, fn
-              %{aor: ^aor} = m -> %{m | autopaused: false}
-              m -> m
-            end)
-
+          members = Member.set_autopaused(queue.members, aor, false)
           {put(st, %Definition{queue | members: members}), true}
         else
           {st, lifted?}
@@ -980,12 +979,7 @@ defmodule Kelix.Mod.Queue do
     with {:ok, queue} <- fetch(state, args),
          {:ok, member} <- Member.parse(args["aor"]) do
       if Enum.any?(queue.members, &(&1.aor == member.aor and &1.autopaused)) do
-        members =
-          Enum.map(queue.members, fn
-            %{aor: aor} = m when aor == member.aor -> %{m | autopaused: false}
-            m -> m
-          end)
-
+        members = Member.set_autopaused(queue.members, member.aor, false)
         queue = %Definition{queue | members: members}
 
         Logger.info(
@@ -1089,28 +1083,7 @@ defmodule Kelix.Mod.Queue do
 
     new = %{new | servers: Map.drop(new.servers, gone)}
 
-    new =
-      Enum.reduce(changed, new, fn key, acc ->
-        queue = Map.fetch!(new.queues, key)
-
-        case Server.whereis(key) do
-          nil ->
-            spec =
-              Supervisor.child_spec(
-                {Server, key: key, definition: queue, poll_ms: new.poll_ms},
-                restart: :temporary
-              )
-
-            case DynamicSupervisor.start_child(@children, spec) do
-              {:ok, pid} -> %{acc | servers: Map.put(acc.servers, key, pid)}
-              _ -> acc
-            end
-
-          pid when is_pid(pid) ->
-            Server.update(key, queue, new.poll_ms)
-            %{acc | servers: Map.put(acc.servers, key, pid)}
-        end
-      end)
+    new = Enum.reduce(changed, new, fn key, acc -> start_or_update_server(acc, key) end)
 
     # The queues state their presence (lot A5): the deleted ones withdraw
     # theirs, the living ones say open — again, so a presence that came up
@@ -1118,6 +1091,42 @@ defmodule Kelix.Mod.Queue do
     Enum.each(gone, &report_queue(&1, nil))
     new = ensure_presence_subscriptions(new)
     report_presence(new)
+  end
+
+  # Start the server of one queue when it does not run, tell the running one
+  # its new definition otherwise. Used by the sync of a changed queue.
+  defp start_or_update_server(state, key) do
+    case Server.whereis(key) do
+      pid when is_pid(pid) ->
+        Server.update(key, Map.fetch!(state.queues, key), state.poll_ms)
+        %{state | servers: Map.put(state.servers, key, pid)}
+
+      nil ->
+        start_server(state, key)
+    end
+  end
+
+  defp start_server(state, key) do
+    spec =
+      Supervisor.child_spec(
+        {Server, key: key, definition: Map.fetch!(state.queues, key), poll_ms: state.poll_ms},
+        restart: :temporary
+      )
+
+    case DynamicSupervisor.start_child(@children, spec) do
+      {:ok, pid} -> %{state | servers: Map.put(state.servers, key, pid)}
+      _ -> state
+    end
+  end
+
+  # A queue's server is `restart: :temporary` (its child_spec): the supervisor
+  # does not bring a crashed one back, only the next change does — and a queue
+  # whose definitions do not change would answer `:down` for good. The sweep
+  # starts a missing server again.
+  defp sweep_servers(state) do
+    Enum.reduce(Map.keys(state.queues), state, fn key, st ->
+      if Server.whereis(key) == nil, do: start_server(st, key), else: st
+    end)
   end
 
   # Subscribe the panel of every domain a member lives on (lot A9): the push is

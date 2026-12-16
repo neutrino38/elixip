@@ -46,8 +46,8 @@ defmodule Kelix.Mod.Queue.Server do
   #   last_offered   aor | nil — the round_robin rotation point
   #   last_call_ended  %{aor => ms} — the longest_idle ranking
   #   answered       MapSet of aors that answered a queue call (wrap-up starts
-  #                  when their last dialog terminates)
-  #   wrapup_until   %{aor => ms}
+  #                  when their last dialog terminates; the deadline itself is
+  #                  the agents table's, posed through Agents.set_wrapup/2)
   #   call_durations  the last @duration_window served calls' lengths, in ms —
   #                  the estimate of the announcements (lot A10)
   defstruct key: nil,
@@ -58,7 +58,6 @@ defmodule Kelix.Mod.Queue.Server do
             last_offered: nil,
             last_call_ended: %{},
             answered: MapSet.new(),
-            wrapup_until: %{},
             call_durations: []
 
   def start_link(opts) when is_list(opts) do
@@ -186,6 +185,12 @@ defmodule Kelix.Mod.Queue.Server do
       poll_ms: Keyword.get(opts, :poll_ms, 1000)
     }
 
+    # The reservations a previous server of this queue left by dying holding
+    # calls: the server that took them is the only one to release them
+    # (invariant 2), and this process is not it any more — so it releases them
+    # all, at its start.
+    Agents.release_reservations(state.key)
+
     Process.send_after(self(), :sweep, @sweep_ms)
     {:ok, state}
   end
@@ -200,15 +205,7 @@ defmodule Kelix.Mod.Queue.Server do
   end
 
   def handle_call(:peer_check, _from, state) do
-    logged_in? =
-      Enum.any?(state.definition.members, fn m ->
-        case Agents.member(m.aor) do
-          %{logged_in: true} -> true
-          _ -> false
-        end
-      end)
-
-    reply = if logged_in? or state.definition.join_empty, do: :ok, else: :empty
+    reply = if any_logged_in?(state.definition) or state.definition.join_empty, do: :ok, else: :empty
     {:reply, reply, state}
   end
 
@@ -263,14 +260,14 @@ defmodule Kelix.Mod.Queue.Server do
   # internal.
   def handle_call({:announcement, callid}, _from, state) do
     now = now_ms()
-    waiting_sorted = Enum.sort_by(state.waiting, fn {_c, w} -> w.arrived_at end)
+    waiting = waiting_sorted(state)
 
-    case Enum.find_index(waiting_sorted, fn {_c, w} -> w.callid == callid end) do
+    case Enum.find_index(waiting, fn {_c, w} -> w.callid == callid end) do
       nil ->
         {:reply, {:error, :not_found}, state}
 
       idx ->
-        {_call, w} = Enum.at(waiting_sorted, idx)
+        {_call, w} = Enum.at(waiting, idx)
 
         {:reply,
          {:ok,
@@ -328,23 +325,20 @@ defmodule Kelix.Mod.Queue.Server do
     end
   end
 
-  defp join_empty?(def) do
-    logged_in? =
-      Enum.any?(def.members, fn m ->
-        case Agents.member(m.aor) do
-          %{logged_in: true} -> true
-          _ -> false
-        end
-      end)
+  # Whether one member is logged in — the shared condition of `peer_check` and
+  # `join_empty?`: a queue nobody logged in to only takes a caller when
+  # `join_empty` is set.
+  defp any_logged_in?(def) do
+    Enum.any?(def.members, fn m -> match?(%{logged_in: true}, Agents.member(m.aor)) end)
+  end
 
-    if logged_in? or def.join_empty, do: :ok, else: :exhausted
+  defp join_empty?(def) do
+    if any_logged_in?(def) or def.join_empty, do: :ok, else: :exhausted
   end
 
   # Ask the policy which call gets which agent, and apply the answer for THIS
   # call only: the other pairs are taken when their own call polls again.
   defp distribute(state, call, now) do
-    def = state.definition
-
     # retry bookkeeping: a parked round restarts when retry is over
     state =
       update_in(state.waiting, fn waiting ->
@@ -357,20 +351,24 @@ defmodule Kelix.Mod.Queue.Server do
         end)
       end)
 
-    agents = available_agents(state)
-    calls = waiting_calls(state, now)
+    offer(state, call, available_agents(state), waiting_calls(state, now), now)
+  end
 
+  # The policy is asked for the waiting calls and the available agents given,
+  # and its answer is applied for THIS call only: its own pair is served, or
+  # the call is parked for retry when its round is complete. The other pairs
+  # are taken when their own call polls again.
+  defp offer(state, call, agents, calls, now) do
     {pairs, ctx} =
-      Policy.choose(def.strategy, calls, agents, %{
+      Policy.choose(state.definition.strategy, calls, agents, %{
         last_offered: state.last_offered,
-        members: Enum.map(def.members, & &1.aor)
+        members: Enum.map(state.definition.members, & &1.aor)
       })
 
     state = %{state | last_offered: ctx.last_offered}
 
     case Enum.find(pairs, fn {id, _aor} -> id == call end) do
       nil ->
-        # nobody chosen for this call: if its round is complete, park it for retry
         state = park_if_round_complete(state, call, agents, now)
         {{:wait, state.poll_ms}, state}
 
@@ -395,14 +393,17 @@ defmodule Kelix.Mod.Queue.Server do
         not row.paused,
         row.dialogs == %{},
         row.reservation == nil,
-        not wrapup_active?(state, member.aor, now),
+        not wrapup_active?(row, now),
         do: %{aor: member.aor, last_call_ended_at: Map.get(state.last_call_ended, member.aor)}
   end
 
-  defp wrapup_active?(state, aor, now) do
-    case Map.get(state.wrapup_until, aor) do
-      nil -> false
-      until -> now < until
+  # The wrap-up deadline is the agents table's — the single source, so a server
+  # that restarts empty keeps no second copy to diverge from the row whose
+  # fold (`Agents.state/1`) says `:wrapup`.
+  defp wrapup_active?(row, now) do
+    case row do
+      %{wrapup_until: until} when is_integer(until) -> now < until
+      _other -> false
     end
   end
 
@@ -437,13 +438,14 @@ defmodule Kelix.Mod.Queue.Server do
     end
   end
 
-  # Reserve the agent and resolve its AOR into a rung. A reservation lost to a
-  # race, or an AOR with no live binding any more, parks the agent in this
-  # call's tried list and the policy is asked again without it — bounded by the
-  # number of agents.
+  # Reserve the agent and resolve its AOR into a rung. The reservation's owner
+  # is `{queue key, call}` — the key lets the agents table release what a
+  # server that died holding calls left behind (see `init/1`).
   defp serve(state, call, aor, agents, calls, now) do
-    case Agents.reserve(aor, call) do
-      {:ok, ^call} ->
+    owner = {state.key, call}
+
+    case Agents.reserve(aor, owner) do
+      {:ok, ^owner} ->
         case Kelix.Mod.Registrar.targets_aor(aor) do
           {:ok, peer} ->
             rung = hd(peer.uris)
@@ -464,15 +466,15 @@ defmodule Kelix.Mod.Queue.Server do
                 "queue #{inspect(state.key)}: #{aor} has no live binding; skipped for this call"
             )
 
-            Agents.release(aor, call)
+            Agents.release(aor, owner)
             retry_serve(state, call, aor, agents, calls, now)
 
           :no_aor ->
-            Agents.release(aor, call)
+            Agents.release(aor, owner)
             retry_serve(state, call, aor, agents, calls, now)
 
           :unavailable ->
-            Agents.release(aor, call)
+            Agents.release(aor, owner)
             {{:wait, state.poll_ms}, state}
         end
 
@@ -484,26 +486,12 @@ defmodule Kelix.Mod.Queue.Server do
     end
   end
 
+  # A reservation lost to a race, or an AOR with no live binding any more: the
+  # agent is parked in this call's tried list and the policy is asked again
+  # without it — bounded by the number of agents.
   defp retry_serve(state, call, aor, agents, calls, now) do
     state = put_in(state.waiting[call].tried, MapSet.put(state.waiting[call].tried, aor))
-    agents = Enum.reject(agents, &(&1.aor == aor))
-
-    {pairs, ctx} =
-      Policy.choose(state.definition.strategy, calls, agents, %{
-        last_offered: state.last_offered,
-        members: Enum.map(state.definition.members, & &1.aor)
-      })
-
-    state = %{state | last_offered: ctx.last_offered}
-
-    case Enum.find(pairs, fn {id, _} -> id == call end) do
-      nil ->
-        state = park_if_round_complete(state, call, agents, now)
-        {{:wait, state.poll_ms}, state}
-
-      {^call, next_aor} ->
-        serve(state, call, next_aor, agents, calls, now)
-    end
+    offer(state, call, Enum.reject(agents, &(&1.aor == aor)), calls, now)
   end
 
   # ── attempt_ended ───────────────────────────────────────────────────────────
@@ -514,7 +502,7 @@ defmodule Kelix.Mod.Queue.Server do
   # The flag is the queue's, kept in the state file: the service owns the
   # definition, so it is the one told, and it persists and re-syncs this server.
   defp do_attempt_ended(state, call, {:no_answer, _uri}) do
-    offered = case Map.get(state.waiting, call), do: (%{offered: aor} -> aor)
+    offered = offered_of(state, call)
     state = ended_unanswered(state, call)
 
     if state.definition.autopause and is_binary(offered) do
@@ -527,7 +515,7 @@ defmodule Kelix.Mod.Queue.Server do
   defp do_attempt_ended(state, call, {:answered, _uri}) do
     case Map.get(state.waiting, call) do
       %{offered: aor, offered_at: offered_at} when is_binary(aor) ->
-        :ok = Agents.release(aor, call)
+        :ok = Agents.release(aor, {state.key, call})
 
         state = drop_call(state, call)
 
@@ -571,7 +559,7 @@ defmodule Kelix.Mod.Queue.Server do
   defp ended_unanswered(state, call) do
     case Map.get(state.waiting, call) do
       %{offered: aor} = w when is_binary(aor) ->
-        :ok = Agents.release(aor, call)
+        :ok = Agents.release(aor, {state.key, call})
         put_in(state.waiting[call], %{w | offered: nil, tried: MapSet.put(w.tried, aor)})
 
       _ ->
@@ -579,11 +567,21 @@ defmodule Kelix.Mod.Queue.Server do
     end
   end
 
+  # The agent the call was last offered to, nil when the call left the waiting
+  # list first (its caller's DOWN won the race with the outcome) — a reading
+  # that must not raise on that race.
+  defp offered_of(state, call) do
+    case Map.get(state.waiting, call) do
+      %{offered: aor} when is_binary(aor) -> aor
+      _other -> nil
+    end
+  end
+
   # Release the reservation the call holds (if any) and forget the call.
   defp drop_call(state, call) do
     case Map.get(state.waiting, call) do
       %{offered: aor} when is_binary(aor) ->
-        :ok = Agents.release(aor, call)
+        :ok = Agents.release(aor, {state.key, call})
         %{state | waiting: Map.delete(state.waiting, call)}
 
       _ ->
@@ -595,7 +593,9 @@ defmodule Kelix.Mod.Queue.Server do
 
   # The wrap-up of an agent who answered a queue call starts when its last
   # dialog terminates (design §4): the agents table holds the dialogs, so the
-  # row going empty is the signal. Expired wrap-ups are cleared.
+  # row going empty is the signal. The deadline lives in the agents table (the
+  # single source — see `wrapup_active?/2`), and one that passed is cleared
+  # here so the row keeps no stale fact.
   defp sweep_wrapup(state, now) do
     state =
       Enum.reduce(state.answered, state, fn aor, st ->
@@ -605,9 +605,8 @@ defmodule Kelix.Mod.Queue.Server do
           st = %{st | answered: MapSet.delete(st.answered, aor)}
 
           if st.definition.wrapup > 0 do
-            until = now + st.definition.wrapup * 1000
-            :ok = Agents.set_wrapup(aor, until)
-            %{st | wrapup_until: Map.put(st.wrapup_until, aor, until)}
+            :ok = Agents.set_wrapup(aor, now + st.definition.wrapup * 1000)
+            st
           else
             st
           end
@@ -616,17 +615,24 @@ defmodule Kelix.Mod.Queue.Server do
         end
       end)
 
-    Enum.reduce(state.wrapup_until, state, fn {aor, until}, st ->
-      if now >= until do
-        :ok = Agents.set_wrapup(aor, nil)
-        %{st | wrapup_until: Map.delete(st.wrapup_until, aor)}
-      else
-        st
-      end
-    end)
+    for member <- state.definition.members,
+        row = Agents.member(member.aor),
+        row != nil,
+        is_integer(row.wrapup_until),
+        row.wrapup_until <= now do
+      :ok = Agents.set_wrapup(member.aor, nil)
+    end
+
+    state
   end
 
   # ── the row kelescope reads (lot A7) ────────────────────────────────────────
+
+  # The waiting calls in arrival order — the announcements' positions and the
+  # pushed row's `waiting` are the same reading.
+  defp waiting_sorted(state) do
+    Enum.sort_by(state.waiting, fn {_call, w} -> w.arrived_at end)
+  end
 
   # The whole row, as `show` renders it plus the live state of each member
   # and the waiting calls in arrival order with their position, wait, caller
@@ -648,8 +654,8 @@ defmodule Kelix.Mod.Queue.Server do
       end
 
     waiting =
-      state.waiting
-      |> Enum.sort_by(fn {_call, w} -> w.arrived_at end)
+      state
+      |> waiting_sorted()
       |> Enum.with_index(1)
       |> Enum.map(fn {{_call, w}, position} ->
         %{
