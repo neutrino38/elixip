@@ -276,6 +276,95 @@ INVITE sip:support@acd.example.com → acd.exs → Queue.peer → Server (propri
   → occupancy de l'agent lue du report dialog (on-the-phone), pas du leg
 ```
 
+## Cycle de vie du proxy externe : modification et suppression
+
+### Ce que fait déjà le module sip_servers (code en place)
+
+- **`server.update`** : `Server.build` est appliqué sur la définition courante,
+  mais `domain` et `slug` sont exclus des args — **ils ne changent jamais**, donc
+  la source `:"sip_servers:<slug>"` et la presentity `user@domaine` restent stables.
+  `no_conflict` refuse avant tout effet un `ext_domain` déjà revendiqué par un
+  autre serveur (409 `ext_domain_in_use`). Le service pousse
+  `{:kelix_sip_servers, domain, {:upsert, row}}`, re-résout les URIs et appelle
+  `Link.update(pid, server, resolved)` : **le process `Link` survit à un update**.
+- **`server.delete`** : le service pousse `{:remove, slug}`, retire la ligne des
+  tables ETS et termine le `Link` (`DynamicSupervisor.terminate_child`).
+- **Retrait des reports** : `Presence` monitore chaque reporter — à la mort du
+  `Link`, tout ce qu'il a rapporté sous sa source est withdraw automatiquement.
+  À l'update, `Link.update_aors/1` withdraw les AOR qui ne sont plus sondées
+  (`aors` raccourcie, `probe_remote_aors` passé à `false`, ou type devenu
+  non `sip-proxy`).
+
+### Nouvelles règles pour les watchers (lot E3)
+
+Le service tient l'inventaire des instances `watch-remote-aor.exs` :
+`%{{slug, aor, package} => instance_id}`. À chaque upsert du serveur :
+
+- terminer (un-SUBSCRIBE, puis `InstancePool.shutdown/2`) les instances dont
+  l'AOR n'est plus dans `aors`, ou dont le sondage est désactivé ;
+- lancer celles qui manquent (AOR ajoutée, sondage activé).
+
+À la **suppression** du serveur : toutes les instances de ce slug sont
+terminées. La mort de chaque instance withdraw ses reports (reporter monitoré
+par `Presence`) — le même mécanisme que pour le `Link`.
+
+### Réaction de la file (service queue)
+
+Le service queue est abonné à `subscribe_sip_servers(pid, domain)` pour chaque
+domaine de file (avec monitor du service et ré-abonnement au `:DOWN`, comme la
+facade le documente). Sur chaque push :
+
+| Événement | Effet côté file |
+|---|---|
+| `{:remove, slug}` | les membres référençant ce slug passent `invalid` (« proxy 'slug' absent du domaine … », via `Agents.set_invalid/2`) ; plus d'attachement AOR (`aor.rm` sur un serveur absent est ignoré) ; appels : `proxy_target` → `:not_found` → agent sauté, repli `ext_proxy2` |
+| `{:upsert, row}` | recalcul des `invalid` (`ext_domain`/`claims`/type changés) ; ré-assertion des attachements AOR (`aor.add` idempotent) |
+
+- **Suppression puis recréation avec le même slug** : push upsert → membre
+  re-validé, AOR ré-attachée, sondage et watchers relancés, reports à nouveau —
+  aucune action opérateur côté file.
+- **Les membres ne sont jamais supprimés automatiquement** : un membre dont le
+  proxy disparaît reste déclaré, en état `invalid` (visible dans `show` et la
+  ligne push A7).
+- **Ré-assertion des AOR** : un opérateur qui retire à la main une AOR encore
+  voulue par un membre la voit ré-ajoutée au prochain sync ; pour la retirer,
+  retirer le membre (décision E4).
+
+### Appels en cours et nouveaux appels
+
+- Un leg déjà émis vers le proxy **n'est pas affecté** par un update ou un
+  delete : il vit jusqu'à sa fin (réponse, timeout, ou transport down →
+  `attempt_ended/3` → réservation libérée → agent suivant, comme aujourd'hui).
+- Les nouvelles tentatives lisent l'état courant : `proxy_target` → `:not_found`
+  (serveur supprimé) ou `:no_reachable_uri` (toutes les URIs down) → agent sauté
+  pour cet appel, repli sur `ext_proxy2` s'il est déclaré et valide.
+- `server.update` changeant les URIs : re-résolution ; les états `:up`/`:down`
+  des URIs conservées sont gardés (`initial_states`), les nouvelles partent
+  `:unknown` (comptent reachable) ; sondages et watchers repartent vers la
+  nouvelle adresse sans couper les legs en cours.
+
+### En cluster (v1 de la répartition)
+
+`sip_servers.json` reste par nœud (`acd-reparti.md` §14) : **règle de
+déploiement — le fichier identique sur tous les nœuds** (gestion de config),
+comme aujourd'hui. Une modification appliquée sur un seul nœud crée une
+divergence transitoire : ce nœud rapporte selon la nouvelle définition, les autres
+selon l'ancienne, bornée par `probe_interval` (R9 — conséquence déjà admise).
+La mort d'un `Link` sur un nœud withdraw ses reports localement et, diffusée
+(R9), sur tous les nœuds ; ceux qui ont encore le proxy re-rapportent au
+sondage suivant.
+
+### Preuves ajoutées aux lots
+
+- **E2/E3** : `server.update` retirant une AOR de `aors` → withdraw du report +
+  watcher terminé ; `probe_remote_aors=false` → retrait de tous les reports ;
+  `server.delete` → reports retirés (mort du `Link` + watchers arrêtés) et push
+  `{:remove, slug}` ; recréation du même slug → re-sondage.
+- **E4** : delete du proxy → membres `invalid`, `aor.rm` non appelé (serveur
+  absent) ; recréation → AOR ré-attachée automatiquement ; update d'`ext_domain`
+  couvrant moins → `invalid` recalculé au push.
+- **E6** : proxy supprimé entre deux tentatives → `proxy_target` `:not_found` →
+  repli `ext_proxy2` ; un leg en cours n'est pas coupé par un update des URIs.
+
 ## Cohérence avec le plan ACD réparti
 
 | Objet | Ici | `acd-reparti.md` |
