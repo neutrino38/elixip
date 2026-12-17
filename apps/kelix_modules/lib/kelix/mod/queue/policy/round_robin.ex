@@ -1,7 +1,9 @@
 defmodule Kelix.Mod.Queue.Policy.RoundRobin do
   @moduledoc """
   `round_robin`: the member after the last one offered a call, in member order
-  — the rotation `ctx.last_offered` keeps across the calls and the polls.
+  — the rotation `ctx.last_offered` keeps across the calls and the polls, over
+  the member order `ctx.members` the server seeds through `init/2` at every
+  definition update.
   """
 
   @behaviour Kelix.Mod.Queue.Policy
@@ -10,8 +12,28 @@ defmodule Kelix.Mod.Queue.Policy.RoundRobin do
   @impl Policy
   def name(), do: "round_robin"
 
+  # The ctx from the seeds: the queue's member order (the rotation axis) laid
+  # over the rotation point the previous ctx kept — the rotation survives a
+  # definition update, whatever else changed.
   @impl Policy
-  def pick(free, ctx) do
+  def init(_params, %{members: members} = seeds) do
+    case seeds[:ctx] do
+      %{last_offered: aor} when is_binary(aor) -> %{members: members, last_offered: aor}
+      _other -> %{members: members, last_offered: nil}
+    end
+  end
+
+  # The global decision, on the greedy fold the arrival-order policies share.
+  @impl Policy
+  def choose(calls, agents, ctx), do: Policy.greedy(calls, agents, ctx, &pick/2)
+
+  # The calls are served in the order they are given (arrival order): the
+  # waiting list may display that order as positions.
+  @impl Policy
+  def positions(calls, _ctx), do: Enum.map(calls, & &1.id)
+
+  # The member after the last one offered a call, in member order.
+  defp pick(free, ctx) do
     order = ctx.members
     n = length(order)
 

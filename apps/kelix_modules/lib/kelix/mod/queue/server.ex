@@ -43,7 +43,9 @@ defmodule Kelix.Mod.Queue.Server do
   #                             offered: nil | aor, offered_at: nil | ms,
   #                             abandoned: bool}}
   #   mons           %{monitor_ref => call} of the calling processes watched
-  #   last_offered   aor | nil — the round_robin rotation point
+  #   policy_ctx    term — the distribution policy's own state, opaque here:
+  #                  init/3 seeds it, choose/4 round-trips it whole, and no
+  #                  code outside the policy module reads its fields
   #   last_call_ended  %{aor => ms} — the longest_idle ranking
   #   answered       MapSet of aors that answered a queue call (wrap-up starts
   #                  when their last dialog terminates; the deadline itself is
@@ -55,7 +57,7 @@ defmodule Kelix.Mod.Queue.Server do
             poll_ms: 1000,
             waiting: %{},
             mons: %{},
-            last_offered: nil,
+            policy_ctx: nil,
             last_call_ended: %{},
             answered: MapSet.new(),
             call_durations: []
@@ -191,8 +193,26 @@ defmodule Kelix.Mod.Queue.Server do
     # all, at its start.
     Agents.release_reservations(state.key)
 
+    state = seed_policy_ctx(state)
+
     Process.send_after(self(), :sweep, @sweep_ms)
     {:ok, state}
+  end
+
+  # The policy's ctx is opaque to this process: init/3 seeds it from what the
+  # server knows — the queue's member AORs and the ctx as it stands (nil at
+  # the start, the previous one on an update, so a stateful policy survives a
+  # definition change) — and every choose round-trips it whole.
+  defp seed_policy_ctx(state) do
+    def = state.definition
+
+    ctx =
+      Policy.init(def.strategy, %{}, %{
+        members: Enum.map(def.members, & &1.aor),
+        ctx: state.policy_ctx
+      })
+
+    %{state | policy_ctx: ctx}
   end
 
   @impl GenServer
@@ -200,8 +220,12 @@ defmodule Kelix.Mod.Queue.Server do
 
   def handle_call(:row, _from, state), do: {:reply, compute_row(state), state}
 
+  # A definition change re-seeds the policy's ctx (the member order is one of
+  # the seeds; the ctx as it stands is the other, so the policy's own state —
+  # a rotation point, later a SLA window — survives the update).
   def handle_call({:update, %Definition{} = definition, poll_ms}, _from, state) do
-    {:reply, :ok, %{state | definition: definition, poll_ms: poll_ms}}
+    state = %{state | definition: definition, poll_ms: poll_ms}
+    {:reply, :ok, seed_policy_ctx(state)}
   end
 
   def handle_call(:peer_check, _from, state) do
@@ -344,18 +368,15 @@ defmodule Kelix.Mod.Queue.Server do
     offer(state, call, available_agents(state), waiting_calls(state, now), now)
   end
 
-  # The policy is asked for the waiting calls and the available agents given,
+  # The policy is asked globally — every waiting call, every available agent —
   # and its answer is applied for THIS call only: its own pair is served, or
   # the call is parked for retry when its round is complete. The other pairs
-  # are taken when their own call polls again.
+  # are taken when their own call polls again (lot 2 of the plan makes the
+  # application atomic). The ctx comes back whole: this process stores it
+  # without reading its fields.
   defp offer(state, call, agents, calls, now) do
-    {pairs, ctx} =
-      Policy.choose(state.definition.strategy, calls, agents, %{
-        last_offered: state.last_offered,
-        members: Enum.map(state.definition.members, & &1.aor)
-      })
-
-    state = %{state | last_offered: ctx.last_offered}
+    {pairs, ctx} = Policy.choose(state.definition.strategy, calls, agents, state.policy_ctx)
+    state = %{state | policy_ctx: ctx}
 
     case Enum.find(pairs, fn {id, _aor} -> id == call end) do
       nil ->
@@ -439,7 +460,6 @@ defmodule Kelix.Mod.Queue.Server do
 
             state = put_in(state.waiting[call].offered, aor)
             state = put_in(state.waiting[call].offered_at, now)
-            state = %{state | last_offered: aor}
 
             {{:ok, rung, [ring_timeout: def.ring_timeout * 1000, aor: peer.aor]}, state}
 
