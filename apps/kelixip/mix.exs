@@ -38,7 +38,8 @@ defmodule Kelixip.MixProject do
       {:toml, "~> 0.7"},
       # SQL drivers for the auth_db module 
       {:myxql, "~> 0.7"},
-      {:postgrex, "~> 0.19"},
+      # 0.23.1 floor: fixes CVE-2026-139965 (CPU exhaustion in numeric encoding)
+      {:postgrex, "~> 0.23.1"},
       # REST control API (design §10.3): a Plug.Router served by Bandit. 
       # 1.20.4 floor: fixes CVE-2026-120287 (multipart :length not charged for framing)
       {:plug, ">= 1.20.4 and < 2.0.0"},
