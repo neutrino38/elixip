@@ -62,6 +62,19 @@ defmodule Kelix.Mod.SipServers do
 
   @config_keys ~w(module server_file keepalive_interval)
 
+  # ── remote-AOR watchers (acd-proxy-exterieur.md, lot E3) ─────────────────────
+
+  # The embedded script one instance of which watches one (AOR, package) of a
+  # proxy, launched through the instance pool.
+  @watcher_script "watch-remote-aor.exs"
+  @watcher_function :watch_remote_aor
+  @watcher_packages ~w(presence dialog)
+  # How soon a dead or rejected watcher is launched again, and how often the
+  # reconcile runs as a safety net (a launch refused by the quotas, a resolution
+  # that landed while no event was handled).
+  @watcher_retry_ms 5_000
+  @watcher_sweep_ms 30_000
+
   # ── Kelix.Module behaviour ───────────────────────────────────────────────────
 
   @impl Kelix.Module
@@ -113,7 +126,10 @@ defmodule Kelix.Mod.SipServers do
 
   @impl Kelix.Module
   def describe(),
-    do: %{version: "1.0", exports: [matches_server: 2, find_server: 2, forward: 3]}
+    do: %{
+      version: "1.0",
+      exports: [matches_server: 2, find_server: 2, forward: 3, dial_target: 3, proxy_target: 3, proxy_covers?: 3]
+    }
 
   @server_path "/servers/:domain/:slug"
 
@@ -382,6 +398,92 @@ defmodule Kelix.Mod.SipServers do
   end
 
   @doc """
+  The target to call the remote AOR `aor` through the proxy server `slug` of
+  `domain` — what the queue module uses to call an **external agent**
+  (`docs/design/acd-proxy-exterieur.md`): `{:ok, uri}`, the AOR `sip:<aor>`
+  stamped with the destination of the server's first URI not known to be down
+  — the same stamping `Link` uses for its probes — so the INVITE goes to the
+  proxy, which routes it to the registered contact. `{:error, :not_found}` for
+  an unknown server, `{:error, :no_reachable_uri}` when every URI is known to
+  be down or none has resolved yet.
+  """
+  @spec proxy_target(String.t(), String.t(), String.t()) ::
+          {:ok, %SIP.Uri{}} | {:error, :not_found | :no_reachable_uri | :down | :timeout}
+  def proxy_target(domain, slug, aor)
+      when is_binary(domain) and is_binary(slug) and is_binary(aor) do
+    case Kelix.Module.safe_call(
+           __MODULE__,
+           {:forward, String.downcase(domain), String.downcase(slug)}
+         ) do
+      {:ok, %Server{} = server, resolved, _turn, link} ->
+        case first_reachable_hop(server, resolved, link) do
+          %SIP.Uri{} = via ->
+            {:ok, target} = SIP.Uri.parse("sip:" <> aor)
+            {:ok, SIP.Session.B2bua.stamp_destination(target, via)}
+
+          nil ->
+            {:error, :no_reachable_uri}
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  # The first of the server's URIs worth sending to, stamped with where it
+  # resolved: the same reading `Link.proxy_hop/1` makes for its probes — a URI
+  # known `down` is skipped, an unresolved one cannot be stamped yet, and
+  # without a live `Link` nothing is known down.
+  defp first_reachable_hop(server, resolved, link) do
+    Enum.find_value(Server.uris(server), fn uri ->
+      if is_pid(link) and not Link.reachable?(link, uri) do
+        nil
+      else
+        with [{transport, ip, port} | _] <- Map.get(resolved, uri, []),
+             {:ok, parsed} <- SIP.Uri.parse(uri),
+             %SIP.Uri{} = stamped <-
+               %SIP.Uri{
+                 parsed
+                 | destip: ip,
+                   destport: port,
+                   destproto: transport,
+                   contact_host: Server.contact_host(server)
+               },
+             %SIP.Uri{} = hop <- SIP.Transport.Selector.select_transport(stamped) do
+          hop
+        else
+          _ -> nil
+        end
+      end
+    end)
+  end
+
+  @doc """
+  Whether the server `slug` of `domain` is a `sip-proxy` whose claims cover
+  `host` — the validity rule of an external agent's proxy
+  (`docs/design/acd-proxy-exterieur.md`): the slug must name a sip-proxy of
+  the domain, and the AOR's domain must be one of its claims (`ext_domain`,
+  an `ext_domain_aliases`, or the host of one of its URIs).
+  """
+  @spec proxy_covers?(String.t(), String.t(), String.t()) :: boolean()
+  def proxy_covers?(domain, slug, host)
+      when is_binary(domain) and is_binary(slug) and is_binary(host) do
+    case servers(String.downcase(domain)) do
+      list when is_list(list) ->
+        case Enum.find(list, &(&1.slug == String.downcase(slug))) do
+          %Server{type: "sip-proxy"} = server ->
+            String.downcase(host) in Server.claims(server)
+
+          _other ->
+            false
+        end
+
+      _error ->
+        false
+    end
+  end
+
+  @doc """
   Subscribe `pid` to the servers of `domain`: `{:ok, %{owner: pid, servers: [row]}}`,
   then the pushes described in the module doc. The snapshot and the registration
   happen in one message of the service, so no change falls between them. `owner`
@@ -439,6 +541,10 @@ defmodule Kelix.Mod.SipServers do
         is_pid(pid),
         do: DynamicSupervisor.terminate_child(@links, pid)
 
+    # Same for the watchers of its previous life: the pool keeps them running,
+    # and a fresh inventory would launch duplicates beside them.
+    stop_orphan_watchers()
+
     state = %{
       file: file,
       interval: Map.get(config, "keepalive_interval", 30),
@@ -451,8 +557,12 @@ defmodule Kelix.Mod.SipServers do
       # what each server's process last said of it
       status: %{},
       # domain => %{subscriber pid => monitor ref}
-      subs: %{}
+      subs: %{},
+      # {{domain, slug}, aor, package} => %{id, mon} of the live watchers
+      watchers: %{}
     }
+
+    Process.send_after(self(), :reconcile_watchers, @watcher_sweep_ms)
 
     {:ok, sync(state, %{state | servers: servers})}
   end
@@ -510,7 +620,8 @@ defmodule Kelix.Mod.SipServers do
       if Map.get(new.resolved, key) != Map.get(state.resolved, key),
         do: push(new, server.domain, {:upsert, row(new, server)})
 
-      {:noreply, new}
+      # a resolution that landed gives the watchers their stamped target
+      {:noreply, reconcile_watchers(new)}
     else
       {:noreply, state}
     end
@@ -544,7 +655,25 @@ defmodule Kelix.Mod.SipServers do
         {domain, if(Map.get(subs, pid) == ref, do: Map.delete(subs, pid), else: subs)}
       end)
 
-    {:noreply, %{state | subs: subs}}
+    state = %{state | subs: subs}
+
+    # a watcher instance ended: its reports went with it (Presence monitors the
+    # reporter); what is still wanted is relaunched shortly
+    case Enum.find(state.watchers, fn {_key, w} -> w.mon == ref end) do
+      nil ->
+        {:noreply, state}
+
+      {key, _w} ->
+        Process.send_after(self(), :reconcile_watchers, @watcher_retry_ms)
+        {:noreply, %{state | watchers: Map.delete(state.watchers, key)}}
+    end
+  end
+
+  # The safety net of the watcher inventory: launch what is missing, stop what
+  # is no longer wanted (acd-proxy-exterieur.md, lot E3).
+  def handle_info(:reconcile_watchers, state) do
+    Process.send_after(self(), :reconcile_watchers, @watcher_sweep_ms)
+    {:noreply, reconcile_watchers(state)}
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
@@ -816,7 +945,13 @@ defmodule Kelix.Mod.SipServers do
         server = Map.fetch!(new.servers, key),
         do: push(new, server.domain, {:upsert, row(new, server)})
 
-    new
+    # a server whose URIs changed gets its watchers restarted, so they follow
+    # the new address; the reconcile below launches what is missing and stops
+    # what is no longer wanted (a server deleted, an AOR removed, the probing
+    # disabled)
+    new = restart_watchers_on_uri_change(old, new)
+
+    reconcile_watchers(new)
   end
 
   # Off the service's process: a DNS answer can take seconds, and kelictl must not
@@ -882,6 +1017,146 @@ defmodule Kelix.Mod.SipServers do
 
     :ets.insert(@servers_table, {key, server, pid})
     %{state | links: Map.put(state.links, key, pid)}
+  end
+
+  # ── remote-AOR watchers (acd-proxy-exterieur.md, lot E3) ─────────────────────
+
+  # The pool the watchers are launched through — Kelix.InstancePool in
+  # production, a stand-in in the tests.
+  defp watcher_pool(),
+    do: Application.get_env(:kelix_modules, :sip_servers_watcher_pool, Kelix.InstancePool)
+
+  # The watchers the current servers want: one instance of the embedded script
+  # per (server, AOR, package) of every sip-proxy with the remote-AOR probing
+  # on. %{{domain, slug}, aor, package} => the data a launch needs.
+  defp desired_watchers(state) do
+    for {{domain, slug}, server} <- state.servers,
+        server.type == "sip-proxy",
+        server.probe_remote_aors,
+        aor <- server.aors,
+        package <- @watcher_packages,
+        into: %{},
+        do: {{{domain, slug}, aor, package}, {domain, server, aor, package}}
+  end
+
+  # Bring the inventory in line with the servers: stop what is no longer
+  # wanted, launch what is missing. Idempotent — every event that can change
+  # the answer (a control change, a resolution, a watcher's death, the sweep)
+  # runs it.
+  defp reconcile_watchers(state) do
+    desired = desired_watchers(state)
+
+    state =
+      Enum.reduce(state.watchers, state, fn {key, w}, st ->
+        if Map.has_key?(desired, key), do: st, else: stop_watcher(st, key, w)
+      end)
+
+    Enum.reduce(desired, state, fn {key, {domain, server, aor, package}}, st ->
+      if Map.has_key?(st.watchers, key),
+        do: st,
+        else: start_watcher(st, key, domain, server, aor, package)
+    end)
+  end
+
+  defp start_watcher(state, key, domain, server, aor, package) do
+    skey = {domain, server.slug}
+    resolved = state.resolved |> Map.get(skey, %{}) |> Map.get(:targets, %{})
+
+    case first_reachable_hop(server, resolved, Map.get(state.links, skey)) do
+      # not resolved yet, or every URI known down: the sweep tries again
+      nil ->
+        state
+
+      via ->
+        {:ok, parsed} = SIP.Uri.parse("sip:" <> aor)
+
+        target = %SIP.Uri{
+          SIP.Session.B2bua.stamp_destination(parsed, via)
+          | contact_host: Server.contact_host(server)
+        }
+
+        {user, _host} =
+          case String.split(aor, "@") do
+            [u, h] -> {u, h}
+            _other -> {aor, nil}
+          end
+
+        route = %{
+          domain: domain,
+          function: @watcher_function,
+          script: @watcher_script,
+          max_calls: nil
+        }
+
+        args = %{
+          "domain" => domain,
+          "slug" => server.slug,
+          "aor" => aor,
+          "user" => user,
+          "package" => package,
+          "target" => target
+        }
+
+        case launch_watcher(route, args) do
+          {:ok, %{id: id, pid: pid}} when is_pid(pid) ->
+            %{state | watchers: Map.put(state.watchers, key, %{id: id, mon: Process.monitor(pid)})}
+
+          other ->
+            Logger.warning(
+              module: __MODULE__,
+              message:
+                "watcher #{aor} (#{package}) of #{server.slug}@#{domain} not launched: " <>
+                  "#{inspect(other)}"
+            )
+
+            state
+        end
+    end
+  end
+
+  defp stop_watcher(state, key, w) do
+    Process.demonitor(w.mon, [:flush])
+    shutdown_watcher(w.id)
+    %{state | watchers: Map.delete(state.watchers, key)}
+  end
+
+  # A server whose URIs changed keeps no watcher stamped on the old address:
+  # they are stopped here and the reconcile relaunches them on the new one.
+  defp restart_watchers_on_uri_change(old, new) do
+    restarted =
+      for {key, server} <- new.servers,
+          Map.has_key?(old.servers, key),
+          Server.uris(Map.fetch!(old.servers, key)) != Server.uris(server),
+          into: MapSet.new(),
+          do: key
+
+    Enum.reduce(new.watchers, new, fn {k, w}, st ->
+      if elem(k, 0) in restarted, do: stop_watcher(st, k, w), else: st
+    end)
+  end
+
+  defp launch_watcher(route, args) do
+    watcher_pool().launch(route, args)
+  catch
+    :exit, reason -> {:error, {:launcher_down, reason}}
+  end
+
+  defp shutdown_watcher(id) do
+    watcher_pool().shutdown(id, :reconciled)
+  catch
+    :exit, _ -> :ok
+  end
+
+  # The watchers a previous life of this service left running in the pool: the
+  # pool keeps them, and a fresh inventory would launch duplicates beside them.
+  defp stop_orphan_watchers do
+    for row <- watcher_pool().list(),
+        Map.get(row, :function) == @watcher_function,
+        Map.get(row, :script) == @watcher_script do
+      shutdown_watcher(Map.get(row, :id))
+    end
+  catch
+    :exit, _ -> :ok
   end
 
   # `{domain, ip} => [{slug, transport}]`, or `:ambiguous` when two servers of a

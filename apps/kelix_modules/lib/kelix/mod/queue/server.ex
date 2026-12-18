@@ -23,7 +23,8 @@ defmodule Kelix.Mod.Queue.Server do
   use GenServer
   require Logger
 
-  alias Kelix.Mod.Queue.{Agents, Definition, Policy}
+  alias Kelix.Mod.Queue.{Agents, Definition, Member, Policy}
+  alias Kelix.Mod.SipServers
 
   @registry Kelix.Mod.Queue.Servers
 
@@ -390,7 +391,9 @@ defmodule Kelix.Mod.Queue.Server do
 
   # The available agents, in member order: logged in, present, not paused, no
   # live dialog, not reserved, out of wrap-up — and not autopaused (lot A9):
-  # the queue's own pause flag excludes the agent until it is lifted.
+  # the queue's own pause flag excludes the agent until it is lifted. An
+  # `invalid` external member (its proxy does not match, acd-proxy-exterieur.md)
+  # is not available either: the fold says `:invalid` before anything else.
   defp available_agents(state) do
     def = state.definition
     now = now_ms()
@@ -399,6 +402,7 @@ defmodule Kelix.Mod.Queue.Server do
         not member.autopaused,
         row = Agents.member(member.aor),
         row != nil,
+        is_nil(row.invalid),
         row.logged_in,
         row.present,
         not row.paused,
@@ -453,27 +457,16 @@ defmodule Kelix.Mod.Queue.Server do
 
     case Agents.reserve(aor, owner) do
       {:ok, ^owner} ->
-        case Kelix.Mod.Registrar.targets_aor(aor) do
-          {:ok, peer} ->
-            rung = hd(peer.uris)
+        case target_for(state, aor) do
+          {:ok, rung, leg_opts} ->
             def = state.definition
 
             state = put_in(state.waiting[call].offered, aor)
             state = put_in(state.waiting[call].offered_at, now)
 
-            {{:ok, rung, [ring_timeout: def.ring_timeout * 1000, aor: peer.aor]}, state}
+            {{:ok, rung, [ring_timeout: def.ring_timeout * 1000] ++ leg_opts}, state}
 
-          :notfound ->
-            Logger.info(
-              module: __MODULE__,
-              message:
-                "queue #{inspect(state.key)}: #{aor} has no live binding; skipped for this call"
-            )
-
-            Agents.release(aor, owner)
-            retry_serve(state, call, aor, agents, calls, now)
-
-          :no_aor ->
+          :skip ->
             Agents.release(aor, owner)
             retry_serve(state, call, aor, agents, calls, now)
 
@@ -488,6 +481,77 @@ defmodule Kelix.Mod.Queue.Server do
       {:error, _} ->
         {{:wait, state.poll_ms}, state}
     end
+  end
+
+  # The rung of one agent. A local one is resolved through the registrar, as
+  # before. An external one (acd-proxy-exterieur.md) is called through its
+  # proxy: the R-URI stays the agent's AOR, the destination is stamped on the
+  # proxy, `ext_proxy2` is the fallback, and the leg carries `aor: nil` — no
+  # double count, the occupancy is read from the proxy's dialog report. When
+  # neither proxy answers, the agent is skipped for this call, as a local one
+  # without a live binding.
+  defp target_for(state, aor) do
+    case Enum.find(state.definition.members, &(&1.aor == aor)) do
+      %Member{} = member ->
+        if Member.external?(member),
+          do: external_target(state, member),
+          else: local_target(state, aor)
+
+      nil ->
+        local_target(state, aor)
+    end
+  end
+
+  defp local_target(state, aor) do
+    case Kelix.Mod.Registrar.targets_aor(aor) do
+      {:ok, peer} ->
+        {:ok, hd(peer.uris), [aor: peer.aor]}
+
+      :notfound ->
+        Logger.info(
+          module: __MODULE__,
+          message:
+            "queue #{inspect(state.key)}: #{aor} has no live binding; skipped for this call"
+        )
+
+        :skip
+
+      :no_aor ->
+        :skip
+
+      :unavailable ->
+        :unavailable
+    end
+  end
+
+  defp external_target(state, %Member{} = member) do
+    domain = elem(state.key, 0)
+    {_user, aor_domain} = Agents.split_aor(member.aor)
+
+    slugs = Enum.reject([member.ext_proxy1, member.ext_proxy2], &is_nil/1)
+
+    Enum.find_value(slugs, :skip, fn slug ->
+      # a proxy that does not cover the AOR's domain is not a target for it:
+      # the INVITE would go to a proxy that does not serve the domain
+      if SipServers.proxy_covers?(domain, slug, aor_domain) do
+        case SipServers.proxy_target(domain, slug, member.aor) do
+          {:ok, %SIP.Uri{} = target} ->
+            {:ok, target, [aor: nil]}
+
+          {:error, reason} ->
+            Logger.info(
+              module: __MODULE__,
+              message:
+                "queue #{inspect(state.key)}: #{member.aor} unreachable through proxy " <>
+                  "#{slug} (#{inspect(reason)}); trying the next proxy"
+            )
+
+            nil
+        end
+      else
+        nil
+      end
+    end)
   end
 
   # A reservation lost to a race, or an AOR with no live binding any more: the
@@ -634,18 +698,24 @@ defmodule Kelix.Mod.Queue.Server do
 
   @doc """
   The members as the live view reads them (lot A7): the flags of the state
-  file and each member's live `state` — an autopaused agent reads as `:paused`,
-  whatever the feeds say (lot A9). The service answers the same rows when a
-  queue's server is down (`base_row`), so a pushed row never changes shape.
+  file — including the `ext_proxy1` / `ext_proxy2` slugs of an external agent
+  (acd-proxy-exterieur.md) — and each member's live `state`, which an invalid
+  external member renders as `:invalid` before the autopause override (lot A9).
+  The service answers the same rows when a queue's server is down (`base_row`),
+  so a pushed row never changes shape.
   """
   @spec member_rows([Kelix.Mod.Queue.Member.t()]) :: [map()]
   def member_rows(members) do
     for %Kelix.Mod.Queue.Member{} = m <- members do
+      folded = Agents.state(m.aor)
+
       %{
         aor: m.aor,
         autopaused: m.autopaused,
         autologin: m.autologin,
-        state: if(m.autopaused, do: :paused, else: Agents.state(m.aor))
+        ext_proxy1: m.ext_proxy1,
+        ext_proxy2: m.ext_proxy2,
+        state: if(folded == :invalid, do: :invalid, else: if(m.autopaused, do: :paused, else: folded))
       }
     end
   end

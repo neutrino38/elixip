@@ -39,8 +39,11 @@ defmodule Kelix.Mod.SipServers.Link do
   to the registered contact or answers for it. The probes are spread over the
   interval, not sent as a burst. A 2xx is `:open`, any other answer or none is
   `:closed`, and the state is reported to `Kelix.Mod.Presence` for the user part of
-  the AOR on the server's domain (source `:sip_servers`): a remote AOR then has a
-  presence as a local one does. An AOR no longer probed has its state withdrawn.
+  the AOR on the server's domain, under the source `:"sip_servers:<slug>"` — one
+  source per proxy, so two proxies reporting the same user compose through the
+  RFC 3863 reading (`docs/design/acd-proxy-exterieur.md`) —: a remote AOR then
+  has a presence as a local one does. An AOR no longer probed has its state
+  withdrawn.
   """
   use GenServer
   require Logger
@@ -126,7 +129,8 @@ defmodule Kelix.Mod.SipServers.Link do
         timer: nil,
         next: 0,
         reported: %{},
-        presence: nil
+        presence: nil,
+        source: presence_source(server.slug)
       }
     }
 
@@ -874,12 +878,14 @@ defmodule Kelix.Mod.SipServers.Link do
 
   # The presence of `user` on the server's domain, on our own authority. A
   # presence module that is not there is not an error: the state is reported
-  # again on the next probe, once it is.
+  # again on the next probe, once it is. The source names the proxy — one per
+  # slug, so two proxies reporting the same user are two sources the RFC 3863
+  # composition tranches (acd-proxy-exterieur.md, decision 1).
   defp report_aor(state, aor, status) do
     [user | _] = String.split(aor, "@")
     doc = if status, do: SIP.Presence.Doc.new("sip:#{user}@#{state.server.domain}", status)
 
-    case Kelix.Mod.Presence.report(state.server.domain, user, :sip_servers, doc) do
+    case Kelix.Mod.Presence.report(state.server.domain, user, state.aors.source, doc) do
       :ok ->
         reported =
           if status,
@@ -901,6 +907,12 @@ defmodule Kelix.Mod.SipServers.Link do
   end
 
   defp watch_presence(state), do: state
+
+  # The presence source of this server's reports: `:"sip_servers:<slug>"`, made
+  # once per slug and kept on the state — atoms are never garbage-collected, so
+  # a report must not fabricate one. The slug never changes over a Link's life
+  # (`server.update` excludes it), so the init value stays right.
+  defp presence_source(slug), do: String.to_atom("sip_servers:#{slug}")
 
   # ── states ──────────────────────────────────────────────────────────────────
 

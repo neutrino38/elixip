@@ -32,13 +32,18 @@ defmodule Kelix.Mod.Queue.Agents do
 
   ## The row
 
-      %{aor, domain, logged_in, present, paused, dialogs, reservation, wrapup_until}
+      %{aor, domain, logged_in, present, paused, dialogs, reservation, wrapup_until,
+        external, invalid, activity}
 
   `dialogs` is `%{callid => row}` of the live (non-terminated) dialog rows of the
   AOR. `logged_in` is runtime state set by the login script (lot A5) through
   `login/1`; `wrapup_until` is the wrap-up deadline the queue server (lot A4)
-  poses through `set_wrapup/2`. `state/1` folds the row into what `show`
-  renders: `:absent`, `:paused`, `:on_call`, `:ringing`, `:wrapup`,
+  poses through `set_wrapup/2`. `external` is the queue domain of an external
+  member (an agent behind a third-party proxy, `acd-proxy-exterieur.md`) — its
+  presence, login and activity are read on that domain, where the proxy reports
+  them —, `invalid` the reason the queue service computed for it, and `activity`
+  the RPID activity of its panel row. `state/1` folds the row into what `show`
+  renders: `:invalid`, `:absent`, `:paused`, `:on_call`, `:ringing`, `:wrapup`,
   `:logged_out`, `:available`.
   """
   use GenServer
@@ -56,6 +61,12 @@ defmodule Kelix.Mod.Queue.Agents do
 
   # state:
   #   members          MapSet of normalized aor strings ("user@domain")
+  #   external         %{aor => queue domain} of the external members (an agent
+  #                    behind a third-party proxy, acd-proxy-exterieur.md): its
+  #                    presence is read on the queue's domain, where the proxy
+  #                    reports it, never on its own AOR's domain
+  #   external_index   %{{queue domain, user part} => aor}, the reading of the
+  #                    line above at the panel pushes
   #   presence_domains MapSet of domain names subscribed to the presence panel
   #   dialogs_domains  MapSet of domain names subscribed to the dialog feed
   #   dialog_rows      %{domain => %{callid => row}} the dialog rows last pushed
@@ -63,6 +74,8 @@ defmodule Kelix.Mod.Queue.Agents do
   #   dialog_mon       monitor ref of the dialog_state module, nil when not running
   #   res_mons         %{monitor_ref => aor} of the reservation owners watched
   defstruct members: MapSet.new(),
+            external: %{},
+            external_index: %{},
             presence_domains: MapSet.new(),
             dialogs_domains: MapSet.new(),
             dialog_rows: %{},
@@ -82,9 +95,12 @@ defmodule Kelix.Mod.Queue.Agents do
           paused: boolean,
           dialogs: %{String.t() => map},
           reservation: term | nil,
-          wrapup_until: integer | nil
+          wrapup_until: integer | nil,
+          external: String.t() | nil,
+          invalid: String.t() | nil,
+          activity: String.t() | nil
         }
-  @type state :: :absent | :available | :ringing | :on_call | :paused | :logged_out | :wrapup
+  @type state :: :absent | :available | :ringing | :on_call | :paused | :logged_out | :wrapup | :invalid
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -100,10 +116,15 @@ defmodule Kelix.Mod.Queue.Agents do
   drops the rows (and reservations) of the gone ones, and subscribes the domains
   that appear. A member added again after having been removed starts from a
   fresh row: its login and wrap-up went with the old one.
+
+  `external` maps the aor of each **external** member (an agent behind a
+  third-party proxy, `docs/design/acd-proxy-exterieur.md`) to the domain of the
+  queue that declares it — the domain its presence is read on, where the proxy
+  reports it. `sync_members/1` keeps the old meaning: no external member.
   """
-  @spec sync_members([aor]) :: :ok | {:error, :down | :timeout}
-  def sync_members(aors) when is_list(aors),
-    do: Kelix.Module.safe_call(__MODULE__, {:sync_members, aors})
+  @spec sync_members([aor], %{aor => String.t()}) :: :ok | {:error, :down | :timeout}
+  def sync_members(aors, external \\ %{}) when is_list(aors) and is_map(external),
+    do: Kelix.Module.safe_call(__MODULE__, {:sync_members, aors, external})
 
   @doc "Every member row, sorted by aor."
   @spec members() :: [row]
@@ -130,11 +151,13 @@ defmodule Kelix.Mod.Queue.Agents do
   end
 
   @doc """
-  The state of one member, folded from its row: `:absent` when its presence is
-  not open, `:paused` when it asks for a pause, `:on_call` while one of its
-  dialogs is confirmed, `:ringing` while one is early, `:wrapup` while the
-  queue's wrap-up timer runs, `:logged_out` when no login is live, `:available`
-  otherwise. An unknown aor is `:absent`.
+  The state of one member, folded from its row: `:invalid` when the queue
+  service computed a reason (an external member whose proxy does not match,
+  `acd-proxy-exterieur.md`), `:absent` when its presence is not open, `:on_call`
+  while an external member's activity is `on-the-phone` or one of its dialogs
+  is confirmed, `:paused` when it asks for a pause, `:ringing` while one is
+  early, `:wrapup` while the queue's wrap-up timer runs, `:logged_out` when no
+  login is live, `:available` otherwise. An unknown aor is `:absent`.
   """
   @spec state(aor) :: state
   def state(aor) when is_binary(aor) do
@@ -146,7 +169,9 @@ defmodule Kelix.Mod.Queue.Agents do
 
   defp fold(row) do
     cond do
+      row.invalid != nil -> :invalid
       not row.present -> :absent
+      row.external != nil and on_the_phone?(row.activity) -> :on_call
       row.paused -> :paused
       Enum.any?(row.dialogs, fn {_id, d} -> d.state == :confirmed end) -> :on_call
       Enum.any?(row.dialogs, fn {_id, d} -> d.state in @ringing_states end) -> :ringing
@@ -155,6 +180,14 @@ defmodule Kelix.Mod.Queue.Agents do
       true -> :available
     end
   end
+
+  # The RPID activity of an external member's panel row, as the panel renders
+  # it: the atom's own spelling (`on_the_phone`), or the wire one
+  # (`on-the-phone`) when the document carried a raw string.
+  defp on_the_phone?(activity) when is_binary(activity),
+    do: String.replace(activity, "-", "_") == "on_the_phone"
+
+  defp on_the_phone?(_activity), do: false
 
   defp wrapup_active?(row) do
     is_integer(row.wrapup_until) and row.wrapup_until > now_ms()
@@ -182,6 +215,17 @@ defmodule Kelix.Mod.Queue.Agents do
   @spec set_wrapup(aor, integer | nil) :: :ok | {:error, :down | :timeout}
   def set_wrapup(aor, ts),
     do: Kelix.Module.safe_call(__MODULE__, {:set_wrapup, normalize(aor), ts})
+
+  @doc """
+  Set the member's `invalid` reason (a string), or clear it with nil. Computed
+  by the queue service at each sync for an external member — whether its
+  `ext_proxy1` / `ext_proxy2` designate a `sip-proxy` of the queue's domain
+  whose claims cover the AOR's domain (`acd-proxy-exterieur.md`) —, never
+  persisted: it is runtime state, read by `state/1` and the live rows.
+  """
+  @spec set_invalid(aor, String.t() | nil) :: :ok | {:error, :down | :timeout}
+  def set_invalid(aor, reason),
+    do: Kelix.Module.safe_call(__MODULE__, {:set_invalid, normalize(aor), reason})
 
   @doc """
   Take the reservation of one member for `owner`. `{:ok, owner}` when the
@@ -238,19 +282,39 @@ defmodule Kelix.Mod.Queue.Agents do
   def handle_continue(:sync, state), do: {:noreply, reconcile(state)}
 
   @impl true
-  def handle_call({:sync_members, aors}, _from, state) do
+  def handle_call({:sync_members, aors, external}, _from, state) do
     aors = MapSet.new(aors, &normalize/1)
+    external = Map.new(external, fn {aor, domain} -> {normalize(aor), domain} end)
     added = MapSet.difference(aors, state.members)
     removed = MapSet.difference(state.members, aors)
 
-    Enum.each(added, fn aor -> :ets.insert(@table, {aor, new_row(aor)}) end)
+    Enum.each(added, fn aor -> :ets.insert(@table, {aor, new_row(aor, Map.get(external, aor))}) end)
 
     Enum.each(removed, fn aor ->
       :ets.delete(@table, aor)
       :ets.delete(@reservations, aor)
     end)
 
-    state = %{state | members: aors}
+    state = %{state | members: aors, external: external, external_index: external_index(external)}
+
+    # a member that stays but changed side (local <-> external) reads its
+    # presence on another domain: re-read it from the feeds' current readings
+    state =
+      Enum.reduce(aors, state, fn aor, st ->
+        case :ets.lookup(@table, aor) do
+          [{^aor, row}] ->
+            if row.external != Map.get(external, aor) do
+              st = update_member(st, aor, external: Map.get(external, aor))
+              refresh_member(st, aor)
+            else
+              st
+            end
+
+          [] ->
+            st
+        end
+      end)
+
     # a member of an already-subscribed domain got no push for its arrival: read
     # its state now, from the feeds' current readings
     state = Enum.reduce(added, state, &refresh_member(&2, &1))
@@ -288,6 +352,16 @@ defmodule Kelix.Mod.Queue.Agents do
 
       [{^aor, _row}] ->
         {:reply, :ok, update_member(state, aor, wrapup_until: ts)}
+    end
+  end
+
+  def handle_call({:set_invalid, aor, reason}, _from, state) do
+    case :ets.lookup(@table, aor) do
+      [] ->
+        {:reply, :ok, state}
+
+      [{^aor, _row}] ->
+        {:reply, :ok, update_member(state, aor, invalid: reason)}
     end
   end
 
@@ -394,25 +468,33 @@ defmodule Kelix.Mod.Queue.Agents do
   # ── subscribing ─────────────────────────────────────────────────────────────
 
   # The wanted domains, recomputed from the members: a domain added later is
-  # followed, one that stops being served is left.
+  # followed, one that stops being served is left. The presence panel is read
+  # on the domains the members live on PLUS the queue domains of the external
+  # members — that is where their proxy reports them (acd-proxy-exterieur.md) —;
+  # the dialog feed stays on the members' own domains: an external agent has no
+  # local dialog, its occupancy comes read as the `on-the-phone` activity of
+  # the panel row.
   defp reconcile(state) do
     state = state |> ensure_presence_mon() |> ensure_dialog_mon()
-    wanted = wanted_domains(state)
+    wanted_presence = wanted_presence_domains(state)
+    wanted_dialogs = wanted_dialogs_domains(state)
 
     state =
-      Enum.reduce(MapSet.difference(wanted, state.presence_domains), state, fn domain, st ->
+      Enum.reduce(MapSet.difference(wanted_presence, state.presence_domains), state, fn domain, st ->
         subscribe_presence(st, domain)
       end)
 
     state =
-      Enum.reduce(MapSet.difference(wanted, state.dialogs_domains), state, fn domain, st ->
+      Enum.reduce(MapSet.difference(wanted_dialogs, state.dialogs_domains), state, fn domain, st ->
         subscribe_dialogs(st, domain)
       end)
 
-    state = leave_domains(state, MapSet.difference(state.presence_domains, wanted), :presence)
-    state = leave_domains(state, MapSet.difference(state.dialogs_domains, wanted), :dialogs)
+    state = leave_domains(state, MapSet.difference(state.presence_domains, wanted_presence), :presence)
 
-    if wanted == state.presence_domains and wanted == state.dialogs_domains and
+    state =
+      leave_domains(state, MapSet.difference(state.dialogs_domains, wanted_dialogs), :dialogs)
+
+    if wanted_presence == state.presence_domains and wanted_dialogs == state.dialogs_domains and
          state.presence_mon != nil and state.dialog_mon != nil do
       state
     else
@@ -480,8 +562,8 @@ defmodule Kelix.Mod.Queue.Agents do
 
   defp reset_presence_domain(state, domain) do
     Enum.reduce(MapSet.to_list(state.members), state, fn aor, st ->
-      if nominal_domain(domain_of(aor)) == domain,
-        do: update_member(st, aor, present: false, paused: false),
+      if reading_domain(st, aor) == domain,
+        do: update_member(st, aor, present: false, paused: false, activity: nil),
         else: st
     end)
   end
@@ -515,7 +597,7 @@ defmodule Kelix.Mod.Queue.Agents do
     %{state | retrying: true}
   end
 
-  defp wanted_domains(state) do
+  defp wanted_dialogs_domains(state) do
     state.members
     |> Enum.map(&domain_of/1)
     |> Enum.map(&nominal_domain/1)
@@ -525,32 +607,95 @@ defmodule Kelix.Mod.Queue.Agents do
     |> MapSet.new()
   end
 
+  defp wanted_presence_domains(state) do
+    external =
+      state.external
+      |> Map.values()
+      |> Enum.map(&nominal_domain/1)
+      |> Enum.reject(&is_nil/1)
+
+    MapSet.union(wanted_dialogs_domains(state), MapSet.new(external))
+  end
+
+  # The domain a member's presence is read on: its own AOR's domain for a local
+  # member, the queue's domain for an external one — where its proxy reports it.
+  defp reading_domain(state, aor) do
+    case Map.get(state.external, aor) do
+      nil -> aor |> domain_of() |> nominal_domain()
+      queue_domain -> nominal_domain(queue_domain)
+    end
+  end
+
+  # %{{queue domain, user part} => aor}: at a panel push, the line names the
+  # presentity user@queue-domain; this index finds the external member it feeds.
+  defp external_index(external) do
+    Map.new(external, fn {aor, domain} ->
+      {user, _own_domain} = split_aor(aor)
+      {{nominal_domain(domain), user}, aor}
+    end)
+  end
+
   # ── folding the pushes into the rows ────────────────────────────────────────
 
-  # A panel row: `aor` is the user part, the member's aor is user@domain. The
-  # row's status/activity are the resolved ones, as strings — rebuilt as a
-  # document, whose two readings decide the member's row.
+  # A panel row: `aor` is the user part, the domain the panel was subscribed on.
+  # For a local member the member's aor is user@domain, as before. For an
+  # external member the proxy reports the user part on the QUEUE's domain —
+  # the row feeds the member whose external domain is this one and whose user
+  # part matches (acd-proxy-exterieur.md). The row's status/activity are the
+  # resolved ones, as strings — rebuilt as a document, whose two readings
+  # decide the member's row. An external member's login is its registration,
+  # and the probe's open/closed IS that registration: `logged_in` follows
+  # `present` on its row.
   defp apply_presence_row(state, %{domain: domain, aor: user} = row) do
-    aor = normalize("#{user}@#{domain}")
+    domain = nominal_domain(domain)
 
-    if MapSet.member?(state.members, aor) do
-      doc = row_to_doc(row)
+    case Map.get(state.external_index, {domain, user}) do
+      nil ->
+        aor = normalize("#{user}@#{domain}")
 
-      update_member(state, aor,
-        present: SIP.Presence.Doc.available?(doc),
-        paused: SIP.Presence.Doc.pause?(doc)
-      )
-    else
-      state
+        if MapSet.member?(state.members, aor) do
+          doc = row_to_doc(row)
+
+          update_member(state, aor,
+            present: SIP.Presence.Doc.available?(doc),
+            paused: SIP.Presence.Doc.pause?(doc)
+          )
+        else
+          state
+        end
+
+      aor ->
+        doc = row_to_doc(row)
+        present = SIP.Presence.Doc.available?(doc)
+
+        update_member(state, aor,
+          present: present,
+          logged_in: present,
+          paused: SIP.Presence.Doc.pause?(doc),
+          activity: Map.get(row, :activity)
+        )
     end
   end
 
   defp apply_presence_gone(state, domain, user) do
-    aor = normalize("#{user}@#{domain}")
+    domain = nominal_domain(domain)
 
-    if MapSet.member?(state.members, aor),
-      do: update_member(state, aor, present: false, paused: false),
-      else: state
+    case Map.get(state.external_index, {domain, user}) do
+      nil ->
+        aor = normalize("#{user}@#{domain}")
+
+        if MapSet.member?(state.members, aor),
+          do: update_member(state, aor, present: false, paused: false),
+          else: state
+
+      aor ->
+        update_member(state, aor,
+          present: false,
+          logged_in: false,
+          paused: false,
+          activity: nil
+        )
+    end
   end
 
   defp row_to_doc(%{presentity_uri: uri, status: status, activity: activity}) do
@@ -600,19 +745,25 @@ defmodule Kelix.Mod.Queue.Agents do
 
   # Read the member's current state from the feeds, for one that arrived on an
   # already-subscribed domain (no push will announce it). `presentity/2` answers
-  # the resolved row — a registered user who publishes nothing is open.
+  # the resolved row — a registered user who publishes nothing is open. Read on
+  # the member's reading domain: its own for a local member, the queue's for an
+  # external one. An external member's login is its registration, read off the
+  # same row.
   defp refresh_member(state, aor) do
-    {user, domain} = split_aor(aor)
-    domain = nominal_domain(domain)
+    {user, _own_domain} = split_aor(aor)
+    domain = reading_domain(state, aor)
+    external? = Map.has_key?(state.external, aor)
 
-    {present, paused} =
-      case Presence.presentity(domain, user) do
+    {present, paused, activity} =
+      case domain && Presence.presentity(domain, user) do
         %{} = row ->
           doc = row_to_doc(row)
-          {SIP.Presence.Doc.available?(doc), SIP.Presence.Doc.pause?(doc)}
+
+          {SIP.Presence.Doc.available?(doc), SIP.Presence.Doc.pause?(doc),
+           Map.get(row, :activity)}
 
         _no_row ->
-          {false, false}
+          {false, false, nil}
       end
 
     dialogs =
@@ -622,7 +773,10 @@ defmodule Kelix.Mod.Queue.Agents do
       |> Enum.filter(fn r -> normalize(r.aor) == aor and r.state != :terminated end)
       |> Map.new(&{&1.id, &1})
 
-    update_member(state, aor, present: present, paused: paused, dialogs: dialogs)
+    changes = [present: present, paused: paused, dialogs: dialogs, activity: activity]
+    changes = if external?, do: [{:logged_in, present} | changes], else: changes
+
+    update_member(state, aor, changes)
   end
 
   defp update_member(state, aor, changes) do
@@ -656,7 +810,7 @@ defmodule Kelix.Mod.Queue.Agents do
 
   # ── aors and domains ────────────────────────────────────────────────────────
 
-  defp new_row(aor) do
+  defp new_row(aor, external_domain) do
     %{
       aor: aor,
       domain: domain_of(aor),
@@ -665,7 +819,10 @@ defmodule Kelix.Mod.Queue.Agents do
       paused: false,
       dialogs: %{},
       reservation: nil,
-      wrapup_until: nil
+      wrapup_until: nil,
+      external: external_domain,
+      invalid: nil,
+      activity: nil
     }
   end
 
