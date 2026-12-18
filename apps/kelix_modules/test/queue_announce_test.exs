@@ -195,6 +195,13 @@ defmodule Kelix.Mod.Queue.AnnounceTest do
     end
   end
 
+  # A CANCEL matches the INVITE's transaction: same branch, same CSeq number
+  # (RFC 3261 §9.1) — the pattern of `queue_acd_media_script_test.exs`.
+  defp cancel(invite) do
+    [cseq, _] = invite.cseq
+    %{invite | method: :CANCEL, cseq: [cseq, :CANCEL], body: [], contentlength: 0}
+  end
+
   # ── the proves of the lot ────────────────────────────────────────────────────
 
   test "a parked caller gets a 182 Queued at entry, then every announce second, with the XML body" do
@@ -254,7 +261,8 @@ defmodule Kelix.Mod.Queue.AnnounceTest do
     publish("bob-ann2")
 
     alice_tp = peer!(handset("alice", "ann-b"))
-    Mockup.inject(alice_tp, invite("ann-b", "ann-call-2"))
+    inv = invite("ann-b", "ann-call-2")
+    Mockup.inject(alice_tp, inv)
     assert_receive {:sip_mockup, {:response_sent, 183, _}}, 5_000
     Process.sleep(300)
 
@@ -268,5 +276,16 @@ defmodule Kelix.Mod.Queue.AnnounceTest do
     # an unknown Call-ID is not waiting
     assert {:error, :not_found} = Queue.announcement(%{domain: @acd_domain}, @slug, "nope")
     assert {:error, :unknown_queue} = Queue.announcement(%{domain: @acd_domain}, "nope", "x")
+
+    # the caller gives up: the call leaves the queue and the scenario stops
+    # polling it. A parked scenario that outlived its test would re-poll into
+    # the next test's server (the same queue, the same registry name) and take
+    # a place in its waiting list.
+    Mockup.inject(alice_tp, cancel(inv))
+    assert_receive {:sip_mockup, {:response_sent, 487, _}}, 5_000
+
+    assert until!(fn ->
+             match?({:error, :not_found}, Queue.announcement(%{domain: @acd_domain}, @slug, "ann-call-2"))
+           end)
   end
 end

@@ -323,6 +323,58 @@ defmodule Kelix.Control do
     do: safe(fn -> Kelix.ModuleRegistry.facade("queue", fun, args, default) end, default)
 
   @doc """
+  Subscribe `pid` to the registered accounts of a served domain as they change
+  (kelescope's `/users` panel) — the model of `subscribe_queues/2`, answered by
+  the `auth_db` module (table `subscriber`).
+
+  `domain` is matched the way inbound traffic is — name and aliases,
+  case-insensitively — and answered with the **canonical name**, which is also
+  the realm of the accounts. Returns
+  `{:ok, %{domain: name, owner: owner, subscribers: rows}}`, one
+  `%{username, domain, ha1_set}` row per account — **never the HA1 nor any
+  secret** — and `pid` then receives `{:kelix_subscribers, domain, {:upsert,
+  row}}` and `{:kelix_subscribers, domain, {:remove, aor}}` (`aor` is
+  `user@domain`) at each change, no polling needed.
+
+  `owner` is the process holding the subscription — monitor it and re-subscribe on
+  `:DOWN`, or a module restart stops the push silently. `owner: nil` with an empty
+  list is the answer when the `auth_db` module is not loaded (or has no link to
+  its base); `{:error, :down}` when the base did not answer;
+  `{:error, :not_found}` for a domain the node does not serve.
+  """
+  @spec subscribe_subscribers(pid(), String.t()) ::
+          {:ok, %{domain: String.t(), owner: pid() | nil, subscribers: [map]}}
+          | {:error, :not_found | :down}
+  def subscribe_subscribers(pid, domain) when is_binary(domain) do
+    with {:ok, name} <- resolve_domain(domain) do
+      case auth_db_facade(:subscribe_subscribers, [pid, name], :absent) do
+        :absent ->
+          {:ok, %{domain: name, owner: nil, subscribers: []}}
+
+        {:ok, %{owner: owner, subscribers: rows}} when is_list(rows) ->
+          {:ok, %{domain: name, owner: owner, subscribers: rows}}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  @doc "Stop a subscription started by `subscribe_subscribers/2`."
+  @spec unsubscribe_subscribers(pid(), String.t()) :: :ok
+  def unsubscribe_subscribers(pid, domain) when is_binary(domain) do
+    case resolve_domain(domain) do
+      {:ok, name} -> auth_db_facade(:unsubscribe_subscribers, [pid, name], :ok)
+      {:error, _} -> :ok
+    end
+
+    :ok
+  end
+
+  defp auth_db_facade(fun, args, default),
+    do: safe(fn -> Kelix.ModuleRegistry.facade("auth_db", fun, args, default) end, default)
+
+  @doc """
   Subscribe `pid` to the conference list as it changes (kelescope's conferencing
   page). Returns the current list;
   `pid` then receives `{:kelix_conferences, {:upsert, conf_row}}` and

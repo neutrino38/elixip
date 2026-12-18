@@ -98,7 +98,8 @@ defmodule Kelix.Mod.Queue.Agents do
   The members the queues currently declare, as normalized aor strings — called
   by the queue service on every change of the queues. Adds rows for the new ones,
   drops the rows (and reservations) of the gone ones, and subscribes the domains
-  that appear.
+  that appear. A member added again after having been removed starts from a
+  fresh row: its login and wrap-up went with the old one.
   """
   @spec sync_members([aor]) :: :ok | {:error, :down | :timeout}
   def sync_members(aors) when is_list(aors),
@@ -173,9 +174,10 @@ defmodule Kelix.Mod.Queue.Agents do
   def logout(aor), do: Kelix.Module.safe_call(__MODULE__, {:logout, normalize(aor)})
 
   @doc """
-  Set the member's wrap-up deadline (monotonic ms), or clear it with nil. Kept
-  on the row so `state/1` folds `:wrapup`; the timer itself is the queue
-  server's — this is only the reading.
+  Set the member's wrap-up deadline (monotonic ms), or clear it with nil. The
+  row is the deadline's **single source**: `state/1` folds `:wrapup` from it and
+  the queue server's distribution reads it back — the timer itself stays the
+  queue server's (when it starts, when it is lifted).
   """
   @spec set_wrapup(aor, integer | nil) :: :ok | {:error, :down | :timeout}
   def set_wrapup(aor, ts),
@@ -196,6 +198,16 @@ defmodule Kelix.Mod.Queue.Agents do
   @spec release(aor, term) :: :ok | {:error, :down | :timeout}
   def release(aor, owner),
     do: Kelix.Module.safe_call(__MODULE__, {:release, normalize(aor), owner})
+
+  @doc """
+  Release every reservation owned by the queue `key` — what a server of that
+  queue left behind by dying holding calls. A queue server reserves with the
+  owner `{key, call}` and is the only one to release it (invariant 2): the
+  server that replaces a crashed one releases them all, at its start.
+  """
+  @spec release_reservations(term) :: :ok | {:error, :down | :timeout}
+  def release_reservations(key),
+    do: Kelix.Module.safe_call(__MODULE__, {:release_reservations, key})
 
   @doc "Whether the member's reservation is currently held."
   @spec reserved?(aor) :: boolean
@@ -306,19 +318,24 @@ defmodule Kelix.Mod.Queue.Agents do
   def handle_call({:release, aor, owner}, _from, state) do
     case :ets.lookup(@reservations, aor) do
       [{^aor, ^owner}] ->
-        :ets.delete(@reservations, aor)
-        state = demonitor_reservation(state, aor, owner)
-
-        case :ets.lookup(@table, aor) do
-          [{^aor, row}] -> :ets.insert(@table, {aor, %{row | reservation: nil}})
-          [] -> :ok
-        end
-
-        {:reply, :ok, state}
+        :ok = clear_reservation(aor)
+        {:reply, :ok, demonitor_reservation(state, aor, owner)}
 
       _other ->
         {:reply, :ok, state}
     end
+  end
+
+  # A queue server reserves with the owner `{key, call}`. A server that dies
+  # holding calls leaves them behind — it is the only one to release them
+  # (invariant 2) — so its successor releases them all, at its start.
+  def handle_call({:release_reservations, key}, _from, state) do
+    Enum.each(:ets.tab2list(@reservations), fn
+      {aor, {^key, _call}} -> :ok = clear_reservation(aor)
+      _other -> :ok
+    end)
+
+    {:reply, :ok, state}
   end
 
   # ── the feeds ───────────────────────────────────────────────────────────────
@@ -360,13 +377,7 @@ defmodule Kelix.Mod.Queue.Agents do
         {:noreply, state}
 
       {aor, mons} ->
-        :ets.delete(@reservations, aor)
-
-        case :ets.lookup(@table, aor) do
-          [{^aor, row}] -> :ets.insert(@table, {aor, %{row | reservation: nil}})
-          [] -> :ok
-        end
-
+        :ok = clear_reservation(aor)
         {:noreply, %{state | res_mons: mons}}
     end
   end
@@ -662,7 +673,13 @@ defmodule Kelix.Mod.Queue.Agents do
   def normalize(aor) when is_binary(aor),
     do: aor |> String.trim() |> String.trim_leading("sip:") |> String.downcase()
 
-  defp split_aor(aor) do
+  @doc """
+  Split an AOR into `{user, domain}` — `{aor, nil}` when it has no `@`. The
+  one reading shared with the member parser and the service: one way to tell a
+  member's user from its domain.
+  """
+  @spec split_aor(aor) :: {String.t(), String.t() | nil}
+  def split_aor(aor) when is_binary(aor) do
     case String.split(aor, "@") do
       [user, domain] -> {user, domain}
       _ -> {aor, nil}
@@ -684,6 +701,19 @@ defmodule Kelix.Mod.Queue.Agents do
       nil -> true
       _pid -> Enum.any?(Kelix.Domains.current().domains, &(&1.name == domain))
     end
+  end
+
+  # The reservation of `aor` goes, and its row stops carrying the owner. Used by
+  # the release, the death of a pid owner, and the start of a queue server.
+  defp clear_reservation(aor) do
+    :ets.delete(@reservations, aor)
+
+    case :ets.lookup(@table, aor) do
+      [{^aor, row}] -> :ets.insert(@table, {aor, %{row | reservation: nil}})
+      [] -> :ok
+    end
+
+    :ok
   end
 
   defp demonitor_reservation(state, aor, owner) when is_pid(owner) do

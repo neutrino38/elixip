@@ -116,21 +116,26 @@ defmodule Kelix.Mod.Queue.Store do
 
   defp decode(_row), do: {:error, "not a JSON object"}
 
+  # Prepend and reverse: the members are read at start, and the naive
+  # accumulation (`acc ++ [m]`) is quadratic in their number.
   defp decode_members(list) when is_list(list) do
-    Enum.reduce_while(list, {:ok, []}, fn
-      %{"aor" => aor} = row, {:ok, acc} ->
-        case Member.parse(aor, row) do
-          {:ok, member} ->
-            autopaused = row["autopaused"] == true
-            {:cont, {:ok, acc ++ [%Member{member | autopaused: autopaused}]}}
+    case Enum.reduce_while(list, {:ok, []}, fn
+           %{"aor" => aor} = row, {:ok, acc} ->
+             case Member.parse(aor, row) do
+               {:ok, member} ->
+                 autopaused = row["autopaused"] == true
+                 {:cont, {:ok, [%Member{member | autopaused: autopaused} | acc]}}
 
-          {:error, reason} ->
-            {:halt, {:error, reason}}
-        end
+               {:error, reason} ->
+                 {:halt, {:error, reason}}
+             end
 
-      other, _ ->
-        {:halt, {:error, "member must be an object with an aor, got #{inspect(other)}"}}
-    end)
+           other, _ ->
+             {:halt, {:error, "member must be an object with an aor, got #{inspect(other)}"}}
+         end) do
+      {:ok, members} -> {:ok, Enum.reverse(members)}
+      {:error, _} = error -> error
+    end
   end
 
   defp decode_members(other), do: {:error, "members must be a list, got #{inspect(other)}"}

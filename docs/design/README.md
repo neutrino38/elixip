@@ -39,6 +39,7 @@ The user-facing counterparts live at the repository root —
 | [DESIGN-PRESENCE.md](DESIGN-PRESENCE.md) | presence: the subscription layer, event packages, the composite state |
 | [DESIGN-ACD.md](DESIGN-ACD.md) | call queues: the queue as a target provider, agent login, distribution, announcements |
 | [acd-plan.md](acd-plan.md) | its build order: the framework gaps first, ringback before waiting media |
+| [acd-reparti.md](acd-reparti.md) | preparing kelixip 2.0: one queue across several clustered nodes with shared state and a unique owner per queue, distributed registrar (AOR→node index) and presence, and SIP-forwarding of calls to the node holding the agent's registration — plan only, nothing built |
 | [DESIGN-CHAT.md](DESIGN-CHAT.md) | instant messaging: MESSAGE dispatch, the Silo, chatrooms, attachments, bots |
 | [chat-basic-plan.md](chat-basic-plan.md) | the build order of basic chat: the `chat` function, the page relay, the Silo, phase by phase |
 | [DESIGN-CHAT-MEDIA.md](DESIGN-CHAT-MEDIA.md) | chat attachments: the RCS `fthttp` contract Linphone speaks, the file store behind Apache, the web client |

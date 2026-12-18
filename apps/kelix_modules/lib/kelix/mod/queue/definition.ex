@@ -14,6 +14,8 @@ defmodule Kelix.Mod.Queue.Member do
   reach the file.
   """
 
+  alias Kelix.Mod.Queue.Agents
+
   defstruct aor: nil, autopaused: false, autologin: false
 
   @type t :: %__MODULE__{aor: String.t(), autopaused: boolean(), autologin: boolean()}
@@ -47,9 +49,11 @@ defmodule Kelix.Mod.Queue.Member do
   end
 
   defp parse_aor(value) when is_binary(value) do
-    case String.split(String.trim(value), "@") do
-      [user, host] when user != "" and host != "" ->
-        {:ok, %__MODULE__{aor: String.downcase(String.trim(value))}}
+    value = String.trim(value)
+
+    case Agents.split_aor(value) do
+      {user, host} when user != "" and is_binary(host) and host != "" ->
+        {:ok, %__MODULE__{aor: String.downcase(value)}}
 
       _ ->
         {:error, "aor must be user@domain, got #{inspect(value)}"}
@@ -60,7 +64,25 @@ defmodule Kelix.Mod.Queue.Member do
 
   @doc "The member's own domain, read off its AOR."
   @spec domain(t()) :: String.t()
-  def domain(%__MODULE__{aor: aor}), do: aor |> String.split("@") |> List.last()
+  def domain(%__MODULE__{aor: aor}) do
+    case Agents.split_aor(aor) do
+      {_user, domain} when is_binary(domain) -> domain
+      _no_domain -> aor
+    end
+  end
+
+  @doc """
+  The members with `aor`'s `autopaused` flag set to `flag` — the queue's own
+  pause flag, flipped wherever the service sets it (an agent who let a call
+  ring out) or lifts it (the agent's own publication, `member unpause`).
+  """
+  @spec set_autopaused([t()], String.t(), boolean()) :: [t()]
+  def set_autopaused(members, aor, flag) do
+    Enum.map(members, fn
+      %__MODULE__{aor: ^aor} = m -> %{m | autopaused: flag}
+      m -> m
+    end)
+  end
 end
 
 defmodule Kelix.Mod.Queue.Definition do
@@ -75,9 +97,7 @@ defmodule Kelix.Mod.Queue.Definition do
   what a field means.
   """
 
-  alias Kelix.Mod.Queue.Member
-
-  @strategies ~w(round_robin longest_idle)
+  alias Kelix.Mod.Queue.{Member, Policy}
 
   @fields ~w(domain slug strategy ring_timeout wrapup max_wait join_empty retry autopause announce)
 
@@ -98,8 +118,8 @@ defmodule Kelix.Mod.Queue.Definition do
   @doc "The argument names `build/2` reads, for the control declarations."
   def fields(), do: @fields
 
-  @doc "The distribution policies."
-  def strategies(), do: @strategies
+  @doc "The distribution policies — the names the registered modules declare."
+  def strategies(), do: Policy.names()
 
   @doc """
   A queue from `args` laid over `base` (a creation starts from the defaults, an
@@ -109,7 +129,7 @@ defmodule Kelix.Mod.Queue.Definition do
   def build(args, %__MODULE__{} = base \\ %__MODULE__{}) when is_map(args) do
     with {:ok, q} <- put_string(base, args, "domain", &String.downcase/1),
          {:ok, q} <- put_string(q, args, "slug", &String.downcase/1),
-         {:ok, q} <- put_enum(q, args, "strategy", @strategies),
+         {:ok, q} <- put_enum(q, args, "strategy", Policy.names()),
          {:ok, q} <- put_non_neg_int(q, args, "ring_timeout"),
          {:ok, q} <- put_non_neg_int(q, args, "wrapup"),
          {:ok, q} <- put_non_neg_int(q, args, "max_wait"),

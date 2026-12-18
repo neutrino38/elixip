@@ -39,6 +39,69 @@ defmodule Kelix.ControlTest do
     end
   end
 
+  describe "subscribe_subscribers/2 (the auth_db live view, kelescope's /users panel)" do
+    # The auth_db module is loadable, absent from the core: a fake exporting the
+    # two facades is the whole contract here.
+    defmodule FakeAuthDb do
+      def subscribe_subscribers(_pid, domain) do
+        if Application.get_env(:kelixip, :fake_auth_db_down) do
+          {:error, :down}
+        else
+          {:ok, %{domain: domain, owner: self(), subscribers: [%{username: "alice", domain: domain, ha1_set: true}]}}
+        end
+      end
+
+      def unsubscribe_subscribers(_pid, _domain), do: :ok
+    end
+
+    @subs_domains """
+    [[domain]]
+    name = "subs.example.com"
+    aliases = ["subs.example.fr"]
+    """
+
+    setup do
+      Kelix.Test.Fixtures.serve_domains(@subs_domains)
+      :ok
+    end
+
+    test "the domain is resolved the way inbound traffic is: alias, any case → canonical" do
+      Kelix.Test.Fixtures.with_module("auth_db", FakeAuthDb)
+
+      for host <- ["subs.example.com", "SUBS.EXAMPLE.COM", "subs.example.fr", "Subs.Example.FR"] do
+        assert {:ok, %{domain: "subs.example.com", owner: owner, subscribers: [row]}} =
+                 Control.subscribe_subscribers(self(), host)
+
+        assert is_pid(owner)
+        assert row == %{username: "alice", domain: "subs.example.com", ha1_set: true}
+      end
+    end
+
+    test "an unserved domain is :not_found" do
+      Kelix.Test.Fixtures.with_module("auth_db", FakeAuthDb)
+      assert Control.subscribe_subscribers(self(), "ghost.example.org") == {:error, :not_found}
+    end
+
+    test "a base that does not answer is passed through as {:error, :down}" do
+      Kelix.Test.Fixtures.with_module("auth_db", FakeAuthDb)
+      Application.put_env(:kelixip, :fake_auth_db_down, true)
+      on_exit(fn -> Application.delete_env(:kelixip, :fake_auth_db_down) end)
+
+      assert Control.subscribe_subscribers(self(), "subs.example.com") == {:error, :down}
+    end
+
+    test "a node without the auth_db module answers owner: nil, no rows" do
+      assert {:ok, %{domain: "subs.example.com", owner: nil, subscribers: []}} =
+               Control.subscribe_subscribers(self(), "subs.example.com")
+    end
+
+    test "unsubscribe_subscribers/2 is :ok, also for an unserved domain" do
+      Kelix.Test.Fixtures.with_module("auth_db", FakeAuthDb)
+      assert Control.unsubscribe_subscribers(self(), "subs.example.fr") == :ok
+      assert Control.unsubscribe_subscribers(self(), "ghost.example.org") == :ok
+    end
+  end
+
   describe "module status (generic, the core names no module)" do
     defmodule Reporting do
       def status(), do: %{conferences: 2, participants: 5}
