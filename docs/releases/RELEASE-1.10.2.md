@@ -65,6 +65,17 @@ that challenges the OPTIONS or the SUBSCRIBE reads `closed`; and the presence
 collection resolves the latest report per (resource, source), so each reporter
 kind (probes, presence watcher, dialog watcher) reports under its own source.
 
+## Security
+
+**CVE-2026-139965** corrected on the PostgreSQL connector: `postgrex` is
+updated from **0.22.4 to 0.23.1**, the first unaffected version (CPU exhaustion
+through a large decimal exponent in the `numeric` encoding). The requirement is
+raised from `~> 0.19` to `~> 0.23.1` so the lock cannot go back below the fix.
+The same release also enforces required channel binding (**CVE-2026-151446**).
+The driver is the one used by the `auth_db` module and ships in the `kelixip`
+package — upgrading to kelixip 1.10.2 brings the fix, nothing else to declare.
+
+
 ## Upgrading
 
 1. `dnf upgrade kelixip kelixip-mod-*` — upgrade the modules together, they
