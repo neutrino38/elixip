@@ -9,7 +9,7 @@
 #   rpmbuild -bb --define "_topdir <dir>" packaging/rpm/elixipp.spec
 
 Name:           elixipp
-Version:        1.10.1
+Version:        1.10.2
 Release:        1%{?dist}
 Summary:        SIP scenario test tool driven by the Finite State Language
 License:        BUSL-1.1
@@ -46,6 +46,10 @@ install -D -m 0755 bin/elixipp %{buildroot}%{_bindir}/elixipp
 %{_bindir}/elixipp
 
 %changelog
+* Sat Dec 19 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.2-1
+- Released together with kelixip 1.10.2-1. No scenario-code change.
+- User-Agent is now Elixipp-1.10.2.
+
 * Fri Dec 18 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.1-1
 - Released together with kelixip 1.10.1-1. No scenario-code change.
 - User-Agent is now Elixipp-1.10.1.

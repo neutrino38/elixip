@@ -27,7 +27,7 @@
 %global __provides_exclude_from ^%{kelixdir}/.*$
 
 Name:           kelixip
-Version:        1.10.1
+Version:        1.10.2
 # Counts the builds of this Version, and must be bumped for each one that leaves this
 # machine: rpm identifies a package by its NEVRA, so installing over an
 # already-installed one is a no-op — the host keeps the older payload while rpm -q
@@ -468,6 +468,11 @@ fi
 %config(noreplace) %{_datadir}/%{name}/queue*.exs
 
 %changelog
+* Sat Dec 19 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.2-1
+- auth_db, DB: a failing SQL statement now logs its reason and the
+  statement text (never the bound parameters, which can carry the HA1).
+  The registered-accounts commands (`user create`...) used to answer
+  {:error, :down} without saying why.
 * Fri Dec 18 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.1-1
 - Security: postgrex 0.22.4 -> 0.23.1, clearing EEF-CVE-2026-139965 (CPU
   exhaustion through a large decimal exponent) and CVE-2026-151446 (required
