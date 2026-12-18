@@ -1,4 +1,5 @@
 defmodule Kelix.Mod.AuthDb.Users do
+  require Logger
   @moduledoc """
   The subscriber table as the **registered-accounts surface** reads and writes it
   (kelescope's `/users` panel): `list/1`, `find/2`, `insert/3`, `update/3`,
@@ -47,13 +48,33 @@ defmodule Kelix.Mod.AuthDb.Users do
     conn = Pool.conn()
 
     if Process.whereis(conn) == nil do
+      log_query_failure(sql, :pool_not_running)
       {:error, :down}
     else
       timeout = Map.get(c, :call_timeout_ms, Kelix.Module.default_call_timeout_ms())
-      Pool.driver_module(c.driver).query(conn, sql, params, timeout: timeout)
+
+      case Pool.driver_module(c.driver).query(conn, sql, params, timeout: timeout) do
+        {:ok, _result} = ok ->
+          ok
+
+        {:error, reason} = error ->
+          log_query_failure(sql, reason)
+          error
+      end
     end
   rescue
-    e -> {:error, e}
+    e ->
+      log_query_failure(sql, e)
+      {:error, e}
+  end
+
+  # The reason a statement failed, for the operator. The bound params are
+  # never logged: they can carry the HA1, which no log may ever show.
+  defp log_query_failure(sql, reason) do
+    Logger.error(
+      module: __MODULE__,
+      message: "auth_db query failed: #{inspect(reason)}; sql: #{sql}"
+    )
   end
 
   # ── reads ────────────────────────────────────────────────────────────────────

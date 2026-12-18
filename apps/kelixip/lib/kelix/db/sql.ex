@@ -1,4 +1,5 @@
 defmodule Kelix.DB.SQL do
+  require Logger
   @moduledoc """
   Running statements on a `Kelix.DB.Pool`, written once for MariaDB/MySQL and
   PostgreSQL: the modules that keep data in SQL (the Silo, the `conversation`
@@ -29,11 +30,22 @@ defmodule Kelix.DB.SQL do
   @doc "Run one statement on the pool. Never raises."
   @spec query(handle, String.t(), list) :: {:ok, map} | {:error, term}
   def query(h, sql, params) do
-    driver_module(h).query(h.conn, placeholders(h, sql), params, timeout: h.timeout)
+    case driver_module(h).query(h.conn, placeholders(h, sql), params, timeout: h.timeout) do
+      {:ok, _result} = ok ->
+        ok
+
+      {:error, reason} = error ->
+        log_failure("query", sql, reason)
+        error
+    end
   rescue
-    e -> {:error, e}
+    e ->
+      log_failure("query", sql, e)
+      {:error, e}
   catch
-    :exit, reason -> {:error, {:exit, reason}}
+    :exit, reason ->
+      log_failure("query", sql, {:exit, reason})
+      {:error, {:exit, reason}}
   end
 
   @doc "Run one statement on `conn`, the connection `transaction/2` hands over."
@@ -47,11 +59,31 @@ defmodule Kelix.DB.SQL do
   """
   @spec transaction(handle, (term -> term)) :: {:ok, term} | {:error, term}
   def transaction(h, fun) do
-    driver_module(h).transaction(h.conn, fun, timeout: h.timeout)
+    case driver_module(h).transaction(h.conn, fun, timeout: h.timeout) do
+      {:ok, _result} = ok ->
+        ok
+
+      {:error, reason} = error ->
+        log_failure("transaction", "<transaction>", reason)
+        error
+    end
   rescue
-    e -> {:error, e}
+    e ->
+      log_failure("transaction", "<transaction>", e)
+      {:error, e}
   catch
-    :exit, reason -> {:error, {:exit, reason}}
+    :exit, reason ->
+      log_failure("transaction", "<transaction>", {:exit, reason})
+      {:error, {:exit, reason}}
+  end
+
+  # The reason a statement failed, for the operator. The bound params are
+  # never logged: they can carry secrets (a HA1, a password hash).
+  defp log_failure(kind, sql, reason) do
+    Logger.error(
+      module: __MODULE__,
+      message: "SQL #{kind} failed: #{inspect(reason)}; sql: #{sql}"
+    )
   end
 
   @doc """
