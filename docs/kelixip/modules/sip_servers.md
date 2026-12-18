@@ -252,6 +252,39 @@ path. There is no failover onto the next URI either: that is the B2BUA's.
 send_INVITE(target, :mediaserver, media: :audio, srtp: :sdes, timeout: 90)
 ```
 
+### `proxy_target/3` and `proxy_covers?/3`
+
+```elixir
+Kelix.Mod.SipServers.proxy_target(domain, slug, aor) ::
+  {:ok, %SIP.Uri{}} | {:error, :not_found | :no_reachable_uri | :down | :timeout}
+
+Kelix.Mod.SipServers.proxy_covers?(domain, slug, host) :: boolean()
+```
+
+What the [queue](queue.md) module uses for an **external agent** (design
+[docs/design/acd-proxy-exterieur.md](../../design/acd-proxy-exterieur.md)):
+`proxy_target/3` answers the AOR `sip:<aor>` stamped with the destination of
+the server's first URI not known to be down — the same stamping the `Link`
+uses for its probes — so the INVITE goes to the proxy, which routes it to the
+registered contact. `proxy_covers?/3` answers the validity rule of such a
+proxy: the slug names a `sip-proxy` of the domain whose claims (`ext_domain`,
+`ext_domain_aliases`, URI hosts) cover the AOR's domain.
+
+For a `sip-proxy` with `probe_remote_aors`, the probed AORs are reported to
+`Kelix.Mod.Presence` on the server's domain under the source
+`:"sip_servers:<slug>"` — one source per proxy. The service also launches one
+instance of the embedded script `watch-remote-aor.exs` per (server, AOR,
+package) through `Kelix.InstancePool`: a SUBSCRIBE `presence` and a SUBSCRIBE
+`dialog` to the AOR through the proxy, whose NOTIFYs are reported under the
+sources `:"sip_servers:<slug>:presence"` and `:"sip_servers:<slug>:dialog"`
+(the dialog one translated into the RPID activity `on-the-phone` on the
+presence package, as `DialogState` reads a local dialog). Each reporter kind
+has its own source: the presence collection keeps one entry per
+(resource, source) and resolves the latest report, so a watcher sharing the
+probes' source would overwrite their entry and withdraw it on its death.
+Watchers are stopped when the AOR leaves, the probing is disabled, or the
+server is deleted, and relaunched when they come back.
+
 ## Control commands
 
 `<server>` is `<domain> <slug>` for `kelictl`, `<domain>/<slug>` in a path.

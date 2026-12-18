@@ -1,14 +1,21 @@
 defmodule Kelix.Mod.Queue.Member do
   @moduledoc """
-  One member (agent) of a queue: a full AOR on a domain this node serves —
-  `alice@example.com` — plus two flags that live in the state file (design
-  `docs/design/DESIGN-ACD.md` §4, decision 6):
+  One member (agent) of a queue: a full AOR — `alice@example.com` for a local
+  agent, on a domain this node serves — plus the flags that live in the state
+  file (design `docs/design/DESIGN-ACD.md` §4, decision 6):
 
     * `autopaused` — the queue's own pause flag;
     * `autologin` — the agent's login mode (lot A5): when `true` a REGISTER
       logs the agent in (register = login, `register-agent.exs`); when `false`
       (the default) the login is the SUBSCRIBE to the queue
-      (`subscribe-agent.exs`).
+      (`subscribe-agent.exs`);
+    * `ext_proxy1` / `ext_proxy2` — the slugs of the `sip-proxy` servers of the
+      queue's domain an **external** agent sits behind
+      (`docs/design/acd-proxy-exterieur.md`): a member with `ext_proxy1` is
+      reached through that proxy, not through the registrar, and its presence
+      is read on the queue's domain, where the proxy reports it. `ext_proxy2`
+      is the fallback. A member without `ext_proxy1` is a local agent,
+      unchanged.
 
   Login, presence, call occupancy and wrap-up are runtime state and never
   reach the file.
@@ -16,35 +23,80 @@ defmodule Kelix.Mod.Queue.Member do
 
   alias Kelix.Mod.Queue.Agents
 
-  defstruct aor: nil, autopaused: false, autologin: false
+  defstruct aor: nil,
+            autopaused: false,
+            autologin: false,
+            ext_proxy1: nil,
+            ext_proxy2: nil
 
-  @type t :: %__MODULE__{aor: String.t(), autopaused: boolean(), autologin: boolean()}
+  @type t :: %__MODULE__{
+          aor: String.t(),
+          autopaused: boolean(),
+          autologin: boolean(),
+          ext_proxy1: String.t() | nil,
+          ext_proxy2: String.t() | nil
+        }
+
+  # The shape a proxy slug must have — the same reading the queue slugs use.
+  @slug ~r/^[a-z0-9][a-z0-9._-]*$/
 
   @doc """
   Parse `user@domain` as kelictl (a string) and the API (JSON) give it.
   Downcased. `fields` may carry `"autologin"` (a boolean, or `"true"` /
   `"false"` from kelictl) to set the agent's login mode; absent leaves the
-  default, login by SUBSCRIBE.
+  default, login by SUBSCRIBE. It may also carry `"ext_proxy1"` /
+  `"ext_proxy2"` (slugs of `sip-proxy` servers of the queue's domain) to
+  declare an external agent; an empty string clears the field.
   """
   @spec parse(term(), map()) :: {:ok, t()} | {:error, String.t()}
   def parse(value, fields \\ %{}) when is_map(fields) do
-    with {:ok, %__MODULE__{} = member} <- parse_aor(value) do
-      case Map.fetch(fields, "autologin") do
-        :error ->
-          {:ok, member}
+    with {:ok, %__MODULE__{} = member} <- parse_aor(value),
+         {:ok, member} <- parse_autologin(member, fields),
+         {:ok, member} <- parse_proxy(member, fields, "ext_proxy1"),
+         {:ok, member} <- parse_proxy(member, fields, "ext_proxy2") do
+      {:ok, member}
+    end
+  end
 
-        {:ok, v} when is_boolean(v) ->
-          {:ok, %{member | autologin: v}}
+  defp parse_autologin(member, fields) do
+    case Map.fetch(fields, "autologin") do
+      :error ->
+        {:ok, member}
 
-        {:ok, "true"} ->
-          {:ok, %{member | autologin: true}}
+      {:ok, v} when is_boolean(v) ->
+        {:ok, %{member | autologin: v}}
 
-        {:ok, "false"} ->
-          {:ok, %{member | autologin: false}}
+      {:ok, "true"} ->
+        {:ok, %{member | autologin: true}}
 
-        {:ok, v} ->
-          {:error, "autologin must be true or false, got #{inspect(v)}"}
-      end
+      {:ok, "false"} ->
+        {:ok, %{member | autologin: false}}
+
+      {:ok, v} ->
+        {:error, "autologin must be true or false, got #{inspect(v)}"}
+    end
+  end
+
+  # A proxy slug: absent leaves the field as it was, an empty value clears it.
+  defp parse_proxy(member, fields, key) do
+    case Map.fetch(fields, key) do
+      :error ->
+        {:ok, member}
+
+      {:ok, v} when v in [nil, ""] ->
+        {:ok, Map.put(member, String.to_existing_atom(key), nil)}
+
+      {:ok, v} when is_binary(v) ->
+        v = v |> String.trim() |> String.downcase()
+
+        if v =~ @slug do
+          {:ok, Map.put(member, String.to_existing_atom(key), v)}
+        else
+          {:error, "#{key} must be a slug (lowercase letters, digits, . _ -), got #{inspect(v)}"}
+        end
+
+      {:ok, v} ->
+        {:error, "#{key} must be a string, got #{inspect(v)}"}
     end
   end
 
@@ -70,6 +122,10 @@ defmodule Kelix.Mod.Queue.Member do
       _no_domain -> aor
     end
   end
+
+  @doc "Whether the member is an external agent, behind a third-party proxy."
+  @spec external?(t()) :: boolean()
+  def external?(%__MODULE__{ext_proxy1: slug}), do: is_binary(slug) and slug != ""
 
   @doc """
   The members with `aor`'s `autopaused` flag set to `flag` — the queue's own
@@ -150,7 +206,13 @@ defmodule Kelix.Mod.Queue.Definition do
     |> Map.from_struct()
     |> Map.update(:members, [], fn members ->
       for %Member{} = m <- members,
-          do: %{aor: m.aor, autopaused: m.autopaused, autologin: m.autologin}
+          do: %{
+            aor: m.aor,
+            autopaused: m.autopaused,
+            autologin: m.autologin,
+            ext_proxy1: m.ext_proxy1,
+            ext_proxy2: m.ext_proxy2
+          }
     end)
   end
 
