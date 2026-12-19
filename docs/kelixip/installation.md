@@ -24,6 +24,7 @@ deployment installs only what it uses — the core itself implements no SIP func
 | `kelixip-mod-presence` | the [presence](modules/presence.md) collection |
 | `kelixip-mod-mcu_presence` (RPM)<br>`kelixip-mod-mcu-presence` (deb) | [conference rooms as presentities](modules/mcu_presence.md) — requires `kelixip-mod-mcu` and `kelixip-mod-presence` |
 | `kelixip-mod-queue` | [call queues (ACD)](modules/queue.md) — requires `kelixip-mod-registrar`, `kelixip-mod-presence` and `kelixip-mod-dialog_state` |
+| `kelixip-mod-queuemetrics` | [QueueMetrics export](modules/queuemetrics.md) — requires `kelixip-mod-queue` |
 
 ```bash
 # Alma Linux 9

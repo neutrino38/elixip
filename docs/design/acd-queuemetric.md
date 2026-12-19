@@ -1,9 +1,12 @@
 # ACD ↔ QueueMetrics — appels, agents, rapports et temps réel (`acd-queuemetric.md`)
 
-**Status : plan détaillé, rien n'est construit. Préalable bloquant : valider le
-contrat d'ingestion de la version de QueueMetrics déployée (point ouvert 1).
-Cible : une mineure après 1.11, nouveau module `queuemetrics` — aucun changement
-du core, extension légère de `queue` (un flux d'événements interne).**
+**Status : lots Q1–Q4 et Q7 implémentés (branche `feat/queuemetrics`, v1) —
+Q0 reste le prérequis bloquant externe (contrat d'ingestion à valider avec
+Loway), Q5/Q6 restent des validations sur une QueueMetrics réelle. Cible :
+une mineure après 1.11, module `queuemetrics` — aucun changement du core,
+extension légère de `queue` (un flux d'événements interne) + le correctif
+framework `{:answered, uri}` (backporté en 1.10.2-2/3, voir « Implémentation »
+ci-dessous).**
 Compatible avec `acd-proxy-exterieur.md` (agents externes) et `acd-reparti.md`
 (export par le nœud propriétaire uniquement).
 
@@ -231,3 +234,50 @@ unitaires.
   Grandstream) — précédents du canal retenu en décision 2.
 - Documents kelixip liés : `acd-proxy-exterieur.md` (agents externes),
   `acd-reparti.md` (R5 propriétaire unique), `DESIGN-ACD.md` (invariants).
+
+## Implémentation (v1, branche `feat/queuemetrics`)
+
+Ce qui a été construit, et les écarts assumés par rapport au plan :
+
+- **Q1** — `Kelix.Mod.Queuemetrics` + `Queuemetrics.{QueueLog, Outbox,
+  Exporter, Sink, Sink.HttpPush, Sink.ConfigApi, ConfigSync}`. L'outbox est en
+  mémoire bornée avec spill disque à saturation (pas de write-ahead log : les
+  entrées en mémoire à un crash sont perdues — choix du plan, documenté dans
+  `docs/kelixip/modules/queuemetrics.md`). Une ligne par requête HTTP, dans
+  l'ordre, en attendant la réponse précédente. Le contrat exact
+  (URL/auth/format) est isolé dans les sinks, en attendant Q0.
+- **Q2** — le flux d'événements est émis par `queue/server.ex` vers le service
+  `queue`, qui le forward aux abonnés (`Queue.subscribe_call_events/1`) ;
+  le module queuemetrics transforme et empile. L'appel répondu est retenu
+  (`answered_calls`) jusqu'à la mort du process appelant : c'est là que
+  l'appel finit, que COMPLETEAGENT part avec le talk time, et que
+  `call_durations` / `last_call_ended` sont alimentés — **à la fin, pas à la
+  réponse** (écart assumé avec le code d'avant : alimenter à la réponse
+  enregistrait le temps de sonnerie ; le correctif est backporté en
+  1.10.2-3).
+- **Q3** — les transitions d'agents sont détectées par **lecture de la table
+  Agents à chaque push** (edge detection dans le module, invariant 3), pas
+  par émission explicite de login/logout ; seuls les flags autopause de la
+  file (invisibles dans la table) sont émis explicitement par le service.
+  Une transition est émise une fois par file dont l'agent est membre. À
+  (ré)abonnement, les états courants sont ré-exportés (reprise).
+- **Q4** — le miroir de configuration pousse files et agents sous les
+  **mêmes identités** que les lignes d'événements (cohérence par
+  construction) ; `sync_mapped_only = true` rend les tables de mapping
+  autoritaires (entité non mappée → alarme, pas de création sauvage).
+  Création/mise à jour seulement, jamais de suppression (v1).
+- **Correctif framework prerequisite** — le plan supposait `{:answered, uri}`
+  rapporté par le framework ; il ne l'était **jamais en live**. Corrigé dans
+  `SIPSessionB2bua.ex` (`note_attempt_outcome/3` rapporte
+  `{:answered, target}` et clôt le hunt sur le 2xx) — backporté en
+  **1.10.2-2** avec deux companions : l'exclusion d'un membre externe
+  `on-the-phone` de la distribution (sa réservation est relâchée à la
+  réponse et ses dialogs sont toujours vides), et l'alimentation de
+  `call_durations` / `last_call_ended` à la fin d'appel (**1.10.2-3**).
+- **Limites v1 documentées** : COMPLETEAGENT toujours émis (qui a raccroché
+  le premier n'est pas connu du serveur de file) ; PAUSE/UNPAUSE
+  chevauchants possibles entre pause RPID et autopause ; pas de suppression
+  côté miroir de config ; pas d'actions bidirectionnelles (décision 1).
+- **Packaging** — sous-paquet `kelixip-mod-queuemetrics` (RPM + deb) ; le
+  glob `Queue*` du sous-paquet `mod-queue` a été resserré en
+  `Queue.beam` + `Queue.*.beam` car `Queuemetrics` commence par `Queue`.

@@ -213,6 +213,23 @@ config.toml, next to [module.registrar], [module.presence] and
 [module.dialog_state]. Ships the reference scripts acd.exs, subscribe-agent.exs
 and register-agent.exs.
 
+%package mod-queuemetrics
+Summary:        QueueMetrics (Loway) export of the ACD for kelixip
+Requires:       %{name} = %{version}
+Requires:       %{name}-mod-queue = %{version}
+
+%description mod-queuemetrics
+Export of the ACD to QueueMetrics: the calls (reports), the agents (states,
+logins, pauses) and the realtime, as queue_log lines pushed directly over HTTP
+to jsonQLoaderApi.do — no Uniloader, no intermediate base, no shared file. The
+queue module emits the events; this module formats them (queue_log), buffers
+them in a bounded outbox (spill to disk at saturation, never a silent loss) and
+one exporter process pushes them in order, at-least-once, with retry and alarm.
+The export never slows the distribution. Enable it with a [module.queuemetrics]
+block in config.toml, next to [module.queue]. The exact ingestion contract of
+the deployed QueueMetrics is to confirm with Loway (design
+acd-queuemetric.md, point ouvert 1); it is isolated in the sink.
+
 %prep
 %setup -q
 
@@ -458,14 +475,21 @@ fi
 
 %files mod-queue
 %doc doc/modules/queue.md
-# Queue and Queue.* — Queue* is safe here, unlike Mcu*: no other module name
-# starts with Queue (Mcu.EventQueue lives under Mcu.).
-%{kelixdir}/modules/Elixir.Kelix.Mod.Queue*.beam
+# Queue.beam and Queue.*.beam — NOT Queue*: since queuemetrics, another module
+# name starts with Queue (Queuemetrics), and a Queue* glob would claim its
+# beams in this subpackage too.
+%{kelixdir}/modules/Elixir.Kelix.Mod.Queue.beam
+%{kelixdir}/modules/Elixir.Kelix.Mod.Queue.*.beam
 # The reference ACD scripts. They declare uses_modules: [:queue] and refuse to
 # load without the module, so they travel with it, as the mcu scripts do.
 %config(noreplace) %{_datadir}/%{name}/acd*.exs
 %config(noreplace) %{_datadir}/%{name}/*-agent.exs
 %config(noreplace) %{_datadir}/%{name}/queue*.exs
+
+%files mod-queuemetrics
+%doc doc/modules/queuemetrics.md
+%{kelixdir}/modules/Elixir.Kelix.Mod.Queuemetrics.beam
+%{kelixdir}/modules/Elixir.Kelix.Mod.Queuemetrics.*.beam
 
 %changelog
 * Sat Dec 19 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.2-1

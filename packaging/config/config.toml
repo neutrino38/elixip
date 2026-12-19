@@ -313,6 +313,22 @@ port = 9095
 #queue_file = "/var/lib/kelixip/queues.json"  # absent: queues in memory, a restart forgets them
 #poll_ms    = 1000                 # how often a waiting call is re-examined, ms
 
+#[module.queuemetrics]             # dnf install kelixip-mod-queuemetrics
+# Export of the ACD to QueueMetrics (Loway): calls, agents and realtime as
+# queue_log lines pushed over HTTP to jsonQLoaderApi.do. Needs [module.queue]:
+# without it, the module refuses to start. The exact ingestion contract of the
+# deployed QueueMetrics is to confirm with Loway (design acd-queuemetric.md,
+# point ouvert 1); it is isolated in the sink.
+#url        = "https://qm.example.com/queuemetrics"   # required
+#user       = "robot"                                 # required (basic auth)
+#password   = "secret"                                # required, never logged
+#token      = "partition1"                            # optional partition
+#spill_file = "/var/lib/kelixip/queuemetrics.outbox"  # overflow at saturation
+#queue_map  = { "support@acd.example.com" = "support" }   # identity overrides
+#agent_map  = { "alice@example.com" = "Agent/101" }
+#pause_codes = { "autopause" = "11" }
+#config_sync = true                                   # mirror queues/agents (Q4)
+
 # The media servers, declared here and nowhere else: point-to-point calls take one
 # per call (round-robin + health-check), and the mcu module opens one control channel
 # per `mendooze` entry. Not needed for a registrar-only node.

@@ -296,8 +296,12 @@ build_module kelixip-mod-sip-servers 'Elixir.Kelix.Mod.SipServers*.beam' \
   "$DEBDIR/control-mod-sip-servers.in" 'sip_servers.md'
 build_module kelixip-mod-captioning 'Elixir.Kelix.Mod.Captioning*.beam' \
   "$DEBDIR/control-mod-captioning.in" 'captioning.md'
-build_module kelixip-mod-queue 'Elixir.Kelix.Mod.Queue*.beam' \
+# Queue.beam + Queue.*.beam, NOT Queue*: since queuemetrics another module
+# name starts with Queue, and a Queue* glob would ship its beams here too.
+build_module kelixip-mod-queue 'Elixir.Kelix.Mod.Queue.beam Elixir.Kelix.Mod.Queue.*.beam' \
   "$DEBDIR/control-mod-queue.in" 'queue.md' 'acd*.exs *-agent.exs queue*.exs'
+build_module kelixip-mod-queuemetrics 'Elixir.Kelix.Mod.Queuemetrics.beam Elixir.Kelix.Mod.Queuemetrics.*.beam' \
+  "$DEBDIR/control-mod-queuemetrics.in" 'queuemetrics.md'
 
 echo "==> packages in packaging/dist:"
 ls -1 "$DIST"/*.deb
