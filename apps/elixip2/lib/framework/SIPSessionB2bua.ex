@@ -3420,7 +3420,9 @@ defmodule SIP.Session.B2bua do
   defp note_attempt_outcome(sip_ctx, resp, tid) do
     case outbound_leg(sip_ctx) do
       %Leg{initial_trans: ^tid, target: target} when resp.response in 200..299 ->
-        note_progress(sip_ctx, {:serial_connected, target, now()})
+        sip_ctx
+        |> note_progress({:serial_connected, target, now()})
+        |> report_answered(target)
 
       %Leg{initial_trans: ^tid, target: target} when resp.response >= 300 ->
         sip_ctx
@@ -3429,6 +3431,21 @@ defmodule SIP.Session.B2bua do
 
       _ ->
         sip_ctx
+    end
+  end
+
+  # The attempt took the call: tell the provider — it releases what it holds
+  # for this call and stops counting the caller as waiting (a queue drops the
+  # call from its waiting list on `{:answered, _}`, design DESIGN-ACD.md) — and
+  # close the hunt. Without this the hunt would stay open after the answer and
+  # the teardown of the answered call would report `:abandoned`, which is what
+  # a caller who gave up looks like, not what an answered call looks like.
+  # No hunt means no provider (a hunt is only created for a provider peer), and
+  # a retransmitted 200 finds the hunt already closed: both are no-ops.
+  defp report_answered(sip_ctx, target) do
+    case hunt(sip_ctx) do
+      %Hunt{} -> sip_ctx |> report_outcome({:answered, target}) |> put_hunt(nil)
+      _ -> sip_ctx
     end
   end
 
