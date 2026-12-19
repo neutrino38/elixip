@@ -1,0 +1,25 @@
+Package: kelixip-mod-queuemetrics
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Emmanuel BUU <emmanuel.buu@ives.fr>
+Installed-Size: @INSTALLED_SIZE@
+Section: net
+Priority: optional
+Homepage: https://www.ives.fr/
+Depends: kelixip (= @VERSION@), kelixip-mod-queue (= @VERSION@)
+Description: QueueMetrics (Loway) export of the ACD for kelixip
+ Export of the ACD to QueueMetrics: the calls (reports), the agents (states,
+ logins, pauses) and the realtime, as queue_log lines pushed directly over
+ HTTP to jsonQLoaderApi.do — no Uniloader, no intermediate base, no shared
+ file. The queue module emits the events; this module formats them
+ (queue_log), buffers them in a bounded outbox (spill to disk at saturation,
+ never a silent loss) and one exporter process pushes them in order,
+ at-least-once, with retry and alarm. The export never slows the
+ distribution. Enable it with a [module.queuemetrics] block in config.toml,
+ next to [module.queue]. The exact ingestion contract of the deployed
+ QueueMetrics is to confirm with Loway (design acd-queuemetric.md, point
+ ouvert 1); it is isolated in the sink.
+ .
+ The payload is BEAM bytecode, but the package is architecture-dependent on
+ purpose: it must be built and shipped alongside the core whose embedded ERTS
+ will load it.
