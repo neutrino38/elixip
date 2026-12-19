@@ -393,7 +393,9 @@ defmodule Kelix.Mod.Queue.Server do
   # live dialog, not reserved, out of wrap-up — and not autopaused (lot A9):
   # the queue's own pause flag excludes the agent until it is lifted. An
   # `invalid` external member (its proxy does not match, acd-proxy-exterieur.md)
-  # is not available either: the fold says `:invalid` before anything else.
+  # is not available either: the fold says `:invalid` before anything else. An
+  # external member on the phone is not available either (below): its dialogs
+  # are always empty, its occupancy is the panel activity.
   defp available_agents(state) do
     def = state.definition
     now = now_ms()
@@ -408,9 +410,21 @@ defmodule Kelix.Mod.Queue.Server do
         not row.paused,
         row.dialogs == %{},
         row.reservation == nil,
+        not on_phone?(row),
         not wrapup_active?(row, now),
         do: %{aor: member.aor, last_call_ended_at: Map.get(state.last_call_ended, member.aor)}
   end
+
+  # An external member's occupancy is not in its dialogs — always empty for
+  # it, the leg carries `aor: nil` — but in the `on-the-phone` activity its
+  # proxy reports on the queue's domain (acd-proxy-exterieur.md), the same
+  # reading the agents table's fold uses. Without this check an external agent
+  # on the phone would be offered a second call once the answer released its
+  # reservation (the framework reports `{:answered, uri}` live since 1.10.2-2).
+  defp on_phone?(%{external: external, activity: activity}) when not is_nil(external),
+    do: Agents.on_the_phone?(activity)
+
+  defp on_phone?(_row), do: false
 
   # The wrap-up deadline is the agents table's — the single source, so a server
   # that restarts empty keeps no second copy to diverge from the row whose

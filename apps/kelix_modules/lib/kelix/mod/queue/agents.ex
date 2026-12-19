@@ -183,11 +183,14 @@ defmodule Kelix.Mod.Queue.Agents do
 
   # The RPID activity of an external member's panel row, as the panel renders
   # it: the atom's own spelling (`on_the_phone`), or the wire one
-  # (`on-the-phone`) when the document carried a raw string.
-  defp on_the_phone?(activity) when is_binary(activity),
+  # (`on-the-phone`) when the document carried a raw string. Public so the queue
+  # server's distribution reads the same reading the fold uses (`state/1`) —
+  # an external member's occupancy is this activity, never its dialogs.
+  @doc false
+  def on_the_phone?(activity) when is_binary(activity),
     do: String.replace(activity, "-", "_") == "on_the_phone"
 
-  defp on_the_phone?(_activity), do: false
+  def on_the_phone?(_activity), do: false
 
   defp wrapup_active?(row) do
     is_integer(row.wrapup_until) and row.wrapup_until > now_ms()
