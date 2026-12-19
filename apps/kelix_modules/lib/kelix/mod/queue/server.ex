@@ -51,8 +51,13 @@ defmodule Kelix.Mod.Queue.Server do
   #   answered       MapSet of aors that answered a queue call (wrap-up starts
   #                  when their last dialog terminates; the deadline itself is
   #                  the agents table's, posed through Agents.set_wrapup/2)
+  #   answered_calls  %{call => %{callid, agent, connected_at, wait_s}} of the
+  #                  answered calls whose caller process is still alive — the
+  #                  call ends with that process (lot Q2 of acd-queuemetric.md:
+  #                  COMPLETEAGENT with the talk time is emitted there)
   #   call_durations  the last @duration_window served calls' lengths, in ms —
-  #                  the estimate of the announcements (lot A10)
+  #                  the estimate of the announcements (lot A10), fed at the END
+  #                  of the call (lot Q2), where the length is known
   defstruct key: nil,
             definition: nil,
             poll_ms: 1000,
@@ -61,6 +66,7 @@ defmodule Kelix.Mod.Queue.Server do
             policy_ctx: nil,
             last_call_ended: %{},
             answered: MapSet.new(),
+            answered_calls: %{},
             call_durations: []
 
   def start_link(opts) when is_list(opts) do
@@ -242,7 +248,11 @@ defmodule Kelix.Mod.Queue.Server do
     state =
       case Map.get(state.waiting, call) do
         nil ->
-          put_in(state.waiting[call], new_waiting(caller, req, now))
+          w = new_waiting(caller, req, now)
+          state = put_in(state.waiting[call], w)
+
+          # lot Q2 (acd-queuemetric.md): the call enters the queue — ENTERQUEUE
+          emit_call_event(state, {:enter, %{callid: w.callid, caller: w.from, at: epoch_s()}})
 
         # a re-poll of a parked call: the search is alive again
         %{abandoned: true} = w ->
@@ -312,14 +322,16 @@ defmodule Kelix.Mod.Queue.Server do
     {:noreply, sweep_wrapup(state, now_ms())}
   end
 
-  # the calling process died: its place and its reservation go with it
+  # the calling process died: its place and its reservation go with it — and
+  # the call ENDS here (lot Q2): an answered call completes, a call still
+  # waiting is an abandon
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
     case Map.pop(state.mons, ref) do
       {nil, _} ->
         {:noreply, state}
 
       {call, mons} ->
-        new_state = drop_call(%{state | mons: mons}, call)
+        new_state = drop_caller(%{state | mons: mons}, call)
         {:noreply, maybe_notify(state.waiting, new_state)}
     end
   end
@@ -478,6 +490,15 @@ defmodule Kelix.Mod.Queue.Server do
             state = put_in(state.waiting[call].offered, aor)
             state = put_in(state.waiting[call].offered_at, now)
 
+            # lot Q2: the offer — materialised by its outcome lines
+            # (RINGNOANSWER / CONNECT), no line of its own
+            state =
+              emit_call_event(state, {:offer, %{
+                callid: state.waiting[call].callid,
+                agent: aor,
+                at: epoch_s()
+              }})
+
             {{:ok, rung, [ring_timeout: def.ring_timeout * 1000] ++ leg_opts}, state}
 
           :skip ->
@@ -578,14 +599,45 @@ defmodule Kelix.Mod.Queue.Server do
 
   # ── attempt_ended ───────────────────────────────────────────────────────────
 
+  # The data of the attempt in flight, captured BEFORE the outcome mutates the
+  # entry: the agent offered, when the offer was made, the call's Call-ID and
+  # arrival — what the outcome lines of lot Q2 need.
+  defp attempt_data(state, call) do
+    case Map.get(state.waiting, call) do
+      %{offered: aor, offered_at: offered_at, callid: callid, arrived_at: arrived_at}
+      when is_binary(aor) and is_integer(offered_at) ->
+        %{agent: aor, callid: callid, offered_at: offered_at, arrived_at: arrived_at}
+
+      _ ->
+        nil
+    end
+  end
+
   # Lot A9: an agent who lets a call ring out is paused when the queue asks for
   # it. §4 point 1, decided: the ring timeout only — a 486 or a 603 is an
   # answer and does not pause, so {:rejected, _, _} stays on ended_unanswered.
   # The flag is the queue's, kept in the state file: the service owns the
   # definition, so it is the one told, and it persists and re-syncs this server.
+  # Lot Q2: the ring-out is exported as RINGNOANSWER.
   defp do_attempt_ended(state, call, {:no_answer, _uri}) do
+    data = attempt_data(state, call)
     offered = offered_of(state, call)
     state = ended_unanswered(state, call)
+
+    # lot Q2: the ring-out is exported as RINGNOANSWER — before the autopause
+    # message below, so the lines reach QueueMetrics in the order things
+    # happened: the ring-out, then the pause
+    state =
+      if data do
+        emit_call_event(state, {:ring_no_answer, %{
+          callid: data.callid,
+          agent: data.agent,
+          at: epoch_s(),
+          ring_s: div(now_ms() - data.offered_at, 1000)
+        }})
+      else
+        state
+      end
 
     if state.definition.autopause and is_binary(offered) do
       if pid = Process.whereis(Kelix.Mod.Queue), do: send(pid, {:autopause, state.key, offered})
@@ -594,45 +646,92 @@ defmodule Kelix.Mod.Queue.Server do
     state
   end
 
+  # Lot Q2: the answer is exported as CONNECT (wait time, ring time), and the
+  # call is remembered in `answered_calls` until its caller process dies — the
+  # call ends there, and COMPLETEAGENT with the talk time is emitted then. The
+  # served-call estimate (lot A10) and the longest_idle ranking are fed at the
+  # END of the call, where the length is known — not here, where only the ring
+  # time would be.
   defp do_attempt_ended(state, call, {:answered, _uri}) do
-    case Map.get(state.waiting, call) do
-      %{offered: aor, offered_at: offered_at} when is_binary(aor) ->
-        :ok = Agents.release(aor, {state.key, call})
+    case attempt_data(state, call) do
+      nil ->
+        drop_call(state, call)
+
+      data ->
+        :ok = Agents.release(data.agent, {state.key, call})
+        now = now_ms()
+
+        state =
+          emit_call_event(state, {:connected, %{
+            callid: data.callid,
+            agent: data.agent,
+            at: epoch_s(),
+            wait_s: div(data.offered_at - data.arrived_at, 1000),
+            ring_s: div(now - data.offered_at, 1000)
+          }})
 
         state = drop_call(state, call)
 
-        # Lot A10: the served call's length feeds the announcements' estimate.
-        durations =
-          case offered_at do
-            nil -> state.call_durations
-            at -> [now_ms() - at | state.call_durations] |> Enum.take(@duration_window)
-          end
+        answered_calls =
+          Map.put(state.answered_calls, call, %{
+            callid: data.callid,
+            agent: data.agent,
+            connected_at: now,
+            wait_s: div(data.offered_at - data.arrived_at, 1000)
+          })
 
-        %{
-          state
-          | call_durations: durations,
-            last_call_ended: Map.put(state.last_call_ended, aor, now_ms()),
-            answered: MapSet.put(state.answered, aor)
-        }
-
-      _ ->
-        drop_call(state, call)
+        %{state | answered_calls: answered_calls, answered: MapSet.put(state.answered, data.agent)}
     end
   end
 
-  defp do_attempt_ended(state, call, {:rejected, _uri, _code}), do: ended_unanswered(state, call)
+  # Lot Q2: a refusal is exported as RINGNOANSWER with its code.
+  defp do_attempt_ended(state, call, {:rejected, _uri, code}) do
+    data = attempt_data(state, call)
+    state = ended_unanswered(state, call)
+
+    if data do
+      emit_call_event(state, {:ring_rejected, %{
+        callid: data.callid,
+        agent: data.agent,
+        at: epoch_s(),
+        code: code,
+        ring_s: div(now_ms() - data.offered_at, 1000)
+      }})
+    else
+      state
+    end
+  end
 
   # `:abandoned` while an attempt was in flight (offered set): the caller gave up
-  # — release the reservation and the place. `:abandoned` while parked (no
-  # attempt in flight) is what a RE-POLL reports — the framework has no leg to
-  # report as `{:no_answer, uri}` when a hunt parked on `{:wait, ms}` is asked
-  # again — so the call keeps its place (arrival order, max_wait, tried round);
-  # a real abandon is then the caller process's DOWN, which drops the call.
+  # — release the reservation and the place, and export the ABANDON (lot Q2).
+  # `:abandoned` while parked (no attempt in flight) is what a RE-POLL reports —
+  # the framework has no leg to report as `{:no_answer, uri}` when a hunt parked
+  # on `{:wait, ms}` is asked again — so the call keeps its place (arrival order,
+  # max_wait, tried round); a real abandon is then the caller process's DOWN,
+  # which drops the call.
   defp do_attempt_ended(state, call, :abandoned) do
     case Map.get(state.waiting, call) do
-      %{offered: aor} when is_binary(aor) -> drop_call(state, call)
-      %{} = w -> put_in(state.waiting[call], %{w | abandoned: true})
-      nil -> state
+      %{offered: aor} when is_binary(aor) ->
+        data = attempt_data(state, call)
+        state = drop_call(state, call)
+
+        if data do
+          emit_call_event(state, {:abandoned, %{
+            callid: data.callid,
+            agent: data.agent,
+            at: epoch_s(),
+            wait_s: div(now_ms() - data.arrived_at, 1000),
+            position: nil
+          }})
+        else
+          state
+        end
+
+      %{} = w ->
+        put_in(state.waiting[call], %{w | abandoned: true})
+
+      nil ->
+        state
     end
   end
 
@@ -661,13 +760,63 @@ defmodule Kelix.Mod.Queue.Server do
 
   # Release the reservation the call holds (if any) and forget the call.
   defp drop_call(state, call) do
-    case Map.get(state.waiting, call) do
-      %{offered: aor} when is_binary(aor) ->
-        :ok = Agents.release(aor, {state.key, call})
-        %{state | waiting: Map.delete(state.waiting, call)}
+      case Map.get(state.waiting, call) do
+        %{offered: aor} when is_binary(aor) ->
+          :ok = Agents.release(aor, {state.key, call})
+          %{state | waiting: Map.delete(state.waiting, call)}
 
-      _ ->
-        %{state | waiting: Map.delete(state.waiting, call)}
+        _ ->
+          %{state | waiting: Map.delete(state.waiting, call)}
+      end
+    end
+
+  # The calling process died: the call ENDS here (lot Q2 of
+  # acd-queuemetric.md). An answered call completes — COMPLETEAGENT with the
+  # talk time, and the served-call estimate (lot A10) and the longest_idle
+  # ranking fed at the end, where the length is known. A call still waiting is
+  # an abandon: the caller gave up, or max_wait / join_empty answered it, or
+  # the scenario was torn down — the server cannot tell those apart, and
+  # queue_log reads them all as ABANDON. Who hung up first is not known here
+  # either: COMPLETEAGENT is emitted, the limitation is documented.
+  defp drop_caller(state, call) do
+    case Map.pop(state.answered_calls, call) do
+      {nil, _answered_calls} ->
+        case Map.get(state.waiting, call) do
+          nil ->
+            state
+
+          w ->
+            state = drop_call(state, call)
+
+            emit_call_event(state, {:abandoned, %{
+              callid: w.callid,
+              agent: w.offered,
+              at: epoch_s(),
+              wait_s: div(now_ms() - w.arrived_at, 1000),
+              position: nil
+            }})
+        end
+
+      {answered, answered_calls} ->
+        state = %{state | answered_calls: answered_calls}
+        now = now_ms()
+        talk_s = div(now - answered.connected_at, 1000)
+
+        state =
+          emit_call_event(state, {:completed, %{
+            callid: answered.callid,
+            agent: answered.agent,
+            at: epoch_s(),
+            wait_s: answered.wait_s,
+            talk_s: talk_s,
+            by: :agent
+          }})
+
+        durations = [talk_s * 1000 | state.call_durations] |> Enum.take(@duration_window)
+
+        %{state
+          | call_durations: durations,
+            last_call_ended: Map.put(state.last_call_ended, answered.agent, now)}
     end
   end
 
@@ -781,6 +930,25 @@ defmodule Kelix.Mod.Queue.Server do
       pid -> send(pid, {:queue_changed, key})
     end
   end
+
+  # ── the export events (lot Q2 of acd-queuemetric.md) ────────────────────────
+
+  # One call-lifecycle event to the queue service, which forwards it to the
+  # export subscribers as `{:kelix_queue_call, key, event}`. A plain `send` —
+  # the export must never slow the distribution (invariant 1) — and a no-op
+  # when the service is not running (a bare unit test of this server).
+  defp emit_call_event(state, event) do
+    case Process.whereis(Kelix.Mod.Queue) do
+      nil -> :ok
+      pid -> send(pid, {:queue_call_event, state.key, event})
+    end
+
+    state
+  end
+
+  # Wall-clock seconds for the queue_log line's epoch field — the monotonic
+  # clock the server computes its durations on cannot be converted to it.
+  defp epoch_s, do: System.system_time(:second)
 
   # ── monitoring ──────────────────────────────────────────────────────────────
 

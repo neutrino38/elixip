@@ -169,6 +169,8 @@ defmodule Kelix.Mod.Queue do
         agent_logout: 3,
         subscribe_queues: 2,
         unsubscribe_queues: 2,
+        subscribe_call_events: 1,
+        subscribe_agent_events: 1,
         queue_refs: 0,
         member_aors: 2
       ]
@@ -574,6 +576,36 @@ defmodule Kelix.Mod.Queue do
   def unsubscribe_queues(pid, domain) when is_pid(pid) and is_binary(domain),
     do: Kelix.Module.safe_call(__MODULE__, {:unsubscribe_queues, String.downcase(domain), pid})
 
+  # ── the export events (lots Q2/Q3 of acd-queuemetric.md) ────────────────────
+
+  @doc """
+  Subscribe `pid` to the call-lifecycle events of every queue — the QueueMetrics
+  export of `docs/design/acd-queuemetric.md` (lot Q2). `pid` then receives
+  `{:kelix_queue_call, {domain, slug}, event}` for each call entering a queue
+  (`{:enter, …}`), offered to an agent (`{:offer, …}`), and each outcome
+  (`{:ring_no_answer, …}`, `{:ring_rejected, …}`, `{:connected, …}`,
+  `{:completed, …}`, `{:abandoned, …}`), each carrying its wall-clock `at`
+  (epoch seconds) and its durations in seconds. The subscription dies with
+  `pid` (monitored). Plus the facade errors `:down` / `:timeout`.
+  """
+  @spec subscribe_call_events(pid()) :: :ok | {:error, :down | :timeout}
+  def subscribe_call_events(pid) when is_pid(pid),
+    do: Kelix.Module.safe_call(__MODULE__, {:subscribe_export, pid, :calls})
+
+  @doc """
+  Subscribe `pid` to the agent events — the QueueMetrics export (lot Q3).
+  `pid` then receives `{:kelix_queue_agent, event}`: `{:state_changed, %{aor,
+  at}}` whenever a member's row in the agents table changes (the subscriber
+  reads the table and edge-detects login / pause / wrap-up transitions),
+  `{:autopause, %{key, aor, at}}` when a queue's own pause flag is set on a
+  member, and `{:unautopause, %{key, aor, at}}` when it is lifted. The
+  subscription dies with `pid` (monitored). Plus the facade errors `:down` /
+  `:timeout`.
+  """
+  @spec subscribe_agent_events(pid()) :: :ok | {:error, :down | :timeout}
+  def subscribe_agent_events(pid) when is_pid(pid),
+    do: Kelix.Module.safe_call(__MODULE__, {:subscribe_export, pid, :agents})
+
   # ── SIP.B2bua.TargetProvider (the queue drives the hunt, decision 1) ─────────
 
   @impl SIP.B2bua.TargetProvider
@@ -617,7 +649,10 @@ defmodule Kelix.Mod.Queue do
       # the queue domains this service is subscribed to for sip_servers pushes
       sip_servers_domains: MapSet.new(),
       # the live-view subscribers (lot A7): pid => %{mon: ref, domains: MapSet}
-      subs: %{}
+      subs: %{},
+      # the export subscribers (lots Q2/Q3 of acd-queuemetric.md):
+      # pid => %{mon: ref, calls: bool, agents: bool}
+      export_subs: %{}
     }
 
     state = %{state | queues: queues}
@@ -663,6 +698,22 @@ defmodule Kelix.Mod.Queue do
       |> Enum.map(fn {key, _q} -> row_of(state, key) end)
 
     {:reply, {:ok, %{owner: self(), queues: rows}}, state}
+  end
+
+  # the export subscribers (lots Q2/Q3 of acd-queuemetric.md): one monitored
+  # subscription per pid, to the call events, the agent events, or both
+  def handle_call({:subscribe_export, pid, kind}, _from, state) when is_pid(pid) do
+    sub =
+      case Map.get(state.export_subs, pid) do
+        nil ->
+          %{mon: Process.monitor(pid), calls: false, agents: false}
+
+        %{mon: mon} = sub ->
+          %{sub | mon: mon}
+      end
+
+    sub = Map.put(sub, kind, true)
+    {:reply, :ok, %{state | export_subs: Map.put(state.export_subs, pid, sub)}}
   end
 
   def handle_call({:unsubscribe_queues, domain, pid}, _from, state) when is_pid(pid) do
@@ -793,6 +844,10 @@ defmodule Kelix.Mod.Queue do
       match?(%{mon: ^ref}, Map.get(state.subs, pid)) ->
         {:noreply, %{state | subs: Map.delete(state.subs, pid)}}
 
+      # an export subscriber went away (lots Q2/Q3): its subscription ends with it
+      match?(%{mon: ^ref}, Map.get(state.export_subs, pid)) ->
+        {:noreply, %{state | export_subs: Map.delete(state.export_subs, pid)}}
+
       # presence restarted: every report AND every panel subscription went with
       # it — say the queues again, and subscribe the members' domains again
       state.presence_mon == ref ->
@@ -813,19 +868,31 @@ defmodule Kelix.Mod.Queue do
   # a member's row changed (login, presence, dialogs): push the row of every
   # queue it belongs to — and lift the queue's autopause flag when the agent
   # publishes `open` with no pausing activity (lot A9): a live publication ranks
-  # above the flag, so the flag is what goes.
+  # above the flag, so the flag is what goes. Lot Q3: the change is forwarded
+  # to the export subscribers, which read the agents table and edge-detect the
+  # transitions, and each lifted flag is exported as an unautopause.
   def handle_info({:agent_changed, aor}, state) do
-    {new_state, lifted?} = lift_autopause(state, aor)
+    {new_state, lifted} = lift_autopause(state, aor)
 
     state =
-      if lifted?,
+      if lifted != [],
         do: state |> sync(new_state) |> persist(),
         else: state
+
+    state = emit_unautopause(state, lifted, aor)
+    forward_agent_event(state, {:state_changed, %{aor: aor, at: System.system_time(:second)}})
 
     state.queues
     |> Enum.filter(fn {_key, queue} -> Enum.any?(queue.members, &(&1.aor == aor)) end)
     |> Enum.each(fn {key, _queue} -> push_upsert(state, key) end)
 
+    {:noreply, state}
+  end
+
+  # a queue server's call-lifecycle event (lot Q2 of acd-queuemetric.md):
+  # forwarded to the export subscribers as `{:kelix_queue_call, key, event}`
+  def handle_info({:queue_call_event, key, event}, state) do
+    for {pid, %{calls: true}} <- state.export_subs, do: send(pid, {:kelix_queue_call, key, event})
     {:noreply, state}
   end
 
@@ -845,7 +912,8 @@ defmodule Kelix.Mod.Queue do
             message: "queue #{name(queue)}: #{aor} autopaused (let a call ring out)"
           )
 
-          {:noreply, state |> sync(new_state) |> persist()}
+          # lot Q3: the queue's own pause flag is exported as a PAUSE
+          {:noreply, state |> sync(new_state) |> persist() |> emit_autopause(key, aor)}
         else
           {:noreply, state}
         end
@@ -864,13 +932,14 @@ defmodule Kelix.Mod.Queue do
   # Lot A9: a presentity of a members' domain was pushed. A re-publication that
   # changes nothing does not reach the agents table's notification, so the
   # service reads the panel itself: an autopaused member who is `open` with no
-  # pausing activity gets its flag lifted.
+  # pausing activity gets its flag lifted. Lot Q3: each lifted flag is exported
+  # as an unautopause.
   def handle_info({:kelix_presence, domain, {:upsert, row}}, state) do
     aor = Agents.normalize("#{row.aor}@#{domain}")
-    {new_state, lifted?} = lift_autopause(state, aor)
+    {new_state, lifted} = lift_autopause(state, aor)
 
-    if lifted? do
-      {:noreply, state |> sync(new_state) |> persist()}
+    if lifted != [] do
+      {:noreply, state |> sync(new_state) |> persist() |> emit_unautopause(lifted, aor)}
     else
       {:noreply, state}
     end
@@ -913,17 +982,18 @@ defmodule Kelix.Mod.Queue do
   # Lot A9, the other lifting: the agent published `open` with no pausing
   # activity — read from the presence panel with the same two readings of the
   # document the agents table uses (`available?/1`, `pause?/1`). Returns the
-  # state with the flags lifted, and whether anything was lifted. The document
+  # state with the flags lifted, and the list of the queue keys whose flag was
+  # lifted (lot Q3 exports each lifting as an unautopause). The document
   # is read per queue: an external member's presence lives on its queue's
   # domain, where its proxy reports it (acd-proxy-exterieur.md), a local one's
   # on its own AOR's domain.
   defp lift_autopause(state, aor) do
     {user, own_domain} = Agents.split_aor(aor)
 
-    Enum.reduce(state.queues, {state, false}, fn {_key, queue}, {st, lifted?} ->
+    Enum.reduce(state.queues, {state, []}, fn {key, queue}, {st, lifted} ->
       case Enum.find(queue.members, &(&1.aor == aor and &1.autopaused)) do
         nil ->
-          {st, lifted?}
+          {st, lifted}
 
         %Member{} = member ->
           domain = if Member.external?(member), do: queue.domain, else: own_domain
@@ -933,12 +1003,39 @@ defmodule Kelix.Mod.Queue do
                true <- SIP.Presence.Doc.available?(doc),
                false <- SIP.Presence.Doc.pause?(doc) do
             members = Member.set_autopaused(queue.members, aor, false)
-            {put(st, %Definition{queue | members: members}), true}
+            {put(st, %Definition{queue | members: members}), [key | lifted]}
           else
-            _ -> {st, lifted?}
+            _ -> {st, lifted}
           end
       end
     end)
+  end
+
+  # ── the export events (lots Q2/Q3 of acd-queuemetric.md) ────────────────────
+
+  # One agent event to the export subscribers as `{:kelix_queue_agent, event}`.
+  defp forward_agent_event(state, event) do
+    for {pid, %{agents: true}} <- state.export_subs, do: send(pid, {:kelix_queue_agent, event})
+    state
+  end
+
+  # The queue's own pause flag was set on a member (lot A9) — exported as a
+  # PAUSE with the autopause code (lot Q3). The flag lives in the definition,
+  # invisible in the agents table, so the service emits the event explicitly.
+  defp emit_autopause(state, key, aor) do
+    forward_agent_event(state, {:autopause, %{key: key, aor: aor, at: System.system_time(:second)}})
+  end
+
+  # The queue's own pause flag was lifted on a member — one UNAUTOPAUSE per
+  # lifted queue (lot Q3).
+  defp emit_unautopause(state, keys, aor) do
+    at = System.system_time(:second)
+
+    Enum.each(keys, fn key ->
+      forward_agent_event(state, {:unautopause, %{key: key, aor: aor, at: at}})
+    end)
+
+    state
   end
 
   defp ensure_presence_mon(%{presence_mon: nil} = state) do
@@ -1092,6 +1189,8 @@ defmodule Kelix.Mod.Queue do
           message: "member #{member.aor} unpaused in #{name(queue)}"
         )
 
+        # lot Q3: the lifted flag is exported as an UNAUTOPAUSE
+        state = emit_unautopause(state, [key(queue)], member.aor)
         {:ok, Definition.public(queue), put(state, queue)}
       else
         {:error, :not_found}

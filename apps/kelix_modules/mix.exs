@@ -36,6 +36,10 @@ defmodule KelixModules.MixProject do
   end
 
   defp deps do
-    [{:kelixip, in_umbrella: true}]
+    [
+      {:kelixip, in_umbrella: true},
+      # the QueueMetrics config mirror (jsonEditorApi.do) speaks JSON
+      {:jason, "~> 1.4"}
+    ]
   end
 end
