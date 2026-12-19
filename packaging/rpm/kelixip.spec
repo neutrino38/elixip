@@ -32,7 +32,7 @@ Version:        1.10.2
 # machine: rpm identifies a package by its NEVRA, so installing over an
 # already-installed one is a no-op — the host keeps the older payload while rpm -q
 # reports the version you expected. Back to 1 when Version changes (CLAUDE.md).
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        kelixip SIP application server
 License:        BSL-1.1
 URL:            https://github.com/neutrino38/elixip
@@ -468,6 +468,12 @@ fi
 %config(noreplace) %{_datadir}/%{name}/queue*.exs
 
 %changelog
+* Sat Dec 19 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.2-3
+- queue: the served-call estimate (announcements) and the longest_idle
+  ranking are fed at the END of the call, with the talk time. Companion to
+  1.10.2-2: since {:answered, uri} is reported live at the answer, the
+  answer-time feeding recorded the RING time — the estimate was
+  systematically too small, and longest_idle ranked by answer recency.
 * Sat Dec 19 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.2-2
 - b2bua: a target that takes the call is reported {:answered, uri} to the
   provider (the queue) and the hunt closes on the answer. The framework

@@ -1,3 +1,14 @@
+kelixip (1.10.2-3) stable; urgency=medium
+
+  * queue: the served-call estimate (announcements) and the longest_idle
+    ranking are fed at the END of the call, with the talk time. Companion
+    to 1.10.2-2: since {:answered, uri} is reported live at the answer, the
+    answer-time feeding recorded the RING time — the estimate shown to
+    waiting callers was systematically too small, and longest_idle ranked
+    agents by answer recency instead of idle time.
+
+ -- Emmanuel BUU <emmanuel.buu@ives.fr>  Sat, 19 Dec 2026 13:10:00 +0100
+
 kelixip (1.10.2-2) stable; urgency=medium
 
   * b2bua: a target that takes the call is reported {:answered, uri} to the
