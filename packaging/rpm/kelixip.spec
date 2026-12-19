@@ -27,12 +27,12 @@
 %global __provides_exclude_from ^%{kelixdir}/.*$
 
 Name:           kelixip
-Version:        1.10.0
+Version:        1.10.2
 # Counts the builds of this Version, and must be bumped for each one that leaves this
 # machine: rpm identifies a package by its NEVRA, so installing over an
 # already-installed one is a no-op — the host keeps the older payload while rpm -q
 # reports the version you expected. Back to 1 when Version changes (CLAUDE.md).
-Release:        6%{?dist}
+Release:        1%{?dist}
 Summary:        kelixip SIP application server
 License:        BSL-1.1
 URL:            https://github.com/neutrino38/elixip
@@ -468,6 +468,25 @@ fi
 %config(noreplace) %{_datadir}/%{name}/queue*.exs
 
 %changelog
+* Sat Dec 19 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.2-1
+- auth_db, DB: a failing SQL statement now logs its reason and the
+  statement text (never the bound parameters, which can carry the HA1).
+  The registered-accounts commands (`user create`...) used to answer
+  {:error, :down} without saying why.
+* Fri Dec 18 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.1-1
+- Security: postgrex 0.22.4 -> 0.23.1, clearing EEF-CVE-2026-139965 (CPU
+  exhaustion through a large decimal exponent) and CVE-2026-151446 (required
+  channel binding not enforced).
+- auth_db: the registered accounts are managed from kelictl and REST: `user
+  list`, `user show`, `user create`, `user update`, `user delete`
+  (/modules/auth_db/users). Kelix.Control.subscribe_subscribers/2 gives a live
+  view of the accounts of a domain.
+- queue: a queue whose server crashed is served again within 5 s instead of
+  answering :down for good, and the agents it had reserved are released. A
+  call leaving the queue while its offer ends no longer crashes the server.
+- queue: each distribution policy is a module of its own; round_robin and
+  longest_idle distribute as before.
+
 * Sun Dec 13 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.0-5
 - kelictl: a bare slug@domain token binds both arguments of any module command
   declaring domain and slug (`queue show qtest@acd.weshwesh.eu` = domain=…

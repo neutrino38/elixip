@@ -1,3 +1,29 @@
+kelixip (1.10.2-1) stable; urgency=medium
+
+  * auth_db, DB: a failing SQL statement now logs its reason and the
+    statement text (never the bound parameters, which can carry the HA1).
+    The registered-accounts commands (`user create`...) used to answer
+    {:error, :down} without saying why.
+
+ -- Emmanuel BUU <emmanuel.buu@ives.fr>  Sat, 19 Dec 2026 00:05:00 +0100
+
+kelixip (1.10.1-1) stable; urgency=medium
+
+  * Security: postgrex 0.22.4 -> 0.23.1, clearing EEF-CVE-2026-139965 (CPU
+    exhaustion through a large decimal exponent) and CVE-2026-151446 (required
+    channel binding not enforced).
+  * auth_db: the registered accounts are managed from kelictl and REST: `user
+    list`, `user show`, `user create`, `user update`, `user delete`
+    (/modules/auth_db/users). Kelix.Control.subscribe_subscribers/2 gives a live
+    view of the accounts of a domain.
+  * queue: a queue whose server crashed is served again within 5 s instead of
+    answering :down for good, and the agents it had reserved are released. A
+    call leaving the queue while its offer ends no longer crashes the server.
+  * queue: each distribution policy is a module of its own; round_robin and
+    longest_idle distribute as before.
+
+ -- Emmanuel BUU <emmanuel.buu@ives.fr>  Fri, 18 Dec 2026 12:00:00 +0100
+
 kelixip (1.10.0-5) stable; urgency=medium
 
   * kelictl: a bare `slug@domain` token now binds both arguments of any module

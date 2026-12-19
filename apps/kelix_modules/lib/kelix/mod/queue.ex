@@ -53,6 +53,7 @@ defmodule Kelix.Mod.Queue do
 
   alias Kelix.Mod.Presence
   alias Kelix.Mod.Queue.{Agents, Definition, Member, Server, Store}
+  alias Kelix.Mod.SipServers
 
   @doc """
   Take the module's blocks into a scenario: `use Kelix.Mod.Queue` aliases the
@@ -224,7 +225,7 @@ defmodule Kelix.Mod.Queue do
           kind: :detail,
           fields:
             ~w(domain slug strategy ring_timeout wrapup max_wait join_empty retry autopause announce),
-          nested: %{"members" => %{columns: ~w(aor autopaused autologin)}}
+          nested: %{"members" => %{columns: ~w(aor autopaused autologin ext_proxy1 ext_proxy2)}}
         },
         help: "Show one queue: its definition and its members"
       },
@@ -252,14 +253,55 @@ defmodule Kelix.Mod.Queue do
         args:
           key_args ++
             [
-              Map.put(@member_aor_arg, :help, "user@domain, on a domain this node serves"),
+              Map.put(@member_aor_arg, :help, "user@domain"),
               %{
                 name: "autologin",
                 required: false,
                 help: "true: a REGISTER logs the agent in; false (default): login by SUBSCRIBE"
+              },
+              %{
+                name: "ext_proxy1",
+                required: false,
+                help:
+                  "slug of a sip-proxy server of the queue's domain: an external agent " <>
+                    "reached through that proxy (acd-proxy-exterieur.md)"
+              },
+              %{
+                name: "ext_proxy2",
+                required: false,
+                help: "fallback proxy slug of an external agent, tried when ext_proxy1 fails"
               }
             ],
         help: "Add a member (agent) to a queue"
+      },
+      %{
+        name: "member update",
+        rest: {[:put, :patch], @queue_path <> "/members/:aor"},
+        errors: %{not_found: 404},
+        rw: :w,
+        args:
+          key_args ++
+            [
+              @member_aor_arg,
+              %{
+                name: "autologin",
+                required: false,
+                help: "true: a REGISTER logs the agent in; false: login by SUBSCRIBE (absent: kept)"
+              },
+              %{
+                name: "ext_proxy1",
+                required: false,
+                help:
+                  "slug of a sip-proxy server of the queue's domain: an external agent " <>
+                    "reached through that proxy (absent: kept, empty: cleared)"
+              },
+              %{
+                name: "ext_proxy2",
+                required: false,
+                help: "fallback proxy slug (absent: kept, empty: cleared)"
+              }
+            ],
+        help: "Change a member's own fields (autologin, ext_proxy1, ext_proxy2); the fields not given are kept"
       },
       %{
         name: "member rm",
@@ -312,8 +354,8 @@ defmodule Kelix.Mod.Queue do
 
   @doc """
   The members of the queue `slug` of `domain` as `user@domain` AORs, sorted —
-  the vocabulary the `aor` argument of `queue member add|rm|unpause` completes
-  to once the queue is bound on the line (`values: {:member_aors, ["slug",
+  the vocabulary the `aor` argument of `queue member add|rm|unpause|update`
+  completes to once the queue is bound on the line (`values: {:member_aors, ["slug",
   "domain"]}`). Without a queue there is no member to offer: `[]`.
   """
   @spec member_aors(String.t() | nil, String.t() | nil) :: [String.t()]
@@ -569,6 +611,11 @@ defmodule Kelix.Mod.Queue do
       # the members' presence domains this service is subscribed to (lot A9:
       # an `open` publication with no pausing activity lifts the autopause flag)
       presence_domains: MapSet.new(),
+      # monitor of the sip_servers module, for the external members' proxies
+      # (acd-proxy-exterieur.md)
+      sip_servers_mon: nil,
+      # the queue domains this service is subscribed to for sip_servers pushes
+      sip_servers_domains: MapSet.new(),
       # the live-view subscribers (lot A7): pid => %{mon: ref, domains: MapSet}
       subs: %{}
     }
@@ -752,6 +799,12 @@ defmodule Kelix.Mod.Queue do
         st = %{state | presence_mon: nil, presence_domains: MapSet.new()}
         {:noreply, st |> ensure_presence_subscriptions() |> report_presence()}
 
+      # sip_servers restarted: every subscription went with it — subscribe
+      # again, and re-sync the external members off the fresh snapshots
+      state.sip_servers_mon == ref ->
+        st = %{state | sip_servers_mon: nil, sip_servers_domains: MapSet.new()}
+        {:noreply, ensure_sip_servers_subscriptions(st)}
+
       true ->
         {:noreply, state}
     end
@@ -825,13 +878,34 @@ defmodule Kelix.Mod.Queue do
 
   def handle_info({:kelix_presence, _domain, {:remove, _user}}, state), do: {:noreply, state}
 
+  # a sip server of a queue's domain changed: re-compute the external members'
+  # `invalid` reasons and re-assert their AOR attachments (acd-proxy-exterieur.md)
+  def handle_info({:kelix_sip_servers, domain, {:upsert, _row}}, state) do
+    if MapSet.member?(state.sip_servers_domains, domain),
+      do: {:noreply, resync_external(state, domain)},
+      else: {:noreply, state}
+  end
+
+  def handle_info({:kelix_sip_servers, domain, {:remove, _slug}}, state) do
+    if MapSet.member?(state.sip_servers_domains, domain),
+      do: {:noreply, resync_external(state, domain)},
+      else: {:noreply, state}
+  end
+
+  def handle_info({:kelix_sip_servers, _domain, {:alarm, _alarm}}, state), do: {:noreply, state}
+
   # presence not up yet, or a report refused: try again shortly
   def handle_info(:report_presence, state), do: {:noreply, report_presence(state)}
 
   # a queue's server is `restart: :temporary`: bring back one that crashed
   def handle_info(:sweep, state) do
     Process.send_after(self(), :sweep, @sweep_ms)
-    {:noreply, sweep_servers(state)}
+
+    {:noreply,
+     state
+     |> sweep_servers()
+     |> ensure_presence_subscriptions()
+     |> ensure_sip_servers_subscriptions()}
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
@@ -839,23 +913,32 @@ defmodule Kelix.Mod.Queue do
   # Lot A9, the other lifting: the agent published `open` with no pausing
   # activity — read from the presence panel with the same two readings of the
   # document the agents table uses (`available?/1`, `pause?/1`). Returns the
-  # state with the flags lifted, and whether anything was lifted.
+  # state with the flags lifted, and whether anything was lifted. The document
+  # is read per queue: an external member's presence lives on its queue's
+  # domain, where its proxy reports it (acd-proxy-exterieur.md), a local one's
+  # on its own AOR's domain.
   defp lift_autopause(state, aor) do
-    with {user, domain} when is_binary(domain) <- Agents.split_aor(aor),
-         %SIP.Presence.Doc{} = doc <- Presence.state_of(domain, {user, "presence"}),
-         true <- SIP.Presence.Doc.available?(doc),
-         false <- SIP.Presence.Doc.pause?(doc) do
-      Enum.reduce(state.queues, {state, false}, fn {_key, queue}, {st, lifted?} ->
-        if Enum.any?(queue.members, &(&1.aor == aor and &1.autopaused)) do
-          members = Member.set_autopaused(queue.members, aor, false)
-          {put(st, %Definition{queue | members: members}), true}
-        else
+    {user, own_domain} = Agents.split_aor(aor)
+
+    Enum.reduce(state.queues, {state, false}, fn {_key, queue}, {st, lifted?} ->
+      case Enum.find(queue.members, &(&1.aor == aor and &1.autopaused)) do
+        nil ->
           {st, lifted?}
-        end
-      end)
-    else
-      _ -> {state, false}
-    end
+
+        %Member{} = member ->
+          domain = if Member.external?(member), do: queue.domain, else: own_domain
+
+          with true <- is_binary(domain),
+               %SIP.Presence.Doc{} = doc <- Presence.state_of(domain, {user, "presence"}),
+               true <- SIP.Presence.Doc.available?(doc),
+               false <- SIP.Presence.Doc.pause?(doc) do
+            members = Member.set_autopaused(queue.members, aor, false)
+            {put(st, %Definition{queue | members: members}), true}
+          else
+            _ -> {st, lifted?}
+          end
+      end
+    end)
   end
 
   defp ensure_presence_mon(%{presence_mon: nil} = state) do
@@ -947,10 +1030,32 @@ defmodule Kelix.Mod.Queue do
   defp control("member add", args, state) do
     with {:ok, queue} <- fetch(state, args),
          {:ok, member} <- Member.parse(args["aor"], args),
-         :ok <- known_domain(Member.domain(member)),
+         :ok <- member_domain_known(member),
          :ok <- member_absent(queue, member) do
       queue = %Definition{queue | members: Enum.uniq(queue.members ++ [member])}
       Logger.info(module: __MODULE__, message: "member #{member.aor} added to #{name(queue)}")
+      {:ok, Definition.public(queue), put(state, queue)}
+    end
+  end
+
+  # Edit a member's own fields — autologin, ext_proxy1, ext_proxy2 — the AOR
+  # and the autopause flag never change, and the fields not given are kept. The
+  # sync that follows re-computes the `invalid` reasons and moves the AOR
+  # attachments to the proxies the member now declares
+  # (acd-proxy-exterieur.md).
+  defp control("member update", args, state) do
+    with {:ok, queue} <- fetch(state, args),
+         {:ok, %Member{aor: aor}} <- Member.parse(args["aor"]),
+         {:ok, old} <- fetch_member(queue, aor),
+         {:ok, member} <- Member.update(old, args) do
+      members = Enum.map(queue.members, fn m -> if m.aor == aor, do: member, else: m end)
+      queue = %Definition{queue | members: members}
+
+      Logger.info(
+        module: __MODULE__,
+        message: "member #{member.aor} updated in #{name(queue)}"
+      )
+
       {:ok, Definition.public(queue), put(state, queue)}
     end
   end
@@ -1023,6 +1128,21 @@ defmodule Kelix.Mod.Queue do
     if Enum.any?(queue.members, &(&1.aor == member.aor)), do: {:error, :exists}, else: :ok
   end
 
+  defp fetch_member(queue, aor) do
+    case Enum.find(queue.members, &(&1.aor == aor)) do
+      nil -> {:error, :not_found}
+      member -> {:ok, member}
+    end
+  end
+
+  # A local member lives on a domain this node serves. An external one sits
+  # behind a proxy of the queue's domain: its AOR's domain is the proxy's to
+  # serve, not ours, and is checked against the proxy's claims at the sync
+  # (acd-proxy-exterieur.md) — the member is added either way.
+  defp member_domain_known(%Member{} = member) do
+    if Member.external?(member), do: :ok, else: known_domain(Member.domain(member))
+  end
+
   # ── state ────────────────────────────────────────────────────────────────────
 
   defp key(%Definition{domain: d, slug: s}), do: {d, s}
@@ -1058,13 +1178,14 @@ defmodule Kelix.Mod.Queue do
 
   # Bring the server processes and the agents table in line with a new set of
   # queues: a queue added or changed is started or told, a queue gone is stopped,
-  # and the members the queues declare are handed to the agents table.
+  # and the members the queues declare are handed to the agents table — with the
+  # reading map of the external ones (acd-proxy-exterieur.md).
   defp sync(old, new) do
     {gone, changed} = diff_queues(old, new)
 
-    aors = for {_key, queue} <- new.queues, member <- queue.members, do: member.aor
+    {aors, external} = member_reading(new)
 
-    case Agents.sync_members(aors) do
+    case Agents.sync_members(aors, external) do
       :ok ->
         :ok
 
@@ -1089,7 +1210,130 @@ defmodule Kelix.Mod.Queue do
     # after this module hears them too.
     Enum.each(gone, &report_queue(&1, nil))
     new = ensure_presence_subscriptions(new)
+    new = ensure_sip_servers_subscriptions(new)
+    new = sync_external(old, new)
     report_presence(new)
+  end
+
+  # The members' AORs, and the reading map of the external ones: `%{aor =>
+  # queue domain}` — the domain an external member's presence is read on,
+  # where its proxy reports it (acd-proxy-exterieur.md).
+  defp member_reading(state) do
+    aors = for {_key, queue} <- state.queues, member <- queue.members, do: member.aor
+
+    external =
+      for {_key, queue} <- state.queues,
+          member <- queue.members,
+          Member.external?(member),
+          into: %{},
+          do: {member.aor, queue.domain}
+
+    {aors, external}
+  end
+
+  # The external members' runtime reading, recomputed at every sync
+  # (acd-proxy-exterieur.md): the AOR attachments to the proxies — added when a
+  # couple (queue domain, slug, AOR) appears, removed when no member of any
+  # queue references it any more — and the `invalid` reason of each external
+  # member, pushed to the agents table.
+  defp sync_external(old, new) do
+    desired = attachments(new)
+    previous = attachments(old)
+
+    for {domain, slug, aor} <- MapSet.difference(desired, previous),
+        do: attach_aor(domain, slug, aor)
+
+    for {domain, slug, aor} <- MapSet.difference(previous, desired),
+        do: detach_aor(domain, slug, aor)
+
+    resync_external(new)
+  end
+
+  # Recompute the `invalid` reasons and re-assert the AOR attachments of the
+  # external members — of every queue, or of one domain's when a sip_servers
+  # push names it. Re-asserting is what brings back an AOR an operator removed
+  # by hand while a member still wants it (decision E4).
+  defp resync_external(state, domain \\ nil) do
+    for {_key, queue} <- state.queues,
+        is_nil(domain) or queue.domain == domain,
+        member <- queue.members,
+        Member.external?(member) do
+      Agents.set_invalid(member.aor, invalid_reason(queue, member))
+
+      for slug <- [member.ext_proxy1, member.ext_proxy2], is_binary(slug) do
+        attach_aor(queue.domain, slug, member.aor)
+      end
+    end
+
+    state
+  end
+
+  # The (queue domain, proxy slug, AOR) couples the external members declare.
+  defp attachments(state) do
+    for {_key, queue} <- state.queues,
+        member <- queue.members,
+        Member.external?(member),
+        slug <- [member.ext_proxy1, member.ext_proxy2],
+        is_binary(slug),
+        into: MapSet.new(),
+        do: {queue.domain, slug, member.aor}
+  end
+
+  # Attaching and detaching go through the sip_servers control, idempotent; a
+  # server that is not there is not an error here — the member is `invalid`,
+  # and the sync says so.
+  defp attach_aor(domain, slug, aor) do
+    SipServers.handle_control("aor.add", %{"domain" => domain, "slug" => slug, "aor" => aor})
+    :ok
+  end
+
+  defp detach_aor(domain, slug, aor) do
+    SipServers.handle_control("aor.rm", %{"domain" => domain, "slug" => slug, "aor" => aor})
+    :ok
+  end
+
+  # Why an external member is `invalid`, or nil when at least one of its
+  # declared proxies is right: a slug must name a `sip-proxy` of the queue's
+  # domain whose claims cover the AOR's domain (acd-proxy-exterieur.md). The
+  # member is valid when ONE proxy covers — the other is the fallback, tried
+  # at call time — because the sip_servers rules refuse two proxies of a
+  # domain sharing a claim, so two proxies cannot both cover the same AOR
+  # domain. Computed at the sync, never at the addition — a proxy created
+  # later makes the member valid by itself.
+  defp invalid_reason(queue, member) do
+    {_user, aor_domain} = Agents.split_aor(member.aor)
+    slugs = Enum.reject([member.ext_proxy1, member.ext_proxy2], &is_nil/1)
+
+    if Enum.any?(slugs, &SipServers.proxy_covers?(queue.domain, &1, aor_domain)) do
+      nil
+    else
+      Enum.find_value(slugs, "no proxy declared", fn slug ->
+        proxy_invalid_reason(queue.domain, slug, aor_domain)
+      end)
+    end
+  end
+
+  defp proxy_invalid_reason(domain, slug, aor_domain) do
+    servers =
+      case SipServers.servers(domain) do
+        list when is_list(list) -> list
+        _error -> []
+      end
+
+    case Enum.find(servers, &(&1.slug == slug)) do
+      nil ->
+        "proxy '#{slug}' not found in domain #{domain}"
+
+      %Kelix.Mod.SipServers.Server{type: type} when type != "sip-proxy" ->
+        "proxy '#{slug}' is a #{type} server, not a sip-proxy"
+
+      %Kelix.Mod.SipServers.Server{} = server ->
+        if aor_domain in Kelix.Mod.SipServers.Server.claims(server) do
+          nil
+        else
+          "proxy '#{slug}' does not claim #{aor_domain}"
+        end
+    end
   end
 
   # Start the server of one queue when it does not run, tell the running one
@@ -1129,12 +1373,20 @@ defmodule Kelix.Mod.Queue do
   end
 
   # Subscribe the panel of every domain a member lives on (lot A9): the push is
-  # what tells this service an autopaused agent published `open` again.
+  # what tells this service an autopaused agent published `open` again. An
+  # external member's panel is its queue's domain — where its proxy reports it
+  # (acd-proxy-exterieur.md) —, not its AOR's domain, which this node may not
+  # serve at all.
   defp ensure_presence_subscriptions(state) do
     wanted =
       (for {_key, queue} <- state.queues,
            member <- queue.members,
-           domain = String.downcase(Kelix.Domains.nominal(Member.domain(member))),
+           domain =
+             String.downcase(
+               Kelix.Domains.nominal(
+                 if Member.external?(member), do: queue.domain, else: Member.domain(member)
+               )
+             ),
            do: domain)
       |> Enum.uniq()
       |> MapSet.new()
@@ -1146,6 +1398,38 @@ defmodule Kelix.Mod.Queue do
       end
     end)
   end
+
+  # Subscribe to the sip_servers pushes of every queue domain: a proxy created,
+  # changed or deleted re-computes the external members' `invalid` reasons and
+  # re-asserts their AOR attachments (acd-proxy-exterieur.md). The service is
+  # monitored and subscribed again after a :DOWN, as the facade documents; a
+  # fresh subscription re-syncs the domain at once, since the snapshot it
+  # answers replaces the pushes that were missed.
+  defp ensure_sip_servers_subscriptions(state) do
+    state = ensure_sip_servers_mon(state)
+
+    wanted = for {_key, queue} <- state.queues, into: MapSet.new(), do: queue.domain
+
+    Enum.reduce(MapSet.difference(wanted, state.sip_servers_domains), state, fn domain, st ->
+      case SipServers.subscribe_sip_servers(self(), domain) do
+        {:ok, _snapshot} ->
+          st = %{st | sip_servers_domains: MapSet.put(st.sip_servers_domains, domain)}
+          resync_external(st, domain)
+
+        {:error, _reason} ->
+          st
+      end
+    end)
+  end
+
+  defp ensure_sip_servers_mon(%{sip_servers_mon: nil} = state) do
+    case Process.whereis(SipServers) do
+      nil -> state
+      pid -> %{state | sip_servers_mon: Process.monitor(pid)}
+    end
+  end
+
+  defp ensure_sip_servers_mon(state), do: state
 
   # ── the live-view push (lot A7) ─────────────────────────────────────────────
 

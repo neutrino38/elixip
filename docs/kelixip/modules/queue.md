@@ -125,7 +125,8 @@ a waiting call or an agent's state. Reached from the control surface as
 | `show <d> <s>` | `GET /queues/:domain/:slug` | One queue: definition and members (404) — also `show <s>@<d>` |
 | `update <d> <s> …` | `PUT/PATCH /queues/:domain/:slug` | Change a queue; the fields not given are kept; also `update <s>@<d> …` |
 | `delete <d> <s>` | `DELETE /queues/:domain/:slug` | Delete a queue — also `delete <s>@<d>` |
-| `member add <d> <s> <aor> [autologin=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists); also `member add <s>@<d> <aor>` |
+| `member add <d> <s> <aor> [autologin=] [ext_proxy1=] [ext_proxy2=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists); also `member add <s>@<d> <aor>`. `ext_proxy1`/`ext_proxy2` declare an **external agent** (see below) |
+| `member update <d> <s> <aor> [autologin=] [ext_proxy1=] [ext_proxy2=]` | `PUT/PATCH /queues/:domain/:slug/members/:aor` | Change an agent's own fields (404 unknown member); the fields not given are kept, an empty `ext_proxy` clears it — the AOR and the autopause flag never change |
 | `member rm <d> <s> <aor>` | `DELETE /queues/:domain/:slug/members/:aor` | Remove an agent; also `member rm <s>@<d> <aor>` |
 
 The shell completion follows the same tokens: `kelictl queue show <TAB>` (and
@@ -157,6 +158,49 @@ queue (`subscribe-agent.exs`) — and `autopaused`, the queue's own pause flag.
 Login, presence, call occupancy and wrap-up are runtime state and never reach
 the state file.
 
+### External agents (behind a third-party proxy)
+
+A member declared with `ext_proxy1=<slug>` (and optionally `ext_proxy2=<slug>`,
+the fallback) is an **external agent**: it is not registered on this node but
+behind a `sip-proxy` server of the queue's domain, declared in the
+[sip_servers](sip_servers.md) module. The design is
+[docs/design/acd-proxy-exterieur.md](../../design/acd-proxy-exterieur.md).
+
+```
+Usager ----> trunk SIP ---> kelixip (ACD) -----> proxy SIP ---> agent
+```
+
+* The AOR's domain does not have to be served by this node — it must be
+  **covered by the proxy** (`ext_domain`, an `ext_domain_aliases`, or the host
+  of one of its URIs). A local member (no `ext_proxy1`) on an unserved domain
+  is still refused (`unknown_domain`).
+* The member is added whatever the proxy situation; its `invalid` reason is
+  computed at each sync and at each sip_servers change: no declared proxy
+  covers the AOR's domain → `invalid` (visible in `show` and in the pushed
+  rows). A proxy created afterwards makes the member valid by itself; a member
+  is never removed automatically. An `invalid` member is not offered calls.
+* The queue service attaches the member's AOR to its proxies
+  (`sip_servers aor.add`, idempotent) so the proxy probes it and the watchers
+  subscribe to it; the AOR is detached only when no member of any queue
+  references the couple (proxy, AOR) any more.
+* Presence, registration and occupancy are **read, not copied**: the proxy's
+  `Link` probes (OPTIONS) and the `watch-remote-aor.exs` watchers (SUBSCRIBE
+  presence + dialog) report to `Kelix.Mod.Presence` on the **queue's domain**,
+  and the agents table reads that panel. For an external member the probed
+  open/closed *is* its login. The dialog watcher's `on-the-phone` activity
+  reads as `:on_call`.
+* Calls go through the proxy: `SipServers.proxy_target/3` stamps the agent's
+  AOR on the proxy's first reachable URI — the INVITE's R-URI stays the AOR,
+  the destination is the proxy — with `ext_proxy2` as the fallback and
+  `aor: nil` on the leg (the occupancy comes from the proxy's dialog report,
+  not from a local leg).
+
+Only `ext_proxy1`/`ext_proxy2` reach the state file; `invalid` is runtime
+state, computed at read. `member update` edits those fields on an existing
+member — declaring an external agent after the fact, moving it to another
+proxy, or turning it back into a local one — and the sync that follows moves
+the AOR attachments and re-computes the `invalid` reason.
+
 ## Events
 
 `{:kelix_queues, …}` pushes to the subscribers of `subscribe_queues/2` (through
@@ -164,7 +208,11 @@ the state file.
 calls and the state of their agents, on every change. Each waiting call in a
 pushed row carries its `position`, its `wait` in seconds, its `caller` (the
 INVITE's From AOR, `nil` when the request carried no usable From) and its
-`offered` agent (the AOR being rung, `nil` while the call is parked).
+`offered` agent (the AOR being rung, `nil` while the call is parked). Each
+member row carries `aor`, `autopaused`, `autologin`, `ext_proxy1`,
+`ext_proxy2` and its live `state` — `:invalid` for an external member whose
+proxies do not cover its AOR's domain, `:on_call` for one whose activity is
+`on-the-phone`.
 
 ## Examples
 

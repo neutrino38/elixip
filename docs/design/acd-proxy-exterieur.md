@@ -1,7 +1,9 @@
 # ACD externe — agents derrière un proxy SIP tiers (`acd-proxy-exterieur.md`)
 
-**Status : plan détaillé, rien n'est encore construit. Cible : prochaine mineure
-(1.11), modules `queue` et `sip_servers` seulement — aucun changement du core.
+**Status : implémenté (lots E1 à E7) sur la branche `feat/acd-proxy-exterieur`.
+Cible : prochaine mineure (1.11), modules `queue` et `sip_servers` seulement —
+aucun changement du core. Voir § « Notes d'implémentation » en fin de document
+pour les points où l'implémentation tranche différemment de ce plan.**
 Compatible avec le plan ACD réparti ([acd-reparti.md](acd-reparti.md), cible 2.0) :
 voir § « Cohérence avec le plan ACD réparti ».**
 
@@ -418,7 +420,57 @@ sans modification (règle du dépôt : un lot se termine vert isolé).
    partent sans authentification (les `auth_ha1` n'existent que pour les trunks).
    Si le proxy externe challenge, v1 échoue en `closed` — prévoir un jour un
    mécanisme de credentials pour les `sip-proxy`.
-2. **Le push du panel presence porte-t-il `activity` jusqu'à `Agents`** : le
-   repli est `Presence.presentity(domain, user)` au refresh (E5 le prouvera).
+2. ~~Le push du panel presence porte-t-il `activity` jusqu'à `Agents`~~ —
+   **résolu** : la ligne du panel porte `activity` (rendu `on_the_phone`, la
+   forme `to_string` de l'atome) et la table `Agents` la garde sur la ligne.
 3. **Version cible** (1.11.0 ?) à confirmer avec `CLAUDE.md` « Changing the
    version ».
+
+## Notes d'implémentation (écarts tranchés par rapport à ce plan)
+
+L'implémentation (lots E1–E7, branche `feat/acd-proxy-exterieur`) tranche
+quatre points où le plan bute sur le code en place :
+
+1. **Sources des watchers distincts de celles des sondes.** Le plan donne la
+   source `:"sip_servers:<slug>"` à tous les reporters d'un proxy. Or
+   `Presence` garde **une entrée par (ressource, source)** et résout l'état par
+   « dernier report gagné » (`reported_doc`, `max_by seq`) — pas par composition
+   RFC 3863 entre sources. Un watcher partageant la source des sondes
+   écraserait leur entrée, et son withdraw (ou sa mort) les effacerait. Les
+   reporters ont donc chacun leur source : `:"sip_servers:<slug>"` (sondes
+   OPTIONS du `Link`), `:"sip_servers:<slug>:presence"` et
+   `:"sip_servers:<slug>:dialog"` (watchers). Conséquence admise : l'activité
+   `on-the-phone` peut être masquée par un report plus récent plus pauvre
+   (sémantique « dernier gagne » de `Presence`, inchangée — hors scope de ce
+   plan).
+2. **Validité = au moins un proxy couvrant.** Le plan invalide le membre si
+   l'un de ses proxies ne couvre pas le domaine de l'AOR. Or la règle
+   `no_conflict` de `sip_servers` refuse deux proxies d'un domaine partageant
+   un claim — deux proxies ne peuvent donc pas couvrir le même domaine d'AOR,
+   et le membre serait invalide dès qu'un repli est déclaré. Le membre est
+   valide dès qu'**au moins un** de ses proxies déclare un `sip-proxy` du
+   domaine dont les claims couvrent le domaine de l'AOR ; les autres sont
+   essayés au moment de l'appel (`external_target` saute un proxy qui ne
+   couvre pas). C'est aussi ce que la preuve E6 du plan exige (« proxy
+   supprimé entre deux tentatives → repli `ext_proxy2` » : le membre doit
+   rester appelable). Conséquence : la suppression d'un proxy n'invalide que
+   les membres dont c'était le dernier proxy couvrant.
+3. **Un membre `invalid` n'est pas offert aux appels** (`available_agents`
+   saute les lignes `invalid`), le fold le rendant de toute façon en tête.
+4. **Le login d'un membre externe suit la sonde** : le open/closed du OPTIONS
+   *est* son enregistrement, donc `logged_in` suit `present` sur sa ligne —
+   sans cela `peer_check` répondrait `:empty` à une file ne contenant que des
+   agents externes joignables.
+5. **Édition d'un membre : `member update`** (ajouté pour kelescope, qui édite
+   un agent sans le retirer puis le ré-ajouter). La commande ne touche que les
+   champs propres du membre — `autologin`, `ext_proxy1`, `ext_proxy2` —, les
+   clés absentes sont gardées et un `ext_proxy` vide efface le champ ; l'AOR et
+   le drapeau `autopaused` ne changent jamais. Le `sync` qui suit la commande
+   déplace les attachements AOR vers les proxies nouvellement déclarés et
+   recalcule la raison `invalid` — déclarer un agent externe après coup, le
+   déplacer vers un autre proxy ou le redevenir local se fait donc en une
+   commande atomique.
+
+Preuves : `apps/kelix_modules/test/queue_external_agents_test.exs` (E1–E6,
+et le describe « member update ») ; les suites existantes `queue_*` et
+`sip_servers_*` passent sans modification.
