@@ -51,8 +51,12 @@ defmodule Kelix.Mod.Queue.Server do
   #   answered       MapSet of aors that answered a queue call (wrap-up starts
   #                  when their last dialog terminates; the deadline itself is
   #                  the agents table's, posed through Agents.set_wrapup/2)
+  #   answered_calls  %{call => %{agent, connected_at}} of the answered calls
+  #                  whose caller process is still alive — the call ends with
+  #                  that process, and the estimate / ranking are fed there
   #   call_durations  the last @duration_window served calls' lengths, in ms —
-  #                  the estimate of the announcements (lot A10)
+  #                  the estimate of the announcements (lot A10), fed at the
+  #                  END of the call, where the length is known
   defstruct key: nil,
             definition: nil,
             poll_ms: 1000,
@@ -61,6 +65,7 @@ defmodule Kelix.Mod.Queue.Server do
             policy_ctx: nil,
             last_call_ended: %{},
             answered: MapSet.new(),
+            answered_calls: %{},
             call_durations: []
 
   def start_link(opts) when is_list(opts) do
@@ -312,14 +317,16 @@ defmodule Kelix.Mod.Queue.Server do
     {:noreply, sweep_wrapup(state, now_ms())}
   end
 
-  # the calling process died: its place and its reservation go with it
+  # the calling process died: its place and its reservation go with it — and
+  # the call ENDS here: an answered call feeds the served-call estimate and
+  # the longest_idle ranking with its talk time (see do_attempt_ended/3)
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
     case Map.pop(state.mons, ref) do
       {nil, _} ->
         {:noreply, state}
 
       {call, mons} ->
-        new_state = drop_call(%{state | mons: mons}, call)
+        new_state = drop_caller(%{state | mons: mons}, call)
         {:noreply, maybe_notify(state.waiting, new_state)}
     end
   end
@@ -596,24 +603,19 @@ defmodule Kelix.Mod.Queue.Server do
 
   defp do_attempt_ended(state, call, {:answered, _uri}) do
     case Map.get(state.waiting, call) do
-      %{offered: aor, offered_at: offered_at} when is_binary(aor) ->
+      %{offered: aor} when is_binary(aor) ->
         :ok = Agents.release(aor, {state.key, call})
 
         state = drop_call(state, call)
 
-        # Lot A10: the served call's length feeds the announcements' estimate.
-        durations =
-          case offered_at do
-            nil -> state.call_durations
-            at -> [now_ms() - at | state.call_durations] |> Enum.take(@duration_window)
-          end
+        # The answered call is remembered until its caller process dies — the
+        # call ends there. The served-call estimate (lot A10) and the
+        # longest_idle ranking are fed at the END, where the length is known,
+        # not here, where only the ring time would be.
+        answered_calls =
+          Map.put(state.answered_calls, call, %{agent: aor, connected_at: now_ms()})
 
-        %{
-          state
-          | call_durations: durations,
-            last_call_ended: Map.put(state.last_call_ended, aor, now_ms()),
-            answered: MapSet.put(state.answered, aor)
-        }
+        %{state | answered_calls: answered_calls, answered: MapSet.put(state.answered, aor)}
 
       _ ->
         drop_call(state, call)
@@ -668,6 +670,27 @@ defmodule Kelix.Mod.Queue.Server do
 
       _ ->
         %{state | waiting: Map.delete(state.waiting, call)}
+    end
+  end
+
+  # The calling process died: the call ENDS here. An answered call feeds the
+  # served-call estimate (lot A10) and the longest_idle ranking with its TALK
+  # time — at the end, where the length is known, not at the answer, where
+  # only the ring time would be. A call still waiting just leaves, as before.
+  defp drop_caller(state, call) do
+    case Map.pop(state.answered_calls, call) do
+      {nil, _answered_calls} ->
+        drop_call(state, call)
+
+      {answered, answered_calls} ->
+        now = now_ms()
+        talk_s = div(now - answered.connected_at, 1000)
+        durations = [talk_s * 1000 | state.call_durations] |> Enum.take(@duration_window)
+
+        %{state
+          | answered_calls: answered_calls,
+            call_durations: durations,
+            last_call_ended: Map.put(state.last_call_ended, answered.agent, now)}
     end
   end
 
