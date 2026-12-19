@@ -139,6 +139,21 @@ defmodule Kelix.Mod.Queue.Member do
       m -> m
     end)
   end
+
+  @doc """
+  Apply the editable fields of `fields` to an existing member — what
+  `queue member update` changes: `autologin`, `ext_proxy1`, `ext_proxy2`. A key
+  absent keeps the current value, an empty `ext_proxy` clears it (the same
+  reading as `parse/2`). The AOR and the `autopaused` flag never change.
+  """
+  @spec update(t(), map()) :: {:ok, t()} | {:error, String.t()}
+  def update(%__MODULE__{} = member, fields) when is_map(fields) do
+    with {:ok, member} <- parse_autologin(member, fields),
+         {:ok, member} <- parse_proxy(member, fields, "ext_proxy1"),
+         {:ok, member} <- parse_proxy(member, fields, "ext_proxy2") do
+      {:ok, member}
+    end
+  end
 end
 
 defmodule Kelix.Mod.Queue.Definition do

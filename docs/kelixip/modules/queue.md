@@ -126,6 +126,7 @@ a waiting call or an agent's state. Reached from the control surface as
 | `update <d> <s> …` | `PUT/PATCH /queues/:domain/:slug` | Change a queue; the fields not given are kept; also `update <s>@<d> …` |
 | `delete <d> <s>` | `DELETE /queues/:domain/:slug` | Delete a queue — also `delete <s>@<d>` |
 | `member add <d> <s> <aor> [autologin=] [ext_proxy1=] [ext_proxy2=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists); also `member add <s>@<d> <aor>`. `ext_proxy1`/`ext_proxy2` declare an **external agent** (see below) |
+| `member update <d> <s> <aor> [autologin=] [ext_proxy1=] [ext_proxy2=]` | `PUT/PATCH /queues/:domain/:slug/members/:aor` | Change an agent's own fields (404 unknown member); the fields not given are kept, an empty `ext_proxy` clears it — the AOR and the autopause flag never change |
 | `member rm <d> <s> <aor>` | `DELETE /queues/:domain/:slug/members/:aor` | Remove an agent; also `member rm <s>@<d> <aor>` |
 
 The shell completion follows the same tokens: `kelictl queue show <TAB>` (and
@@ -195,7 +196,10 @@ Usager ----> trunk SIP ---> kelixip (ACD) -----> proxy SIP ---> agent
   not from a local leg).
 
 Only `ext_proxy1`/`ext_proxy2` reach the state file; `invalid` is runtime
-state, computed at read.
+state, computed at read. `member update` edits those fields on an existing
+member — declaring an external agent after the fact, moving it to another
+proxy, or turning it back into a local one — and the sync that follows moves
+the AOR attachments and re-computes the `invalid` reason.
 
 ## Events
 

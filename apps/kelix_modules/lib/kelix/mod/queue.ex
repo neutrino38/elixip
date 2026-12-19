@@ -275,6 +275,35 @@ defmodule Kelix.Mod.Queue do
         help: "Add a member (agent) to a queue"
       },
       %{
+        name: "member update",
+        rest: {[:put, :patch], @queue_path <> "/members/:aor"},
+        errors: %{not_found: 404},
+        rw: :w,
+        args:
+          key_args ++
+            [
+              @member_aor_arg,
+              %{
+                name: "autologin",
+                required: false,
+                help: "true: a REGISTER logs the agent in; false: login by SUBSCRIBE (absent: kept)"
+              },
+              %{
+                name: "ext_proxy1",
+                required: false,
+                help:
+                  "slug of a sip-proxy server of the queue's domain: an external agent " <>
+                    "reached through that proxy (absent: kept, empty: cleared)"
+              },
+              %{
+                name: "ext_proxy2",
+                required: false,
+                help: "fallback proxy slug (absent: kept, empty: cleared)"
+              }
+            ],
+        help: "Change a member's own fields (autologin, ext_proxy1, ext_proxy2); the fields not given are kept"
+      },
+      %{
         name: "member rm",
         rest: {:delete, @queue_path <> "/members/:aor"},
         errors: %{not_found: 404},
@@ -325,8 +354,8 @@ defmodule Kelix.Mod.Queue do
 
   @doc """
   The members of the queue `slug` of `domain` as `user@domain` AORs, sorted —
-  the vocabulary the `aor` argument of `queue member add|rm|unpause` completes
-  to once the queue is bound on the line (`values: {:member_aors, ["slug",
+  the vocabulary the `aor` argument of `queue member add|rm|unpause|update`
+  completes to once the queue is bound on the line (`values: {:member_aors, ["slug",
   "domain"]}`). Without a queue there is no member to offer: `[]`.
   """
   @spec member_aors(String.t() | nil, String.t() | nil) :: [String.t()]
@@ -1009,6 +1038,28 @@ defmodule Kelix.Mod.Queue do
     end
   end
 
+  # Edit a member's own fields — autologin, ext_proxy1, ext_proxy2 — the AOR
+  # and the autopause flag never change, and the fields not given are kept. The
+  # sync that follows re-computes the `invalid` reasons and moves the AOR
+  # attachments to the proxies the member now declares
+  # (acd-proxy-exterieur.md).
+  defp control("member update", args, state) do
+    with {:ok, queue} <- fetch(state, args),
+         {:ok, %Member{aor: aor}} <- Member.parse(args["aor"]),
+         {:ok, old} <- fetch_member(queue, aor),
+         {:ok, member} <- Member.update(old, args) do
+      members = Enum.map(queue.members, fn m -> if m.aor == aor, do: member, else: m end)
+      queue = %Definition{queue | members: members}
+
+      Logger.info(
+        module: __MODULE__,
+        message: "member #{member.aor} updated in #{name(queue)}"
+      )
+
+      {:ok, Definition.public(queue), put(state, queue)}
+    end
+  end
+
   defp control("member rm", args, state) do
     with {:ok, queue} <- fetch(state, args),
          {:ok, member} <- Member.parse(args["aor"]) do
@@ -1075,6 +1126,13 @@ defmodule Kelix.Mod.Queue do
 
   defp member_absent(queue, member) do
     if Enum.any?(queue.members, &(&1.aor == member.aor)), do: {:error, :exists}, else: :ok
+  end
+
+  defp fetch_member(queue, aor) do
+    case Enum.find(queue.members, &(&1.aor == aor)) do
+      nil -> {:error, :not_found}
+      member -> {:ok, member}
+    end
   end
 
   # A local member lives on a domain this node serves. An external one sits

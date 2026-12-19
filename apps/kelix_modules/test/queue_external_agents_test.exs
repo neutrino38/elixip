@@ -431,6 +431,161 @@ defmodule Kelix.Mod.QueueExternalAgentsTest do
     end
   end
 
+  # ── member update — editing an agent's own fields ───────────────────────────
+
+  describe "member update" do
+    test "the fields not given are kept, an empty ext_proxy clears it" do
+      create_queue("support")
+      proxy!("pbx1")
+      create_proxy("pbx1")
+      proxy!("pbx2")
+      create_proxy("pbx2", %{"ext_domain" => "other.net"})
+
+      add_member(@support, "alice@#{@partner}", %{
+        "autologin" => "true",
+        "ext_proxy1" => "pbx1",
+        "ext_proxy2" => "pbx2"
+      })
+
+      # absent keys keep the current values
+      assert {:ok, _} =
+               Queue.handle_control("member update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "support",
+                 "aor" => "alice@#{@partner}",
+                 "autologin" => "false"
+               })
+
+      assert [%{autologin: false, ext_proxy1: "pbx1", ext_proxy2: "pbx2"}] =
+               show("support").members
+
+      # an empty ext_proxy2 clears it
+      assert {:ok, _} =
+               Queue.handle_control("member update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "support",
+                 "aor" => "alice@#{@partner}",
+                 "ext_proxy2" => ""
+               })
+
+      assert [%{ext_proxy1: "pbx1", ext_proxy2: nil}] = show("support").members
+
+      # and the state file carries the change
+      path = :sys.get_state(Queue).file
+      assert File.read!(path) =~ ~r/"ext_proxy2":\s*null/
+    end
+
+    test "changing the proxy moves the AOR attachment and re-computes invalid" do
+      create_queue("support")
+      proxy!("pbx1")
+      create_proxy("pbx1")
+      proxy!("pbx2")
+      # pbx2 claims another remote domain: it cannot cover partner.net
+      create_proxy("pbx2", %{"ext_domain" => "other.net"})
+
+      add_member(@support, "alice@#{@partner}", %{"ext_proxy1" => "pbx1"})
+      assert until!(fn -> Map.has_key?(aor_list("pbx1"), "alice@#{@partner}") end)
+      assert until!(fn -> Agents.state("alice@#{@partner}") != :invalid end)
+
+      assert {:ok, _} =
+               Queue.handle_control("member update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "support",
+                 "aor" => "alice@#{@partner}",
+                 "ext_proxy1" => "pbx2"
+               })
+
+      # the AOR moves to the new proxy, and the member is invalid there
+      assert until!(fn -> aor_list("pbx1") == %{} end)
+      assert until!(fn -> Map.has_key?(aor_list("pbx2"), "alice@#{@partner}") end)
+      assert until!(fn -> Agents.state("alice@#{@partner}") == :invalid end)
+
+      # back to pbx1: valid again, and the AOR follows
+      assert {:ok, _} =
+               Queue.handle_control("member update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "support",
+                 "aor" => "alice@#{@partner}",
+                 "ext_proxy1" => "pbx1"
+               })
+
+      assert until!(fn -> aor_list("pbx2") == %{} end)
+      assert until!(fn -> Map.has_key?(aor_list("pbx1"), "alice@#{@partner}") end)
+      assert until!(fn -> Agents.state("alice@#{@partner}") != :invalid end)
+    end
+
+    test "a local member becomes external, and external again local" do
+      create_queue("support")
+      proxy!("pbx1")
+      create_proxy("pbx1")
+      add_member(@support, "bob@#{@domain}")
+
+      assert {:ok, _} =
+               Queue.handle_control("member update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "support",
+                 "aor" => "bob@#{@domain}",
+                 "ext_proxy1" => "pbx1"
+               })
+
+      assert [%{aor: "bob@#{@domain}", ext_proxy1: "pbx1"}] = show("support").members
+      assert until!(fn -> Map.has_key?(aor_list("pbx1"), "bob@#{@domain}") end)
+
+      assert {:ok, _} =
+               Queue.handle_control("member update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "support",
+                 "aor" => "bob@#{@domain}",
+                 "ext_proxy1" => ""
+               })
+
+      assert [%{aor: "bob@#{@domain}", ext_proxy1: nil}] = show("support").members
+      assert until!(fn -> aor_list("pbx1") == %{} end)
+    end
+
+    test "an unknown member is not_found, a bad slug is refused" do
+      create_queue("support")
+      add_member(@support, "alice@#{@partner}", %{"ext_proxy1" => "pbx1"})
+
+      assert {:error, :not_found} =
+               Queue.handle_control("member update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "support",
+                 "aor" => "bob@#{@partner}",
+                 "ext_proxy1" => "pbx2"
+               })
+
+      assert {:error, message} =
+               Queue.handle_control("member update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "support",
+                 "aor" => "alice@#{@partner}",
+                 "ext_proxy1" => "Bad Slug!"
+               })
+
+      assert message =~ "ext_proxy1"
+      # the refused update changed nothing
+      assert [%{ext_proxy1: "pbx1"}] = show("support").members
+    end
+
+    test "Member.update keeps the AOR and the autopause flag" do
+      member = %Kelix.Mod.Queue.Member{
+        aor: "alice@#{@partner}",
+        autopaused: true,
+        autologin: true,
+        ext_proxy1: "pbx1"
+      }
+
+      assert {:ok, updated} =
+               Kelix.Mod.Queue.Member.update(member, %{
+                 "autologin" => "false",
+                 "ext_proxy1" => "pbx2"
+               })
+
+      assert updated == %{member | autologin: false, ext_proxy1: "pbx2"}
+    end
+  end
+
   # ── E3 — the watchers ────────────────────────────────────────────────────────
 
   describe "the remote watchers (E3)" do

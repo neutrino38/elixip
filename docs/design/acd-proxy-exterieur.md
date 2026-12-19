@@ -461,6 +461,16 @@ quatre points où le plan bute sur le code en place :
    *est* son enregistrement, donc `logged_in` suit `present` sur sa ligne —
    sans cela `peer_check` répondrait `:empty` à une file ne contenant que des
    agents externes joignables.
+5. **Édition d'un membre : `member update`** (ajouté pour kelescope, qui édite
+   un agent sans le retirer puis le ré-ajouter). La commande ne touche que les
+   champs propres du membre — `autologin`, `ext_proxy1`, `ext_proxy2` —, les
+   clés absentes sont gardées et un `ext_proxy` vide efface le champ ; l'AOR et
+   le drapeau `autopaused` ne changent jamais. Le `sync` qui suit la commande
+   déplace les attachements AOR vers les proxies nouvellement déclarés et
+   recalcule la raison `invalid` — déclarer un agent externe après coup, le
+   déplacer vers un autre proxy ou le redevenir local se fait donc en une
+   commande atomique.
 
-Preuves : `apps/kelix_modules/test/queue_external_agents_test.exs` (E1–E6) ;
-les suites existantes `queue_*` et `sip_servers_*` passent sans modification.
+Preuves : `apps/kelix_modules/test/queue_external_agents_test.exs` (E1–E6,
+et le describe « member update ») ; les suites existantes `queue_*` et
+`sip_servers_*` passent sans modification.
