@@ -1,3 +1,21 @@
+kelixip (1.10.2-2) stable; urgency=medium
+
+  * b2bua: a target that takes the call is reported {:answered, uri} to the
+    provider (the queue) and the hunt closes on the answer. The framework
+    only ever reported :abandoned, {:no_answer, uri} and
+    {:rejected, uri, code}, so a queue never learned live that a call was
+    answered — no wrap-up, no served-call estimate — and the teardown of an
+    answered call reported :abandoned, which is what a caller who gave up
+    looks like.
+  * queue: an external member on the phone is not offered a second call.
+    Companion to the above: the answer releases the reservation, and an
+    external member's dialogs are always empty — its occupancy is the
+    on-the-phone activity its proxy reports — so without the check an
+    external agent on the phone would be offered a second call while on
+    the first.
+
+ -- Emmanuel BUU <emmanuel.buu@ives.fr>  Sat, 19 Dec 2026 12:05:00 +0100
+
 kelixip (1.10.2-1) stable; urgency=medium
 
   * auth_db, DB: a failing SQL statement now logs its reason and the
