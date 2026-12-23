@@ -113,7 +113,7 @@ defmodule Kelix.Mod.Queue.DistributionTest do
       )
   end
 
-  defp add_member(key, user) do
+  defp add_member(key, user, fields \\ %{}) do
     {_domain, slug} = key
 
     {:ok, _} =
@@ -121,7 +121,8 @@ defmodule Kelix.Mod.Queue.DistributionTest do
         "domain" => @acd_domain,
         "slug" => slug,
         "aor" => aor(user)
-      })
+      }
+      |> Map.merge(fields))
 
     # the service handed the member to the agents table
     assert until!(fn -> Agents.member(aor(user)) != nil end)
@@ -209,6 +210,29 @@ defmodule Kelix.Mod.Queue.DistributionTest do
 
     # every agent is reserved now: a fourth caller waits
     assert {:wait, _} = next(@support, make_ref())
+  end
+
+  test "the member's webrtc flag is stamped on the attempt's leg opts" do
+    create("support", %{"strategy" => "round_robin"})
+    add_member(@support, "bob")
+    add_member(@support, "carol", %{"webrtc" => "false"})
+    agent("bob")
+    agent("carol")
+
+    call = make_ref()
+
+    # bob, declared without the flag, is presumed to do WebRTC
+    assert {:ok, [_uri], o1} = next(@support, call)
+    assert offered_aor(o1) == "bob"
+    assert o1[:webrtc] == true
+
+    assert :ok = ended(@support, call, {:no_answer, handset("bob")})
+
+    # carol declared webrtc: false: the attempt carries it, so the framework
+    # offers her plain SIP/RTP straight away when the call relays media
+    assert {:ok, [_uri], o2} = next(@support, call)
+    assert offered_aor(o2) == "carol"
+    assert o2[:webrtc] == false
   end
 
   test "an agent who does not answer is skipped for that call and gets the next call" do

@@ -525,17 +525,34 @@ defmodule Kelix.Mod.Queue.Server do
   # double count, the occupancy is read from the proxy's dialog report. When
   # neither proxy answers, the agent is skipped for this call, as a local one
   # without a live binding.
+  #
+  # The member's `webrtc` flag is stamped on the attempt either way: it is data
+  # about the member, which the framework reads to clamp the offer ladder for
+  # THIS target only (§7.5, `SIP.B2bua.Profile.attempt_ladder/2`) — a member
+  # with `webrtc: false` is offered plain SIP/RTP straight away when the call
+  # relays media through a media server, instead of being offered WebRTC first
+  # and falling back on a 488. Stamping it unconditionally is safe: it is
+  # inert when no offer is generated (a signalling relay), and each target is
+  # clamped by its own flag against the peer's base profile.
   defp target_for(state, aor) do
     case Enum.find(state.definition.members, &(&1.aor == aor)) do
       %Member{} = member ->
-        if Member.external?(member),
-          do: external_target(state, member),
-          else: local_target(state, aor)
+        result =
+          if Member.external?(member),
+            do: external_target(state, member),
+            else: local_target(state, aor)
+
+        stamp_capability(result, member)
 
       nil ->
         local_target(state, aor)
     end
   end
+
+  defp stamp_capability({:ok, rung, leg_opts}, %Member{} = member),
+    do: {:ok, rung, leg_opts ++ [webrtc: member.webrtc]}
+
+  defp stamp_capability(other, _member), do: other
 
   defp local_target(state, aor) do
     case Kelix.Mod.Registrar.targets_aor(aor) do
@@ -862,10 +879,10 @@ defmodule Kelix.Mod.Queue.Server do
   @doc """
   The members as the live view reads them (lot A7): the flags of the state
   file — including the `ext_proxy1` / `ext_proxy2` slugs of an external agent
-  (acd-proxy-exterieur.md) — and each member's live `state`, which an invalid
-  external member renders as `:invalid` before the autopause override (lot A9).
-  The service answers the same rows when a queue's server is down (`base_row`),
-  so a pushed row never changes shape.
+  (acd-proxy-exterieur.md) and the `webrtc` capability flag — and each member's
+  live `state`, which an invalid external member renders as `:invalid` before
+  the autopause override (lot A9). The service answers the same rows when a
+  queue's server is down (`base_row`), so a pushed row never changes shape.
   """
   @spec member_rows([Kelix.Mod.Queue.Member.t()]) :: [map()]
   def member_rows(members) do
@@ -878,6 +895,7 @@ defmodule Kelix.Mod.Queue.Server do
         autologin: m.autologin,
         ext_proxy1: m.ext_proxy1,
         ext_proxy2: m.ext_proxy2,
+        webrtc: m.webrtc,
         state: if(folded == :invalid, do: :invalid, else: if(m.autopaused, do: :paused, else: folded))
       }
     end

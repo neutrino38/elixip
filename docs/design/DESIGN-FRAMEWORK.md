@@ -335,6 +335,20 @@ carrying the descent across targets would offer a browser plain AVP because a
 desk phone refused WebRTC before it, making a reachable contact unreachable for
 being second in the list.
 
+A provider target may carry one more word about itself: the `webrtc:` attempt
+option of `next_target/3` (`SIP.B2bua.TargetProvider`). A target known never to
+do WebRTC (`webrtc: false`) is offered the **bottom rung straight away** — the
+`_if_supported` ladder collapses to its last rung for that attempt only
+(`SIP.B2bua.Profile.attempt_ladder/2`), without spending a refused offer to
+discover what the provider already knows. The clamp is per attempt and never
+rewrites the peer: the base profile stays on it, and the next target is clamped
+by its own flag against it. A `_required` profile is one rung and stays one rung
+— an explicit scenario choice outranks the target's flag — and with no profile
+at all no offer is generated, so the flag has nothing to act on. The first
+target of a provider hunt is clamped too: the offer `setup_media` built before
+the provider was asked is rebuilt at the attempt's own top before the leg
+exists, the same work `restart_ladder` does for every later target.
+
 ### 5.9 Lifecycle
 
 Teardown is automatic and ordered: the scenario's `finalize` releases the B2BUA

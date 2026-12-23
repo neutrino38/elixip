@@ -2,16 +2,28 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
   @moduledoc """
   The FSM behind `Kelix.Mod.Queue.SBB.queue/1`: the states of `acd.exs` from the
   forward to the agent's answer, once — `initial_state` (the queue lookup and
-  the forward), `hunting` (the hunt the queue drives), `cancelling` and
-  `wait_ack`. The reference script's `connected` state stays with the script:
-  what the call is once an agent took it is the call flow's business, not the
-  queue's.
+  the media plane), `forwarding` (the forward itself), `hunting` (the hunt the
+  queue drives), `cancelling` and `wait_ack`. The reference script's `connected`
+  state stays with the script: what the call is once an agent took it is the
+  call flow's business, not the queue's.
 
   The queue is the Request-URI's user part on the served (ACD) domain, unless
   `:slug` says otherwise. The outcomes that end the call are answered here —
   404 unknown queue, 480 nobody logged in and `join_empty` false or `max_wait`
-  over, 503 module down, 500 forward failed — so a script never has to remember
-  them; what is returned is the verdict for the script to log or bill.
+  over, 503 module down or no media plane, 500 forward failed — so a script
+  never has to remember them; what is returned is the verdict for the script to
+  log or bill.
+
+  ## Media relay (the `:media` and `:profile` options)
+
+  With `media: {:mediaserver, …}` the call relays its media through a media
+  server, both legs terminating there. The block connects the plane itself when
+  the host has not (and then owns it until the call comes up — see `cleanup/1`);
+  a host that connected one keeps it. With `profile: :webrtc_if_supported` on
+  top, every attempt walks the offer ladder of `webrtc-gw.exs` — WebRTC presumed
+  on the agent, a 488 walking down to plain SIP — and each attempt is clamped by
+  the rung member's own `webrtc` flag: a member declared `webrtc: false` is
+  offered plain SIP/RTP straight away (`SIP.B2bua.Profile.attempt_ladder/2`).
 
   ## What it returns (namespace `:queue`)
 
@@ -23,22 +35,24 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
       the caller got a 404;
     * `{:queue, :empty, %{slug: slug}}` — the queue exists but nobody is logged
       in and `join_empty` is false; the caller got a 480;
-    * `{:queue, :unavailable, %{reason: reason}}` — the queue module is down;
-      the caller got a 503;
+    * `{:queue, :unavailable, %{reason: reason}}` — the queue module is down,
+      or the media plane this call relays through could not be connected; the
+      caller got a 503;
     * `{:queue, :cancelled, %{code: code}}` — the caller cancelled while
       waiting; the target being rung was told (when there was one);
     * `{:queue, :caller_hung_up, %{}}` — the caller sent BYE while waiting;
     * `{:queue, :caller_gone, %{reason: reason}}` — the caller's dialog ended
       while waiting;
     * `{:queue, :failed, %{reason: reason, cause: cause}}` — the forward could
-      not be placed; the caller got a 500.
+      not be placed; the caller got a 503 (no media plane), a 488 (the offer
+      could not be terminated) or a 500.
   """
 
   use SIP.SBB
 
   @sbb_namespace :queue
 
-  @sbb_args [:slug, :media]
+  @sbb_args [:slug, :media, :profile]
 
   @sbb_returns [
     connected: "an agent answered 200 and the caller's ACK crossed — %{}",
@@ -47,11 +61,17 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
         "the caller got a 480 — %{}",
     unknown_queue: "no queue of that slug on this domain; the caller got a 404 — %{slug}",
     empty: "the queue exists but nobody is logged in and join_empty is false; 480 sent — %{slug}",
-    unavailable: "the queue module did not answer; the caller got a 503 — %{reason}",
+    unavailable:
+      "the queue module did not answer, or the media plane this call relays through " <>
+        "could not be connected; the caller got a 503 — %{reason}",
     cancelled: "the caller cancelled while waiting — %{code}, the final the attempt ended on",
     caller_hung_up: "the caller sent BYE while waiting — %{}",
     caller_gone: "the caller's dialog ended while waiting — %{reason}",
-    failed: "the forward could not be placed; the caller got a 500 — %{reason, cause}"
+    failed:
+      "the forward could not be placed — %{reason, cause}: `:forward_failed`, " <>
+        "`:media_unavailable` (no media plane, the caller got a 503), `:media_setup` " <>
+        "(the caller's offer could not be terminated, 488), `:profile_needs_media_server` " <>
+        "or `:unknown_offer_profile` (the `:profile` option is unusable, 500)"
   ]
 
   # A backstop, not the protocol timer: the queue's own poll and ring timeout are
@@ -63,35 +83,115 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
   # `ring_timeout` on the queue — this is only the backstop).
   @default_ring_timeout 20_000
 
-  # The queue lookup and the forward. No on_events: it decides and moves on.
+  # The queue lookup, and the media plane when this call relays media. No
+  # on_events: it decides and moves on.
   state initial_state do
     req = last_uas_req()
     slug = sbb_data_get(:slug) || queue_slug(req)
+    media = sbb_data_get(:media) || false
+    profile = sbb_data_get(:profile)
 
-    case Kelix.Mod.Queue.peer(sip_ctx, slug) do
-      {:ok, peer} ->
-        media = sbb_data_get(:media) || false
-        b2bua_forward(req, peer, media)
+    # An offer profile means GENERATING an offer, which only a media server
+    # does (§7.5): refused here, where the option was written, rather than
+    # failing later inside the framework.
+    cond do
+      profile != nil and media == false ->
+        b2bua_reply(req, 500, "Server Internal Error")
 
-        if ctx_get(:lasterr) == :ok do
-          goto(hunting, "queued on #{slug}")
-        else
-          b2bua_reply(req, 500, "Server Internal Error")
-          sbb_return({:queue, :failed, %{reason: :forward_failed, cause: ctx_get(:lasterr)}})
+        sbb_return(
+          {:queue, :failed, %{reason: :profile_needs_media_server, cause: profile}}
+        )
+
+      profile != nil and not SIP.B2bua.Profile.valid?(profile) ->
+        b2bua_reply(req, 500, "Server Internal Error")
+        sbb_return({:queue, :failed, %{reason: :unknown_offer_profile, cause: profile}})
+
+      true ->
+        case Kelix.Mod.Queue.peer(sip_ctx, slug, profile: profile) do
+          {:ok, peer} ->
+            appdata_set(:queue_peer, peer)
+            appdata_set(:queue_slug, slug)
+            appdata_set(:queue_media, media)
+
+            # The media plane, when this call relays media: connected here when
+            # the host has not connected one already (the acd-media.exs
+            # pattern), so the option alone is enough — and a host that picked
+            # a server explicitly keeps it. Both ways out leave from INSIDE
+            # their branch: a context rebound in an `if` does not survive it,
+            # and `goto` carries the context it is written with. When the block
+            # connected, it OWNS the plane and releases it on every exit that
+            # does not hand a live call over (cleanup/1 below).
+            if match?({:mediaserver, _}, media) and not is_pid(sip_ctx.mediaserverpid) do
+              media_connect()
+
+              case ctx_get(:lasterr) do
+                # No media server to relay through: ours, not the caller's
+                # offer — a 503 lets an upstream proxy try another route,
+                # where a 488 would blame an offer that was fine
+                # (webrtc-gw.exs reads it the same way).
+                {:error, :no_media_server} ->
+                  b2bua_reply(req, 503, "Service Unavailable")
+                  sbb_return({:queue, :unavailable, %{reason: :no_media_server}})
+
+                _ ->
+                  appdata_set(:queue_media_owner, true)
+                  goto(forwarding, "queued on #{slug}, media plane connected")
+              end
+            else
+              goto(forwarding, "queued on #{slug}")
+            end
+
+          {:error, :unknown_queue} ->
+            b2bua_reply(req, 404, "Not Found")
+            sbb_return({:queue, :unknown_queue, %{slug: slug}})
+
+          # declared, but nobody logged in and join_empty is false
+          {:error, :empty} ->
+            b2bua_reply(req, 480, "Temporarily Unavailable")
+            sbb_return({:queue, :empty, %{slug: slug}})
+
+          {:error, reason} ->
+            b2bua_reply(req, 503, "Service Unavailable")
+            sbb_return({:queue, :unavailable, %{reason: reason}})
         end
+    end
+  end
 
-      {:error, :unknown_queue} ->
-        b2bua_reply(req, 404, "Not Found")
-        sbb_return({:queue, :unknown_queue, %{slug: slug}})
+  # The forward itself, once the peer and the media plane are settled. A state
+  # of its own because the connect above is conditional: both ways out of
+  # initial_state `goto` here from inside their branch, carrying the context
+  # they built.
+  state forwarding do
+    req = last_uas_req()
+    peer = appdata_get(:queue_peer)
+    media = appdata_get(:queue_media)
+    slug = appdata_get(:queue_slug)
 
-      # declared, but nobody logged in and join_empty is false
-      {:error, :empty} ->
-        b2bua_reply(req, 480, "Temporarily Unavailable")
-        sbb_return({:queue, :empty, %{slug: slug}})
+    b2bua_forward(req, peer, media)
 
-      {:error, reason} ->
+    cond do
+      ctx_get(:lasterr) == :ok ->
+        goto(hunting, "forwarded on #{slug}")
+
+      # The media plane went away between the connection and the offer: ours,
+      # so a 503.
+      b2bua_media_unavailable?() ->
         b2bua_reply(req, 503, "Service Unavailable")
-        sbb_return({:queue, :unavailable, %{reason: reason}})
+
+        sbb_return(
+          {:queue, :failed, %{reason: :media_unavailable, cause: ctx_get(:lasterr)}}
+        )
+
+      # The offer could not be terminated (no common codec, a WebRTC offer we
+      # were told not to take): a statement about what the caller asked for,
+      # so a 488 — not a 500, which would blame us.
+      media != false ->
+        b2bua_reply(req, 488, "Not Acceptable Here")
+        sbb_return({:queue, :failed, %{reason: :media_setup, cause: ctx_get(:lasterr)}})
+
+      true ->
+        b2bua_reply(req, 500, "Server Internal Error")
+        sbb_return({:queue, :failed, %{reason: :forward_failed, cause: ctx_get(:lasterr)}})
     end
   end
 
@@ -117,6 +217,13 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
 
       {:outbound, {:serial_not_reachable, uri, code, _at}} ->
         stay("#{uri} did not take it (#{inspect(code)})")
+
+      # The offer ladder walking down on the agent being rung (§7.5): the
+      # framework re-offers the SAME target one profile down after a 488 —
+      # WebRTC presumed, plain SIP fallen back to. Progress, not an outcome:
+      # the hunt goes on, and the caller hears none of it.
+      {:outbound, {:profile_fallback, uri, profile, _at}} ->
+        stay("#{uri} refused the offer, re-offered #{inspect(profile)}")
 
       # max_wait over, or no member logged in and join_empty false: the queue
       # is done with this call. `b2bua_reply_on(:caller, …)` because this
@@ -185,6 +292,17 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
       {:dialog_terminated, _dlg, reason} ->
         b2bua_cancel_forward()
         sbb_return({:queue, :caller_gone, %{reason: reason}})
+
+      # The media plane went away while the queue hunts. There is no call to
+      # hang up yet — the caller gets a 500 and the hunt stops, as
+      # webrtc-gw.exs reads it in its proceeding state.
+      {:ms_event, _ref, :server_disconnected} ->
+        b2bua_cancel_forward()
+        b2bua_reply_on(:caller, last_uas_req(), 500, "Media Server Unavailable")
+
+        sbb_return(
+          {:queue, :failed, %{reason: :media_unavailable, cause: :server_disconnected}}
+        )
     after
       # Parked: the poll period the queue asked for. Ringing: the ring timeout
       # it named for this attempt. Either way, when it expires the hunt is
@@ -215,6 +333,11 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
 
       {:dialog_terminated, _dlg, _reason} ->
         sbb_return({:queue, :cancelled, %{code: nil}})
+
+      # The media plane went away while cancelling: the cancellation stands,
+      # there is nothing left to release but what cleanup/1 releases.
+      {:ms_event, _ref, :server_disconnected} ->
+        sbb_return({:queue, :cancelled, %{code: nil}})
     after
       32_000 -> sbb_return({:queue, :cancelled, %{code: nil}})
     end
@@ -224,11 +347,46 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
     on_events do
       {:ACK, req, _trans, _dlg} ->
         b2bua_forward(req)
+
+        # The call is up: the media plane changes owner — the host's connected
+        # state bridges and releases it, and cleanup/1 below must not tear it
+        # down under a live call.
+        appdata_set(:queue_call_up, true)
         sbb_return({:queue, :connected, %{}})
     after
       32_000 ->
         b2bua_send_BYE()
         sbb_return({:queue, :failed, %{reason: :no_ack, cause: :timeout}})
+    end
+  end
+
+  @doc """
+  What the block releases on every way out (FSL.Block's `cleanup/1`): the media
+  plane it connected itself, on every exit that does not hand a live call to
+  the host.
+
+  Two ownership rules keep this from stepping on the host:
+
+    * the host connected the plane itself (the acd-media.exs pattern): it stays
+      the host's to release, exactly as before this block knew media;
+    * the call came up (`:connected`): the plane changes owner — the host's
+      connected state bridges and releases it, and tearing it down here would
+      kill a live call.
+
+  Every other exit — a queue miss, an exhausted hunt, a cancelled call, a
+  failed forward after the block connected — releases what the block
+  connected, so no branch can forget.
+  """
+  def cleanup(ctx) do
+    cond do
+      SIP.Context.appdata_get(ctx, :queue_call_up) ->
+        ctx
+
+      not SIP.Context.appdata_get(ctx, :queue_media_owner) ->
+        ctx
+
+      true ->
+        SIP.Session.Media.media_cleanup_ressources(ctx)
     end
   end
 

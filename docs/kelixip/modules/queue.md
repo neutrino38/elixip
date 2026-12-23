@@ -47,16 +47,21 @@ config(uses_modules: [:queue])
 import Kelix.Mod.Queue
 ```
 
-### `peer/2`
+### `peer/2,3`
 
 ```elixir
-peer(sip_ctx, slug) :: {:ok, %SIP.B2bua.Peer{}} | {:error, :unknown_queue | :empty | :down | :timeout}
+peer(sip_ctx, slug, opts \\ []) :: {:ok, %SIP.B2bua.Peer{}} | {:error, :unknown_queue | :empty | :down | :timeout}
 ```
 
 The peer to forward a call to, to hunt in the queue `slug` of the context's
 (ACD) domain. The peer carries `provider: {Kelix.Mod.Queue, {domain, slug}}`,
 `fork: :serial` and `notify_progress: true`. `{:error, :unknown_queue}` when no
 such queue exists, `{:error, :empty}` when no agent is logged in.
+
+`opts` may carry `profile:` — an offer profile of `SIP.B2bua.Profile` set on the
+peer, so every attempt walks its ladder (a media-relay call, `webrtc-gw.exs`
+style) — and `fallback_on:`, the codes that walk it down (488 by default). Each
+attempt is additionally clamped by the rung member's own `webrtc` flag (below).
 
 ### `Queue.SBB.queue/1` (block) and `announcement/3`
 
@@ -82,6 +87,27 @@ call (404/480/503/500), and returns `{:queue, :connected | :exhausted |
 :caller_gone | :failed, …}`. The reference scripts are `acd.exs` (ringback),
 `acd-media.exs` (183 + prompt + `182` announcements) and
 `queue-with-auth.exs` (digest first, `@realm` choosing the challenged domain).
+
+Two options take the block past the signalling relay:
+
+```elixir
+Queue.SBB.queue(
+  media: {:mediaserver, inbound: [webrtc: :if_offered, media: :audio],
+          outbound: [media: :audio], transcode: [audio: :avoid, video: :avoid]},
+  profile: :webrtc_if_supported
+)
+```
+
+- `media: {:mediaserver, …}` relays the media through a media server, both legs
+  terminating there. The block connects the plane itself when the host has not
+  connected one already, answers 503 when there is none, and releases what it
+  connected on every exit that does not hand a live call over; from the
+  `:connected` return on, the plane is the host's to bridge and release;
+- `profile: :webrtc_if_supported` walks the offer ladder of `webrtc-gw.exs` on
+  every attempt: WebRTC presumed on the agent, a 488 walking down to plain SIP,
+  none of it visible to the caller. Only meaningful with `media:` set — refused
+  otherwise — and each attempt is clamped by the rung member's `webrtc` flag: a
+  member declared `webrtc: false` is offered plain SIP/RTP straight away.
 
 ```elixir
 announcement(sip_ctx, slug, callid) ::
@@ -125,8 +151,8 @@ a waiting call or an agent's state. Reached from the control surface as
 | `show <d> <s>` | `GET /queues/:domain/:slug` | One queue: definition and members (404) — also `show <s>@<d>` |
 | `update <d> <s> …` | `PUT/PATCH /queues/:domain/:slug` | Change a queue; the fields not given are kept; also `update <s>@<d> …` |
 | `delete <d> <s>` | `DELETE /queues/:domain/:slug` | Delete a queue — also `delete <s>@<d>` |
-| `member add <d> <s> <aor> [autologin=] [ext_proxy1=] [ext_proxy2=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists); also `member add <s>@<d> <aor>`. `ext_proxy1`/`ext_proxy2` declare an **external agent** (see below) |
-| `member update <d> <s> <aor> [autologin=] [ext_proxy1=] [ext_proxy2=]` | `PUT/PATCH /queues/:domain/:slug/members/:aor` | Change an agent's own fields (404 unknown member); the fields not given are kept, an empty `ext_proxy` clears it — the AOR and the autopause flag never change |
+| `member add <d> <s> <aor> [autologin=] [webrtc=] [ext_proxy1=] [ext_proxy2=]` | `POST /queues/:domain/:slug/members` | Add an agent (409 exists); also `member add <s>@<d> <aor>`. `ext_proxy1`/`ext_proxy2` declare an **external agent** (see below) |
+| `member update <d> <s> <aor> [autologin=] [webrtc=] [ext_proxy1=] [ext_proxy2=]` | `PUT/PATCH /queues/:domain/:slug/members/:aor` | Change an agent's own fields (404 unknown member); the fields not given are kept, an empty `ext_proxy` clears it — the AOR and the autopause flag never change |
 | `member rm <d> <s> <aor>` | `DELETE /queues/:domain/:slug/members/:aor` | Remove an agent; also `member rm <s>@<d> <aor>` |
 
 The shell completion follows the same tokens: `kelictl queue show <TAB>` (and
@@ -152,11 +178,15 @@ deleting a users' domain removes its users from every queue.
 | `autopause` | `false` | An agent who does not answer is paused automatically |
 | `announce` | `0` (off) | Seconds between two estimated-wait announcements (`182 Queued`) to a waiting caller |
 
-A member carries two flags: `autologin` — `true`: a REGISTER logs the agent in
+A member carries three flags: `autologin` — `true`: a REGISTER logs the agent in
 (`register-agent.exs`); `false` (default): the login is the SUBSCRIBE to the
-queue (`subscribe-agent.exs`) — and `autopaused`, the queue's own pause flag.
-Login, presence, call occupancy and wrap-up are runtime state and never reach
-the state file.
+queue (`subscribe-agent.exs`) — `autopaused`, the queue's own pause flag — and
+`webrtc` — `true` (default): the agent's device is presumed to do WebRTC;
+`false`: it never does, and is offered plain SIP/RTP straight away when the
+call relays media through a media server with an offer ladder (the block's
+`:profile` option above), instead of being offered WebRTC first and falling
+back on a 488. The flag is inert on a signalling relay. Login, presence, call
+occupancy and wrap-up are runtime state and never reach the state file.
 
 ### External agents (behind a third-party proxy)
 
@@ -210,7 +240,7 @@ pushed row carries its `position`, its `wait` in seconds, its `caller` (the
 INVITE's From AOR, `nil` when the request carried no usable From) and its
 `offered` agent (the AOR being rung, `nil` while the call is parked). Each
 member row carries `aor`, `autopaused`, `autologin`, `ext_proxy1`,
-`ext_proxy2` and its live `state` — `:invalid` for an external member whose
+`ext_proxy2`, `webrtc` and its live `state` — `:invalid` for an external member whose
 proxies do not cover its AOR's domain, `:on_call` for one whose activity is
 `on-the-phone`.
 

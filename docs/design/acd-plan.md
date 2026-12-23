@@ -340,6 +340,33 @@ queued and bridged with credentials, 404 on an unknown queue after auth.
 - Version 1.10.0, every place listed in `CLAUDE.md` ("Changing the version");
   `docs/releases/RELEASE-1.10.0.md`.
 
+### A13 — media relay through a media server, WebRTC ladder per member
+
+The queue block relays media through a media server and presumes WebRTC on the
+agent, falling back to plain SIP on a 488 — the `webrtc-gw.exs` behaviour — and
+each member declares whether its device does WebRTC at all.
+
+- Framework ([DESIGN-FRAMEWORK.md](DESIGN-FRAMEWORK.md) §5.8): a provider
+  target's attempt options carry `webrtc: boolean`; `false` clamps the peer's
+  `_if_supported` ladder to its bottom rung for that attempt only
+  (`SIP.B2bua.Profile.attempt_ladder/2`), the first target included (the offer
+  built before the provider was asked is rebuilt at the attempt's own top).
+  The base profile stays on the peer; each target is clamped by its own flag.
+- Member: a `webrtc` flag, `true` by default, parsed, updated, persisted and
+  shown like `autologin`; the queue server stamps it on every attempt's options.
+- Block: `Queue.SBB.queue(media: {:mediaserver, …}, profile: :webrtc_if_supported)`;
+  the block connects the media plane itself when the host has not, answers 503
+  when there is none, maps the forward failures (503 no plane / 488
+  offer / 500 ours), and releases what it connected on every exit that does not
+  hand a live call over (`cleanup/1`).
+
+Proves: `b2bua_attempt_webrtc_test.exs` (framework: clamp on first and later
+targets, flag inert on a signalling relay, `_required` outranks, garbage read
+as absent), `queue_webrtc_relay_test.exs` (end to end: `webrtc: false` offered
+RTP/AVP straight away; default member walked SAVPF → AVPF → AVP on 488s the
+caller never sees; the three refusals), `queue_test.exs` and
+`queue_distribution_test.exs` (flag parsed, persisted, stamped).
+
 ### Outside this repository
 
 The kelescope live view reads `subscribe_queues/2`. It is planned in kelescope
