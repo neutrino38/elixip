@@ -305,8 +305,12 @@ defmodule Kelix.Mod.Queue.AcdScriptTest do
     # that 487 must NOT be relayed to the caller while the hunt is on.
     refute_receive {:sip_mockup, {:response_sent, 487, _}}, 2_000
 
-    # after retry, the same agent is rung again
-    assert_receive {:sip_mockup, {:request_sent, :INVITE, second}}, 5_000
+    # after retry, the same agent is rung again — a NEW transaction, not a
+    # retransmission of the first INVITE (the receive skips those still queued)
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, second}}
+                    when second.transid != first.transid,
+                    5_000
+
     assert second.ruri.userpart == "bob-d"
     refute_receive {:sip_mockup, {:response_sent, 487, _}}, 1_500
 

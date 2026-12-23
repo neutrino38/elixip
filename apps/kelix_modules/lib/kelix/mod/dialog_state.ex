@@ -243,9 +243,25 @@ defmodule Kelix.Mod.DialogState do
   def handle_info({:sip_dialog, pid, info}, state) do
     case Map.get(state.dialogs, pid) do
       {key, seen} ->
-        if forward?(seen, info),
-          do: {:noreply, transition(state, pid, key, info)},
-          else: {:noreply, state}
+        case key_of(info) do
+          ^key ->
+            if forward?(seen, info),
+              do: {:noreply, transition(state, pid, key, info)},
+              else: {:noreply, state}
+
+          new_key ->
+            # The stamp moved or was cleared (SIP.Dialog.Events.stamp/2 pushes
+            # the clearing): the dialog is no longer the old AOR's call. A hunt
+            # keeps the leg dialog across attempts, and without this the agent
+            # an attempt rang would stay occupied (ringing) after the attempt
+            # ended. Drop the row under the old AOR, then follow the new one.
+            state = unstamp(state, pid, key, info)
+
+            case new_key do
+              nil -> {:noreply, state}
+              k2 -> {:noreply, state |> follow(pid) |> transition(pid, k2, info)}
+            end
+        end
 
       nil ->
         case key_of(info) do
@@ -359,6 +375,15 @@ defmodule Kelix.Mod.DialogState do
     |> store(pid, key, info)
     |> push(domain, {:upsert, row(key, info)})
     |> reconcile(key)
+  end
+
+  # The dialog left the AOR it was reported under (its stamp was cleared or
+  # moved, SIP.Dialog.Events.stamp/2): drop its row there and withdraw that
+  # AOR's presence documents, but keep following the dialog — a later stamp
+  # reports it again, under another AOR.
+  defp unstamp(state, pid, {domain, _user} = key, info) do
+    state = %{state | dialogs: Map.delete(state.dialogs, pid)}
+    state |> push(domain, {:remove, info.callid}) |> reconcile(key)
   end
 
   # The last thing the ACD hears of a dialog is why it ended, then that it is gone.

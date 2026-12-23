@@ -299,4 +299,53 @@ defmodule Kelix.Mod.Queue.WithAuthScriptTest do
     Manual.simulate(Map.fetch!(by_user, second.ruri.userpart), 200, 0)
     assert_receive {:sip_mockup, {:response_sent, 200, _}}, 5_000
   end
+
+  # Regression: a ring-out must not leave the agent occupied. The hunt keeps
+  # the leg dialog for the next target, and the dialog kept the attempt's AOR
+  # stamp — so the agents table kept a live dialog row for the agent, he stayed
+  # "ringing", `available_agents` excluded him, and with him the only available
+  # member the round never completed: the call was never offered again until
+  # max_wait. The framework now clears the leg's stamp when an attempt ends
+  # unanswered (SIP.Session.B2bua.clear_attempt_aor/1, pushed by
+  # SIP.Dialog.Events.stamp/2 and dropped by Kelix.Mod.DialogState), so the
+  # agent is available again and the call comes back to him after `retry`.
+  test "a ring-out frees the agent and the call returns to him after retry" do
+    {:ok, _} =
+      Queue.handle_control("update", %{
+        "domain" => @acd_domain,
+        "slug" => @slug,
+        "ring_timeout" => "2",
+        "retry" => "1",
+        "max_wait" => "15"
+      })
+
+    # three members, one available — the traced field case
+    {bob_aor, bob_handset} = agent("bob-r", "rr-bob")
+    member("cleo-r")
+    member("dan-r")
+    alice_tp = peer!(handset("alice", "rr-a"))
+    _bob_tp = peer!(bob_handset)
+
+    Mockup.inject(alice_tp, invite("rr-a", "rr-call-1", @slug))
+    assert_receive {:sip_mockup, {:response_sent, 407, challenge}}, 5_000
+    auth = invite("rr-a", "rr-call-1", @slug, 2, challenge.proxyauthenticate)
+    Mockup.inject(alice_tp, auth)
+
+    assert_receive {:sip_mockup, {:response_sent, 180, _}}, 5_000
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, first}}, 5_000
+    assert first.ruri.userpart == "bob-r"
+
+    # bob never answers: ring timeout (2 s) → CANCEL → the attempt ends.
+    # His occupancy row goes (he is not ringing any more)…
+    assert until!(fn -> Agents.state(bob_aor) == :available end, 5_000)
+
+    # …and the call comes back to him after retry (1 s) — a NEW transaction,
+    # not a retransmission of the first INVITE (same transid): the receive
+    # skips the retransmissions still queued in the mailbox.
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, second}}
+                    when second.transid != first.transid,
+                    8_000
+
+    assert second.ruri.userpart == "bob-r"
+  end
 end

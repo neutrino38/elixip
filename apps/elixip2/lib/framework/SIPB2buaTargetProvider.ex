@@ -69,7 +69,12 @@ defmodule SIP.B2bua.TargetProvider do
       * `aor: %SIP.Uri{}` — the served AOR this attempt is for. The leg is
         stamped with it (`SIP.Dialog.set_remote_aor/2`) at EACH attempt, so the
         dialog's call state is reported under that AOR; an attempt without
-        `aor:` clears the stamp of the previous one;
+        `aor:` clears the stamp of the previous one. The stamp is also cleared
+        when an attempt ends unanswered while the hunt goes on (ring timeout,
+        refusal hunted on — `SIP.Session.B2bua.clear_attempt_aor/1`): the leg
+        dialog is kept for the next target, but it no longer rings the previous
+        agent, whose call occupancy stops (the clearing is pushed,
+        `SIP.Dialog.Events.stamp/2`, and `Kelix.Mod.DialogState` drops the row);
       * `webrtc: boolean` — the target's known WebRTC capability. `false`
         clamps the peer's `_if_supported` offer ladder to its bottom rung for
         THIS attempt only (`SIP.B2bua.Profile.attempt_ladder/2`): a target known

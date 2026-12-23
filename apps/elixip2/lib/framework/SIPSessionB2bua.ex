@@ -1602,6 +1602,32 @@ defmodule SIP.Session.B2bua do
     end)
   end
 
+  # The attempt ended without an answer and the hunt goes on (ring timeout in
+  # do_try_next/1, refusal hunted on in ask_provider_next/4): the leg dialog is
+  # KEPT for the next target, but it no longer rings the agent it was stamped
+  # with — clear the stamp so that agent's call occupancy stops. The clearing
+  # is pushed (SIP.Dialog.Events.stamp/2) and Kelix.Mod.DialogState drops the
+  # row it held for the agent; the next attempt re-stamps the leg with its own
+  # AOR (stamp_attempt_aor/2). Without this the agent stays "ringing" in the
+  # agents table after the attempt and a queue never offers him again.
+  #
+  # Not done in do_cancel_forward/1: there the hunt stops and the leg dies at
+  # the teardown, whose :terminated push (stamp still set) ends the row with
+  # its reason — the contract DialogState keeps ("the last thing the ACD hears
+  # of a dialog is why it ended").
+  defp clear_attempt_aor(%SIP.Context{} = sip_ctx) do
+    case outbound_leg(sip_ctx) do
+      %Leg{} = leg -> clear_attempt_aor(leg)
+      _no_leg -> :ok
+    end
+
+    sip_ctx
+  end
+
+  defp clear_attempt_aor(%Leg{dialogpid: pid}) do
+    protect("clear the attempt's AOR stamp", fn -> SIP.Dialog.set_remote_aor(pid, nil) end)
+  end
+
   # The caller is still waiting for an answer to the SAME request; only the
   # branch that will provide it changed.
   defp move_correlation(sip_ctx, from_tid, to_tid) do
@@ -3062,6 +3088,7 @@ defmodule SIP.Session.B2bua do
     sip_ctx
     |> note_progress({:serial_not_reachable, leg.target, resp.response, now()})
     |> report_outcome({:rejected, leg.target, resp.response})
+    |> clear_attempt_aor()
     |> ask_provider_and_arm(hunt(sip_ctx), &relay_reply(&1, resp, pending, tid))
   end
 
@@ -3451,6 +3478,7 @@ defmodule SIP.Session.B2bua do
         sip_ctx
         |> cancel_attempt_in_flight()
         |> report_outcome(attempt_outcome(sip_ctx))
+        |> clear_attempt_aor()
         |> ask_provider_and_arm(hunt)
     end
   end

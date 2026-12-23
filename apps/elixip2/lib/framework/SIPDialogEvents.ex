@@ -100,17 +100,27 @@ defmodule SIP.Dialog.Events do
   @doc """
   Stamp the dialog with the AOR its far end is proven to be, and push its current
   state so the subscriber starts from where the call is. `nil` clears the stamp:
-  the dialog is no longer reported under any AOR.
+  the dialog is no longer reported under any AOR — and the clearing is pushed
+  too, so a subscriber drops the row it held under the previous AOR. A hunt
+  keeps the leg dialog across attempts (`SIP.Session.B2bua`): without the push
+  the agent an attempt rang would stay occupied after the attempt ended.
+  Clearing an already clear stamp pushes nothing.
   """
   def stamp(state, aor) when is_nil(aor) or is_struct(aor, SIP.Uri) do
-    state
-    |> Map.put(:remote_aor, aor)
-    |> dispatch()
+    if is_nil(aor) and is_nil(state.remote_aor) do
+      state
+    else
+      state
+      |> Map.put(:remote_aor, aor)
+      |> dispatch(allow_unstamped: is_nil(aor))
+    end
   end
 
   @doc "Push the current state, if this dialog is one that is being watched."
-  def dispatch(state) do
-    if state.remote_aor != nil and invite?(state) and Process.whereis(@registry) do
+  def dispatch(state, opts \\ []) do
+    watched? = state.remote_aor != nil or Keyword.get(opts, :allow_unstamped, false)
+
+    if watched? and invite?(state) and Process.whereis(@registry) do
       info = info(state)
       pid = self()
 
