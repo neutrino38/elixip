@@ -127,6 +127,39 @@ ha1 = H(username : realm : password)      # H = md5 (default) or sha256
 No cleartext password is needed. If your schema differs, remap the columns with
 `table` / `ha1_column` / `user_column` / `domain_column`.
 
+### Database privileges
+
+The DB user the pool connects as needs, at minimum:
+
+| Usage | Privileges on the subscriber table |
+|---|---|
+| authentication only (`authenticate/3`, `lookup_ha1/2`) | `SELECT` |
+| + the `user …` control commands | `SELECT`, `INSERT`, `UPDATE`, `DELETE` |
+
+**PostgreSQL adds one non-obvious requirement**: when the `id` column is
+`SERIAL`, an `INSERT` that does not name it calls `nextval()` on the backing
+sequence implicitly — and sequence privileges are **separate** from table
+privileges. Without `USAGE` on the sequence, `user create` fails with
+`42501 insufficient_privilege: permission denied for sequence subscriber_id_seq`
+while `user list`/`show` keep working (`UPDATE`/`DELETE` never call `nextval`).
+Grant it explicitly:
+
+```sql
+-- PostgreSQL
+GRANT SELECT, INSERT, UPDATE, DELETE ON subscriber TO kelixip;
+GRANT USAGE, SELECT ON SEQUENCE subscriber_id_seq TO kelixip;
+-- or, to cover every sequence of the schema, present and future:
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO kelixip;
+```
+
+```sql
+-- MariaDB/MySQL — no sequence, AUTO_INCREMENT needs no extra grant
+GRANT SELECT, INSERT, UPDATE, DELETE ON kamailio.subscriber TO 'kelixip'@'%';
+```
+
+A read-only account (authentication without the `user …` commands) keeps just
+the `SELECT`.
+
 ## Facades
 
 ### `authenticate/3`

@@ -274,6 +274,44 @@ defmodule Kelix.Mod.Queue.DistributionTest do
     assert opts[:aor].userpart == "bob"
   end
 
+  # Since the framework reports {:answered, uri} live (1.10.2-2), the answer
+  # is known at the answer — but the call's LENGTH is only known at its end,
+  # when the caller process dies. The served-call estimate (lot A10) and the
+  # longest_idle ranking are fed there, not at the answer, where only the
+  # ring time would be known.
+  test "the served-call estimate and the longest_idle ranking are fed at the END of the call" do
+    create("support")
+    add_member(@support, "bob")
+    agent("bob")
+
+    test_pid = self()
+    call = make_ref()
+
+    caller =
+      spawn(fn ->
+        result = Queue.next_target(@support, call, %{method: :INVITE, callid: "dur-1"})
+        send(test_pid, {:next_result, result})
+        Process.sleep(:infinity)
+      end)
+
+    assert_receive {:next_result, {:ok, rung, _opts}}, 2_000
+    assert :ok = ended(@support, call, {:answered, hd(rung)})
+
+    # at the answer, nothing is fed yet
+    server = Kelix.Mod.Queue.Server.whereis(@support)
+    assert :sys.get_state(server).call_durations == []
+    assert :sys.get_state(server).last_call_ended == %{}
+
+    # the caller process dies: the call ends, and its talk time is fed
+    Process.exit(caller, :kill)
+
+    assert until!(fn -> :sys.get_state(server).call_durations != [] end, 2_000)
+    state = :sys.get_state(server)
+    assert [talk_ms] = state.call_durations
+    assert is_integer(talk_ms) and talk_ms >= 0
+    assert Map.has_key?(state.last_call_ended, aor("bob"))
+  end
+
   test "a caller who cancels frees its place and its reservation" do
     create("support")
     add_member(@support, "bob")

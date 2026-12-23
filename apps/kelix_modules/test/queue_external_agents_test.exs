@@ -776,6 +776,52 @@ defmodule Kelix.Mod.QueueExternalAgentsTest do
       refute Agents.reserved?(aor)
     end
 
+    # Since 1.10.2-2 the framework reports {:answered, uri} live and the
+    # answer releases the reservation. An external member's dialogs are always
+    # empty — its occupancy is the on-the-phone activity its proxy reports —
+    # so without the on_phone? check of available_agents the agent would be
+    # offered a second call while on the first.
+    test "an external member on the phone is not offered a second call" do
+      create_queue("support")
+      proxy!("pbx1")
+      create_proxy("pbx1")
+      add_member(@support, "alice@#{@partner}", %{"ext_proxy1" => "pbx1"})
+
+      aor = "alice@#{@partner}"
+      assert until!(fn -> Agents.member(aor) != nil end)
+
+      report("alice", :"sip_servers:pbx1", open_doc("alice"))
+      assert until!(fn -> Agents.state(aor) == :available end)
+
+      call1 = make_ref()
+
+      assert {:ok, rung, _opts} =
+               Queue.next_target(@support, call1, %{method: :INVITE, callid: "ext-5"})
+
+      # the agent answers: the reservation goes, as the live framework now
+      # reports {:answered, uri} at the 2xx
+      assert :ok = Queue.attempt_ended(@support, call1, {:answered, rung})
+      refute Agents.reserved?(aor)
+
+      # the proxy's dialog watcher reports the agent on the phone
+      report("alice", :"sip_servers:pbx1:dialog", on_the_phone_doc("alice"))
+      assert until!(fn -> Agents.state(aor) == :on_call end)
+
+      # a second call is not offered to her
+      call2 = make_ref()
+      assert {:wait, _} = Queue.next_target(@support, call2, %{method: :INVITE, callid: "ext-6"})
+      refute Agents.reserved?(aor)
+
+      # the call ends: the watcher withdraws, the agent is offered again
+      report("alice", :"sip_servers:pbx1:dialog", nil)
+      assert until!(fn -> Agents.state(aor) == :available end)
+
+      assert {:ok, _rung, _opts} =
+               Queue.next_target(@support, call2, %{method: :INVITE, callid: "ext-6"})
+
+      assert Agents.reserved?(aor)
+    end
+
     test "ext_proxy2 is the fallback when the first proxy names no server" do
       create_queue("support")
       proxy!("pbx2")

@@ -305,6 +305,33 @@ defmodule SIP.Test.B2bua.Provider do
     assert uri.domain == "rung2a.example.com"
   end
 
+  # The half a queue cannot live without, and that the framework never reported
+  # live: only `:abandoned`, `{:no_answer, uri}` and `{:rejected, uri, code}`
+  # reached the provider, so a queue never learned a call was taken — no
+  # wrap-up, no served-call estimate (DESIGN-ACD.md has the call leave the
+  # waiting list on `{:answered, _}`) — and the teardown of an answered call
+  # reported `:abandoned`, which is what a caller who gave up looks like.
+  test "a target that takes the call is reported {:answered, uri} and the hunt closes", %{ctx: ctx} do
+    _a = peer!("prv9a")
+    {peer, q} = queue_peer([{:ok, target("prv9a")}])
+
+    ctx = B2bua.do_create_leg(ctx, inbound_invite(), peer, false)
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, _}}, 2_000
+    assert B2bua.hunting?(ctx)
+
+    ctx = relay_final(ctx, 200)
+
+    assert [{:answered, uri}] = FakeQueue.outcomes(q)
+    assert uri.domain == "prv9a.example.com"
+    refute B2bua.hunting?(ctx)
+    assert B2bua.hunt(ctx) == nil
+
+    # the teardown of the answered call is not an abandon: the hunt is closed,
+    # so nothing more is reported
+    _ctx = B2bua.release_legs(ctx)
+    assert [{:answered, _uri}] = FakeQueue.outcomes(q)
+  end
+
   describe "the reservation is always released" do
     test "when the caller gives up while queued", %{ctx: ctx} do
       {peer, q} = queue_peer([{:wait, 5_000}])
