@@ -614,13 +614,16 @@ defmodule Kelix.Mod.Queue do
   Subscribe `pid` to the queues of `domain` as they change — kelescope's live
   queue view, through `Kelix.Control.subscribe_queues/2`. Answers
   `{:ok, %{owner: pid, queues: rows}}`, one row per queue as `show` renders
-  it plus each member's live `state` and the `waiting` calls with their
+  it plus each member's live `state`, the `waiting` calls with their
   `position`, `wait`, `caller` (the From AOR, `nil` when the request carried
-  no usable From) and `offered` (the agent AOR being rung, `nil` while parked);
-  `pid` then receives `{:kelix_queues, domain, {:upsert, row}}`
-  (a whole row, never a diff) at each member state change and each call entering
-  or leaving, and `{:kelix_queues, domain, {:remove, slug}}` when a queue is
-  deleted. Plus the facade errors `:down` / `:timeout`.
+  no usable From) and `offered` (the agent AOR being rung, `nil` while parked),
+  and the `active` calls — answered, their caller process still alive — with
+  their `caller` (the From AOR), `agent` (the AOR that answered), `wait`
+  (seconds from arrival to the answer) and `talk` (seconds since the answer,
+  at push time); `pid` then receives `{:kelix_queues, domain, {:upsert, row}}`
+  (a whole row, never a diff) at each member state change and each call entering,
+  being answered or leaving, and `{:kelix_queues, domain, {:remove, slug}}` when
+  a queue is deleted. Plus the facade errors `:down` / `:timeout`.
   """
   @spec subscribe_queues(pid(), String.t()) ::
           {:ok, %{owner: pid(), queues: [map]}} | {:error, :down | :timeout}
@@ -1620,11 +1623,11 @@ defmodule Kelix.Mod.Queue do
 
   # The row of a queue whose server is down: the definition's plus the same
   # member rows the server answers (an autopaused member reads as `:paused`
-  # there too), an empty waiting list.
+  # there too), an empty waiting list and no active call.
   defp base_row(%Definition{} = queue) do
     queue
     |> Definition.public()
-    |> Map.merge(%{members: Server.member_rows(queue.members), waiting: []})
+    |> Map.merge(%{members: Server.member_rows(queue.members), waiting: [], active: []})
   end
 
   defp push_to_subs(state, domain, event) do

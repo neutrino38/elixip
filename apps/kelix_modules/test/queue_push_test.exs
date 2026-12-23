@@ -7,9 +7,10 @@ defmodule Kelix.Mod.Queue.PushTest do
   member state change and each call entering or leaving, and
   `{:kelix_queues, domain, {:remove, slug}}` when a queue is deleted.
 
-  The row is what `show` renders plus each member's live `state` and the
+  The row is what `show` renders plus each member's live `state`, the
   `waiting` calls with their `position`, `wait`, `caller` (the From AOR) and
-  `offered` agent.
+  `offered` agent, and the `active` calls (answered, caller still alive) with
+  their `caller`, `agent`, `wait` and `talk`.
   """
   use ExUnit.Case, async: false
   import SIP.Test.Wait
@@ -122,6 +123,20 @@ defmodule Kelix.Mod.Queue.PushTest do
     end
   end
 
+  # Wait for an upsert of the support queue holding exactly `n` active calls.
+  defp wait_active(n) do
+    receive do
+      {:kelix_queues, @acd_domain, {:upsert, row}} ->
+        if row.slug == "support" and length(row.active) == n do
+          row
+        else
+          wait_active(n)
+        end
+    after
+      5_000 -> flunk("no upsert of support with #{n} active call(s)")
+    end
+  end
+
   defp member_state(row, aor) do
     row.members |> Enum.find(&(&1.aor == aor)) |> Map.get(:state)
   end
@@ -224,6 +239,59 @@ defmodule Kelix.Mod.Queue.PushTest do
     after
       5_000 -> flunk("no upsert of support with an offered agent")
     end
+  end
+
+  test "an answered call is pushed in the active list until its caller hangs up" do
+    {:ok, %{queues: [_]}} = Kelix.Control.subscribe_queues(self(), @acd_domain)
+
+    register("bob")
+    publish("bob")
+    assert :ok = Agents.login(@bob)
+    wait_member_state(@bob, :available)
+
+    # The caller is its own process: the queue monitors it, and the call ends
+    # when it dies — the test process could not hang up itself mid-test.
+    parent = self()
+
+    caller =
+      spawn(fn ->
+        call = make_ref()
+
+        reply =
+          Queue.next_target(@support, call, %{
+            method: :INVITE,
+            callid: "push-3",
+            from: %SIP.Uri{userpart: "+33611122233", domain: @domain}
+          })
+
+        send(parent, {:next_target_reply, reply, call})
+
+        receive do
+          :hang_up -> :ok
+        end
+      end)
+
+    assert_receive {:next_target_reply, {:ok, _rung, _opts}, call}, 5_000
+    wait_offered()
+
+    # bob answers: the call leaves the waiting list and enters the active one,
+    # with its caller, its agent, its wait and its talk time
+    assert :ok =
+             Queue.attempt_ended(@support, call, {:answered, %SIP.Uri{userpart: "bob", domain: @domain}})
+
+    row = wait_active(1)
+    assert row.waiting == []
+
+    assert [%{caller: caller_aor, agent: agent, wait: wait, talk: talk}] = row.active
+    assert caller_aor == "+33611122233@#{@domain}"
+    assert agent == @bob
+    assert is_integer(wait) and wait >= 0
+    assert is_integer(talk) and talk >= 0
+
+    # the caller hangs up: the call leaves the active list and the row is
+    # pushed again without it
+    send(caller, :hang_up)
+    assert wait_active(0).active == []
   end
 
   test "deleting the queue pushes :remove" do

@@ -51,10 +51,13 @@ defmodule Kelix.Mod.Queue.Server do
   #   answered       MapSet of aors that answered a queue call (wrap-up starts
   #                  when their last dialog terminates; the deadline itself is
   #                  the agents table's, posed through Agents.set_wrapup/2)
-  #   answered_calls  %{call => %{callid, agent, connected_at, wait_s}} of the
-  #                  answered calls whose caller process is still alive — the
-  #                  call ends with that process (lot Q2 of acd-queuemetric.md:
-  #                  COMPLETEAGENT with the talk time is emitted there)
+  #   answered_calls  %{call => %{callid, agent, caller, connected_at,
+  #                  arrived_at, wait_s}} of the answered calls whose caller
+  #                  process is still alive — the call ends with that process
+  #                  (lot Q2 of acd-queuemetric.md: COMPLETEAGENT with the talk
+  #                  time is emitted there). `caller` (the From AOR) and
+  #                  `arrived_at` feed the live row's `active` list (lot A7):
+  #                  the panel shows the call's wait and its talk time.
   #   call_durations  the last @duration_window served calls' lengths, in ms —
   #                  the estimate of the announcements (lot A10), fed at the END
   #                  of the call (lot Q2), where the length is known
@@ -103,9 +106,11 @@ defmodule Kelix.Mod.Queue.Server do
 
   @doc """
   The whole row of the queue — what `show` renders, plus each member's
-  live `state` and the `waiting` calls with their `position`, `wait`, `caller`
-  (the From AOR) and `offered` agent — the row `subscribe_queues/2` pushes to
-  kelescope (lot A7 of `acd-plan.md`).
+  live `state`, the `waiting` calls with their `position`, `wait`, `caller`
+  (the From AOR) and `offered` agent, and the `active` calls (answered, the
+  caller process still alive) with their `caller`, `agent`, `wait` (seconds
+  from arrival to the answer) and `talk` (seconds since the answer) — the row
+  `subscribe_queues/2` pushes to kelescope (lot A7 of `acd-plan.md`).
   """
   @spec row({String.t(), String.t()}) :: map() | {:error, :not_found}
   def row(key) do
@@ -241,7 +246,7 @@ defmodule Kelix.Mod.Queue.Server do
   end
 
   def handle_call({:next_target, call, req}, {caller, _tag}, state) do
-    before = state.waiting
+    before = state
     now = now_ms()
     state = monitor_caller(state, call, caller)
 
@@ -277,7 +282,7 @@ defmodule Kelix.Mod.Queue.Server do
 
   def handle_call({:attempt_ended, call, outcome}, _from, state) do
     new_state = do_attempt_ended(state, call, outcome)
-    {:reply, :ok, maybe_notify(state.waiting, new_state)}
+    {:reply, :ok, maybe_notify(state, new_state)}
   end
 
   # Lot A10: the announcement figures of one waiting call, by its Call-ID —
@@ -332,7 +337,7 @@ defmodule Kelix.Mod.Queue.Server do
 
       {call, mons} ->
         new_state = drop_caller(%{state | mons: mons}, call)
-        {:noreply, maybe_notify(state.waiting, new_state)}
+        {:noreply, maybe_notify(state, new_state)}
     end
   end
 
@@ -617,13 +622,14 @@ defmodule Kelix.Mod.Queue.Server do
   # ── attempt_ended ───────────────────────────────────────────────────────────
 
   # The data of the attempt in flight, captured BEFORE the outcome mutates the
-  # entry: the agent offered, when the offer was made, the call's Call-ID and
-  # arrival — what the outcome lines of lot Q2 need.
+  # entry: the agent offered, when the offer was made, the call's Call-ID, its
+  # arrival and its caller (the From AOR) — what the outcome lines of lot Q2
+  # need, and what the live row's `active` list shows once the call is answered.
   defp attempt_data(state, call) do
     case Map.get(state.waiting, call) do
-      %{offered: aor, offered_at: offered_at, callid: callid, arrived_at: arrived_at}
+      %{offered: aor, offered_at: offered_at, callid: callid, arrived_at: arrived_at, from: from}
       when is_binary(aor) and is_integer(offered_at) ->
-        %{agent: aor, callid: callid, offered_at: offered_at, arrived_at: arrived_at}
+        %{agent: aor, callid: callid, offered_at: offered_at, arrived_at: arrived_at, from: from}
 
       _ ->
         nil
@@ -668,7 +674,9 @@ defmodule Kelix.Mod.Queue.Server do
   # call ends there, and COMPLETEAGENT with the talk time is emitted then. The
   # served-call estimate (lot A10) and the longest_idle ranking are fed at the
   # END of the call, where the length is known — not here, where only the ring
-  # time would be.
+  # time would be. The caller AOR and the arrival time travel with the entry:
+  # the live row's `active` list (lot A7) shows the answered call with its wait
+  # and its talk time while it lasts.
   defp do_attempt_ended(state, call, {:answered, _uri}) do
     case attempt_data(state, call) do
       nil ->
@@ -693,7 +701,9 @@ defmodule Kelix.Mod.Queue.Server do
           Map.put(state.answered_calls, call, %{
             callid: data.callid,
             agent: data.agent,
+            caller: data.from,
             connected_at: now,
+            arrived_at: data.arrived_at,
             wait_s: div(data.offered_at - data.arrived_at, 1000)
           })
 
@@ -907,10 +917,13 @@ defmodule Kelix.Mod.Queue.Server do
     Enum.sort_by(state.waiting, fn {_call, w} -> w.arrived_at end)
   end
 
-  # The whole row, as `show` renders it plus the live state of each member
-  # and the waiting calls in arrival order with their position, wait, caller
-  # (the From AOR) and offered agent (the AOR being rung, `nil` while parked).
-  # A row is pushed whole, never a diff.
+  # The whole row, as `show` renders it plus the live state of each member,
+  # the waiting calls in arrival order with their position, wait, caller
+  # (the From AOR) and offered agent (the AOR being rung, `nil` while parked),
+  # and the active calls — answered, their caller process still alive — in
+  # answer order with their caller, agent, wait (seconds from arrival to the
+  # answer, fixed) and talk (seconds since the answer, live). A row is pushed
+  # whole, never a diff.
   defp compute_row(state) do
     now = now_ms()
     def = state.definition
@@ -929,16 +942,31 @@ defmodule Kelix.Mod.Queue.Server do
         }
       end)
 
+    active =
+      state.answered_calls
+      |> Enum.sort_by(fn {_call, a} -> a.connected_at end)
+      |> Enum.map(fn {_call, a} ->
+        %{
+          caller: a.caller,
+          agent: a.agent,
+          wait: div(a.connected_at - a.arrived_at, 1000),
+          talk: div(now - a.connected_at, 1000)
+        }
+      end)
+
     def
     |> Definition.public()
-    |> Map.merge(%{members: members, waiting: waiting})
+    |> Map.merge(%{members: members, waiting: waiting, active: active})
   end
 
-  # Tell the queue service this queue's row changed (a call entered or left), so
-  # it pushes the row to the `subscribe_queues/2` subscribers — but only when the
-  # waiting list actually changed, not on every poll of a parked call.
-  defp maybe_notify(old_waiting, new) do
-    if old_waiting != new.waiting, do: notify_service(new.key)
+  # Tell the queue service this queue's row changed (a call entered, was
+  # answered or left), so it pushes the row to the `subscribe_queues/2`
+  # subscribers — but only when the waiting list or the active calls actually
+  # changed, not on every poll of a parked call.
+  defp maybe_notify(old, new) do
+    if old.waiting != new.waiting or old.answered_calls != new.answered_calls,
+      do: notify_service(new.key)
+
     new
   end
 

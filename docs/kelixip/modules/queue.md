@@ -147,8 +147,8 @@ unsubscribe_queues(pid, domain) :: :ok | {:error, :down | :timeout}
 ```
 
 The live view: the queues of `domain`, then a push on every change of a queue,
-a waiting call or an agent's state. Reached from the control surface as
-`Kelix.Control.subscribe_queues/2` (what kelescope displays).
+a waiting call, an active call or an agent's state. Reached from the control
+surface as `Kelix.Control.subscribe_queues/2` (what kelescope displays).
 
 ## Control commands
 
@@ -245,10 +245,14 @@ the AOR attachments and re-computes the `invalid` reason.
 
 `{:kelix_queues, …}` pushes to the subscribers of `subscribe_queues/2` (through
 `Kelix.Control.subscribe_queues/2`): the queues of a domain, their waiting
-calls and the state of their agents, on every change. Each waiting call in a
-pushed row carries its `position`, its `wait` in seconds, its `caller` (the
-INVITE's From AOR, `nil` when the request carried no usable From) and its
-`offered` agent (the AOR being rung, `nil` while the call is parked). Each
+calls, their active calls and the state of their agents, on every change. Each
+waiting call in a pushed row carries its `position`, its `wait` in seconds, its
+`caller` (the INVITE's From AOR, `nil` when the request carried no usable From)
+and its `offered` agent (the AOR being rung, `nil` while the call is parked).
+Each active call — answered, its caller process still alive — carries its
+`caller` (the From AOR), its `agent` (the AOR that answered), its `wait`
+(seconds from arrival to the answer) and its `talk` (seconds since the answer,
+at push time); it leaves the list when the call ends. Each
 member row carries `aor`, `autopaused`, `autologin`, `ext_proxy1`,
 `ext_proxy2`, `webrtc` and its live `state` — `:invalid` for an external member whose
 proxies do not cover its AOR's domain, `:on_call` for one whose activity is

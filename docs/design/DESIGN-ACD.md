@@ -384,14 +384,18 @@ kelictl queue member unpause support@acd.example.com alice@example.com
 Declared through `describe_control/0`, so the REST API has the same commands.
 
 `show` is whole: the definition, each member with its state (`available`,
-`ringing`, `on_call`, `wrapup`, `paused`, `absent`, `logged_out`) and the
+`ringing`, `on_call`, `wrapup`, `paused`, `absent`, `logged_out`), the
 waiting calls with their position, wait, caller (the From AOR) and offered
-agent (the AOR being rung, `nil` while parked).
+agent (the AOR being rung, `nil` while parked), and the active calls —
+answered, their caller process still alive — with their caller, agent, wait
+(seconds from arrival to the answer) and talk (seconds since the answer).
 
 **Push.** `Kelix.Control.subscribe_queues(pid, domain)` answers the queues of a
 domain as `show` renders them, then pushes
 `{:kelix_queues, domain, {:upsert, row}}` and
-`{:kelix_queues, domain, {:remove, slug}}`. A row is whole, never a diff.
+`{:kelix_queues, domain, {:remove, slug}}`. A row is whole, never a diff. A call
+being answered moves it from `waiting` to `active`, and its end removes it from
+`active`: both push the row.
 
 ## 7. Announcements to the caller
 
