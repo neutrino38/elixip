@@ -47,7 +47,18 @@ defmodule Kelix.Mod.Queue.SBB do
 
     * `:slug` — the queue's slug, defaulting to the Request-URI's user part;
     * `:media` — the media mode of `b2bua_forward/3`, `false` (a signalling
-      relay) by default; `{:mediaserver, …}` for the waiting-media form.
+      relay) by default; `{:mediaserver, …}` relays the media through a media
+      server, both legs terminating there. The block connects the plane itself
+      when the host has not connected one already (the acd-media.exs pattern),
+      and releases it on every exit that does not hand a live call over; when
+      the call comes up (`:connected`), the plane is the host's to bridge and
+      release, like any media script;
+    * `:profile` — an offer profile of `SIP.B2bua.Profile` for the attempts the
+      queue drives, e.g. `:webrtc_if_supported`: WebRTC presumed on the agent,
+      a 488 walking the ladder down to plain SIP (`webrtc-gw.exs` style). Each
+      attempt is additionally clamped by the rung member's own `webrtc` flag —
+      a member declared `webrtc: false` is offered plain SIP/RTP straight away.
+      Only meaningful with `:media` set to a media server: refused otherwise.
   """
   defmacro queue(opts \\ []) do
     quote do

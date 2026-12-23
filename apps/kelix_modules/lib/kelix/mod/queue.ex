@@ -163,6 +163,7 @@ defmodule Kelix.Mod.Queue do
       version: "1.0",
       exports: [
         peer: 2,
+        peer: 3,
         agent_login: 2,
         agent_login: 3,
         agent_logout: 2,
@@ -405,16 +406,30 @@ defmodule Kelix.Mod.Queue do
   :serial` and `notify_progress: true`: the scenario walks the hunt, the queue
   decides who rings. `{:error, :down}` when the queue is declared but its
   server is not running, `{:error, :timeout}` when it does not answer.
+
+  `opts` may carry `profile:` — an offer profile of `SIP.B2bua.Profile`, set on
+  the peer so every attempt the queue drives walks its ladder (a media-relay
+  call, `webrtc-gw.exs` style: WebRTC presumed, a 488 walking down to plain
+  SIP) — and `fallback_on:`, the codes that walk it down (488 by default). Each
+  attempt is additionally clamped by the rung member's own `webrtc` flag (the
+  `webrtc:` leg opt the queue server stamps, `SIP.B2bua.Profile.attempt_ladder/2`).
+  A profile is only meaningful with a media server: the framework refuses it on
+  a signalling relay (`profile_needs_media_server`).
   """
-  @spec peer(SIP.Context.t() | map(), String.t()) ::
+  @spec peer(SIP.Context.t() | map(), String.t(), keyword()) ::
           {:ok, %SIP.B2bua.Peer{}} | {:error, :unknown_queue | :empty | :down | :timeout}
-  def peer(ctx, slug) when is_map(ctx) and is_binary(slug) do
+  def peer(ctx, slug, opts \\ []) when is_map(ctx) and is_binary(slug) and is_list(opts) do
     case find_server(ctx, slug) do
       {:ok, key} ->
         case Server.peer_check(key) do
           :ok ->
-            {:ok,
-             %SIP.B2bua.Peer{provider: {__MODULE__, key}, fork: :serial, notify_progress: true}}
+            peer = %SIP.B2bua.Peer{
+              provider: {__MODULE__, key},
+              fork: :serial,
+              notify_progress: true
+            }
+
+            {:ok, apply_peer_opts(peer, opts)}
 
           :empty ->
             {:error, :empty}
@@ -423,6 +438,16 @@ defmodule Kelix.Mod.Queue do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  # The offer-policy opts of `peer/3`, applied on the peer the queue builds.
+  # Unknown keys are ignored: the opts are a keyword list callers extend.
+  defp apply_peer_opts(peer, opts) do
+    Enum.reduce(opts, peer, fn
+      {:profile, profile}, acc -> %{acc | profile: profile}
+      {:fallback_on, codes}, acc -> %{acc | fallback_on: codes}
+      {_other, _value}, acc -> acc
+    end)
   end
 
   defp normalize_name(nil), do: nil
