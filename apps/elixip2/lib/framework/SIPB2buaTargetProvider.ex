@@ -69,7 +69,13 @@ defmodule SIP.B2bua.TargetProvider do
       * `aor: %SIP.Uri{}` — the served AOR this attempt is for. The leg is
         stamped with it (`SIP.Dialog.set_remote_aor/2`) at EACH attempt, so the
         dialog's call state is reported under that AOR; an attempt without
-        `aor:` clears the stamp of the previous one.
+        `aor:` clears the stamp of the previous one;
+      * `webrtc: boolean` — the target's known WebRTC capability. `false`
+        clamps the peer's `_if_supported` offer ladder to its bottom rung for
+        THIS attempt only (`SIP.B2bua.Profile.attempt_ladder/2`): a target known
+        never to do WebRTC is offered plain RTP straight away, without spending
+        a refused offer to discover it. A `_required` profile or no profile at
+        all is untouched, and the next target is clamped by its own flag.
     * `{:wait, ms}` — nobody is available; the caller **waits** and the scenario
       asks again in `ms`. This is what separates a queue from a list of
       fallbacks: without it an empty queue reads as exhausted and the call is

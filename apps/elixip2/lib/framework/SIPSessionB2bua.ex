@@ -981,6 +981,15 @@ defmodule SIP.Session.B2bua do
     end
   end
 
+  # The top rung of an attempt's ladder, and `nil` when it has none — the
+  # attempt_ladder/2 counterpart of first_rung/1.
+  defp attempt_top([rung | _]), do: rung
+  defp attempt_top([]), do: nil
+
+  # The rungs an attempt's ladder has left after its top.
+  defp attempt_rest([_ | rest]), do: rest
+  defp attempt_rest([]), do: []
+
   # Signalling relay: the SDP crosses verbatim and there is nothing to set up.
   defp setup_media(sip_ctx, _req, false, _rung, _peer), do: {:ok, sip_ctx}
 
@@ -1448,6 +1457,7 @@ defmodule SIP.Session.B2bua do
     hunt = %Hunt{hunt | waiting: false, ring_timeout: Keyword.get(opts, :ring_timeout)}
     sip_ctx = put_hunt(sip_ctx, hunt)
     aor = Keyword.get(opts, :aor)
+    webrtc = attempt_webrtc(opts)
 
     case outbound_leg(sip_ctx) do
       nil ->
@@ -1457,13 +1467,23 @@ defmodule SIP.Session.B2bua do
         # one. The AOR goes on the peer, which stamps the leg at creation
         # (`remote_aor:`).
         rung = Enum.map(uris, &resolve_and_mark/1)
+        peer = %Peer{hunt.peer | resolved: [rung], aor: aor}
+
+        # The attempt's own ladder (§7.5): `setup_media/5` built the first
+        # offer at the base ladder's top BEFORE the provider was asked, so a
+        # target that clamps it (`webrtc: false`) needs the offer rebuilt at
+        # its own top before the leg exists — the same work `restart_ladder/4`
+        # does for every later target. The base profile stays on the peer: each
+        # target is clamped by its own flag against it.
+        {sip_ctx, attempt} = clamp_first_offer(sip_ctx, peer, webrtc, rung)
 
         sip_ctx
         |> create_leg(
           hunt.orig_req,
-          %Peer{hunt.peer | resolved: [rung], aor: aor},
+          peer,
           hunt.media,
-          hunt.opts
+          hunt.opts,
+          attempt
         )
         |> note_progress({:serial_attempting, hd(uris), now()})
 
@@ -1474,7 +1494,7 @@ defmodule SIP.Session.B2bua do
 
         # The rung's addressing profile applies exactly as a static rung's does.
         {sip_ctx, fork_opts, profile, profiles_left, addr_profile} =
-          restart_ladder(sip_ctx, leg, uris)
+          restart_ladder(sip_ctx, leg, uris, webrtc)
 
         case call_leg(fn -> SIP.Dialog.fork_branch(leg.dialogpid, uris, fork_opts) end) do
           {:ok, new_trans} ->
@@ -1510,6 +1530,66 @@ defmodule SIP.Session.B2bua do
             |> note_progress({:serial_exhausted, now()})
             |> SIP.Context.set(:lasterr, :ok)
         end
+    end
+  end
+
+  # The `webrtc:` leg opt of this attempt (§7.5): the target's known WebRTC
+  # capability, stamped by the provider. Only `false` means something (it
+  # clamps an `_if_supported` ladder to its bottom rung, `Profile.attempt_ladder/2`);
+  # a provider's garbage must not take the call down, so anything that is not a
+  # boolean reads as absent — and says so.
+  defp attempt_webrtc(opts) do
+    case Keyword.get(opts, :webrtc) do
+      flag when is_boolean(flag) ->
+        flag
+
+      nil ->
+        nil
+
+      other ->
+        Logger.warning(
+          module: __MODULE__,
+          message: "b2bua: provider returned webrtc: #{inspect(other)}; reading it as absent"
+        )
+
+        nil
+    end
+  end
+
+  # The ladder the FIRST attempt of a provider hunt walks, and the context with
+  # the offer rebuilt at its top when the attempt clamps the base one. The base
+  # offer was built by `setup_media/5` before the provider was asked, at the
+  # base ladder's top; a clamped attempt must not be dialled with it. On a
+  # rebuild failure the attempt keeps the base ladder and its offer, as
+  # `restart_ladder/4` does for later targets — rung rather than not rung.
+  defp clamp_first_offer(sip_ctx, %Peer{} = peer, webrtc, rung) do
+    base = Profile.ladder(peer.profile)
+    attempt = Profile.attempt_ladder(peer.profile, webrtc)
+
+    if attempt != base and attempt != [] do
+      case regenerate_offer(sip_ctx, hd(attempt), rung_profile(rung)) do
+        {:ok, sip_ctx, _offer} ->
+          Logger.info(
+            module: __MODULE__,
+            message:
+              "b2bua: the first target carries webrtc: false; the offer is rebuilt at " <>
+                "#{inspect(hd(attempt))} instead of #{inspect(hd(base))}"
+          )
+
+          {sip_ctx, attempt}
+
+        {:error, sip_ctx, reason} ->
+          Logger.warning(
+            module: __MODULE__,
+            message:
+              "b2bua: cannot rebuild the offer at #{inspect(hd(attempt))} for the first " <>
+                "target (#{inspect(reason)}); it keeps the #{inspect(peer.profile)} offer"
+          )
+
+          {sip_ctx, base}
+      end
+    else
+      {sip_ctx, attempt}
     end
   end
 
@@ -1560,7 +1640,15 @@ defmodule SIP.Session.B2bua do
     sip_ctx
   end
 
-  defp create_leg(sip_ctx, req, peer, media, opts) do
+  # `attempt_ladder` is the ladder THIS attempt walks (§7.5): the peer's base
+  # ladder for a static peer, the clamped one for a provider target that
+  # carries `webrtc: false`. It is what the leg records as its `profile` /
+  # `profiles_left`, so the fallback walks the attempt's ladder, not the base
+  # one. The base profile stays on the peer for the next attempt to clamp
+  # against.
+  defp create_leg(sip_ctx, req, peer, media, opts, attempt_ladder \\ nil) do
+    attempt_ladder = attempt_ladder || Profile.ladder(peer.profile)
+
     case prepare_forward(sip_ctx, req, opts) do
       {:error, reason} ->
         fail(sip_ctx, {:b2bua, reason})
@@ -1595,14 +1683,26 @@ defmodule SIP.Session.B2bua do
                   siblings,
                   untried,
                   media,
-                  opts
+                  opts,
+                  attempt_ladder
                 )
             end
         end
     end
   end
 
-  defp start_outbound_dialog(sip_ctx, orig_req, fwd, peer, target, siblings, untried, media, opts) do
+  defp start_outbound_dialog(
+         sip_ctx,
+         orig_req,
+         fwd,
+         peer,
+         target,
+         siblings,
+         untried,
+         media,
+         opts,
+         attempt_ladder
+       ) do
     timeout = Keyword.get(opts, :timeout, Map.get(@default_timeouts, fwd.method, 60))
 
     # NOT SIP.Session.send_sip_request/3: that one routes through
@@ -1619,7 +1719,7 @@ defmodule SIP.Session.B2bua do
     # profile has one rung and therefore changes nothing.
     forking =
       untried != [] or provider_of(peer) != nil or
-        length(Profile.ladder(peer.profile)) > 1
+        length(attempt_ladder) > 1
 
     sibling_uris = Enum.map(siblings, &branch_uri(fwd, &1, peer))
 
@@ -1645,8 +1745,8 @@ defmodule SIP.Session.B2bua do
           method: fwd.method,
           initial_trans: trans_pid,
           media: media,
-          profile: first_rung(peer),
-          profiles_left: Enum.drop(Profile.ladder(peer.profile), 1),
+          profile: attempt_top(attempt_ladder),
+          profiles_left: attempt_rest(attempt_ladder),
           addr_profile: rung_profile([target | siblings])
         }
 
@@ -3177,6 +3277,11 @@ defmodule SIP.Session.B2bua do
   # them. Every rung of targets starts at the top of it: a profile was refused by
   # one device, which says nothing about the next.
   #
+  # `webrtc` is the attempt's own flag (§7.5): a provider target that carries
+  # `webrtc: false` walks the base ladder clamped to its bottom rung
+  # (`Profile.attempt_ladder/2`), the others walk the base ladder whole. The
+  # base profile is read off the leg's peer, which the clamp never rewrites.
+  #
   # Without this, one desk phone answering 488 would leave the browser contact
   # behind it an AVP offer — which it refuses too, with no rung left to recover
   # with. A contact would be unreachable because another contact of the same AOR
@@ -3196,11 +3301,11 @@ defmodule SIP.Session.B2bua do
   #
   # Either way the work is the same: drop the endpoint, build another. Which is why
   # this is one function and not two.
-  defp restart_ladder(sip_ctx, %Leg{peer: peer} = leg, rung) do
+  defp restart_ladder(sip_ctx, %Leg{peer: peer} = leg, rung, webrtc \\ nil) do
     addr = rung_profile(rung)
     addr_changed? = addr != leg.addr_profile
 
-    case Profile.ladder(peer.profile) do
+    case Profile.attempt_ladder(peer.profile, webrtc) do
       [] when not addr_changed? ->
         {sip_ctx, [], nil, [], leg.addr_profile}
 

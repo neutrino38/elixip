@@ -16,6 +16,11 @@ defmodule SIP.B2bua.Profile do
   `nil` — the default — is **not** a rung. It means the ladder is not in play at
   all: the offer is built from the peer's `outbound:` media options exactly as it
   was before P5, which is what keeps every scenario written before it unchanged.
+
+  A provider target may clamp the ladder for its own attempt only, with the
+  `webrtc:` attempt option of `SIP.B2bua.TargetProvider.next_target/3` — see
+  `attempt_ladder/2`. The base profile stays on the peer; the clamp never
+  rewrites it.
   """
 
   @type rung :: :webrtc | :avpf | :avp
@@ -43,6 +48,37 @@ defmodule SIP.B2bua.Profile do
   def ladder(:webrtc_if_supported), do: @ladder
   def ladder(:avpf_if_supported), do: [:avpf, :avp]
   def ladder(_other), do: []
+
+  @doc """
+  The ladder ONE ATTEMPT walks: the peer's base ladder, clamped by the
+  attempt's `webrtc:` flag — the option a `SIP.B2bua.TargetProvider` may carry
+  in the `opts` of `next_target/3`.
+
+  A target known never to do WebRTC (`webrtc: false`) is offered the bottom
+  rung straight away, without spending a refused offer to discover it: an
+  `_if_supported` ladder collapses to its last rung (`:avp` for every ladder
+  today). A `_required` profile is one rung and stays one rung — an explicit
+  scenario choice outranks the target's flag — and so does `nil`, where no
+  offer is generated at all and the flag has nothing to act on. Any value but
+  `false` (absent, `true`) leaves the base ladder untouched.
+
+  The clamp is per attempt: the next target the provider hands out is clamped
+  by ITS OWN flag, against the peer's base profile — which is why the base
+  profile stays on the peer and this function exists rather than a rewritten
+  peer.
+  """
+  @spec attempt_ladder(t(), boolean() | nil) :: [rung()]
+  def attempt_ladder(profile, webrtc \\ nil)
+
+  def attempt_ladder(profile, false) do
+    case ladder(profile) do
+      [] -> []
+      [rung] -> [rung]
+      rungs -> [List.last(rungs)]
+    end
+  end
+
+  def attempt_ladder(profile, _webrtc), do: ladder(profile)
 
   @doc """
   Is this a profile we know? Used at leg creation, so an unknown one is refused
