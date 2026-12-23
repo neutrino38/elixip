@@ -402,6 +402,13 @@ only moves to the next *target* once the ladder has bottomed out, and each new
 target starts at the top of it again — what one phone refused says nothing about
 the next one.
 
+A provider target may know more than the peer does: its attempt options carry
+`webrtc: false` when the device never does WebRTC, and that attempt is offered
+the bottom rung straight away — the ladder clamped for that attempt only, the
+base profile untouched for the next target (`SIP.B2bua.Profile.attempt_ladder/2`).
+A `_required` profile outranks the flag, and with no profile there is no offer to
+clamp.
+
 Two things a scenario owes for this to work: leave `webrtc:` out of `outbound:`
 (writing it there fixes what the ladder is there to discover), and ask
 `b2bua_hunting?/0` before concluding anything on a `>= 300` — a relayed 488 with
@@ -865,7 +872,11 @@ What is worth noticing:
   `{:ok, uri}`, `{:ok, uri, ring_timeout: ms}`, `{:wait, ms}` (nobody free —
   Alice waits and we ask again later) or `:exhausted`; `attempt_ended/3` tells it
   how the attempt it handed out ended, which is what releases the reservation it
-  made — including `:abandoned` when Alice gives up.
+  made — including `:abandoned` when Alice gives up. The attempt options may
+  also carry `aor:` (the served AOR the leg is stamped with) and `webrtc:` —
+  `false` clamps the peer's `_if_supported` offer ladder to its bottom rung for
+  that attempt only: a target known never to do WebRTC is offered plain RTP
+  straight away. See [Offer profiles](#offer-profiles).
 
 ## Scenario webrtc-gw.exs
 

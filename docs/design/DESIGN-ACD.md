@@ -267,11 +267,24 @@ What the dedicated domain costs:
 | `autopause` | `false` | pause an agent who lets a call ring out |
 | `announce` | 0 | seconds between two announcements; 0 is none |
 
-A member is `%{aor:, autopaused:, autologin:}`: a full AOR, `alice@example.com`,
-on a domain this node serves, the queue's own `autopaused` flag, and its login
-mode — `autologin: true` means register = login (`register-agent.exs`),
-`false` (the default) means login by SUBSCRIBE (`subscribe-agent.exs`).
-The members of one queue may be on several domains.
+A member is `%{aor:, autopaused:, autologin:, webrtc:}` (plus the `ext_proxy1` /
+`ext_proxy2` slugs of an external agent, `acd-proxy-exterieur.md`): a full AOR,
+`alice@example.com`, on a domain this node serves, the queue's own `autopaused`
+flag, its login mode — `autologin: true` means register = login
+(`register-agent.exs`), `false` (the default) means login by SUBSCRIBE
+(`subscribe-agent.exs`) — and its `webrtc` flag, `true` by default: whether the
+agent's device is known to do WebRTC. The members of one queue may be on
+several domains.
+
+**`webrtc: false` — a device that never does WebRTC.** When a call reaches the
+queue through a media server with an offer-profile ladder (the block's
+`:profile` option, §9), the queue server stamps the flag on each attempt it
+hands out (`webrtc:` in the attempt options, [DESIGN-FRAMEWORK.md](DESIGN-FRAMEWORK.md)
+§5.8): the framework offers that member plain SIP/RTP straight away instead of
+offering WebRTC first and walking down on a 488. The flag is data about the
+member, stamped unconditionally — it is inert when no offer is generated (a
+signalling relay), and each attempt is clamped by its own flag against the
+peer's base profile.
 
 **`round_robin`**: the member after the last one offered a call, in member
 order.
@@ -441,6 +454,21 @@ the call are answered by the block itself (404/480/503/500). `acd.exs` is
 rewritten on it; `queue-with-auth.exs` adds `AuthDb.SBB.authenticate(realm:
 @realm)` in front, `@realm` choosing the challenged domain (nil: the served
 domain, `:from_domain`: the caller's own, or an explicit domain).
+
+**Media relay.** Two options extend the block past the signalling relay:
+
+- `media: {:mediaserver, …}` — both legs terminate their media on a media
+  server. The block connects the plane itself when the host has not connected
+  one already (the `acd-media.exs` pattern), answers 503 when there is none,
+  and releases what it connected on every exit that does not hand a live call
+  over (`cleanup/1`); from the `:connected` return on, the plane is the host's
+  to bridge and release;
+- `profile: :webrtc_if_supported` — every attempt walks the offer ladder of
+  `webrtc-gw.exs` ([DESIGN-FRAMEWORK.md](DESIGN-FRAMEWORK.md) §5.8): WebRTC
+  presumed on the agent, a 488 walking down to plain SIP, none of it visible to
+  the caller. Only meaningful with `media:` set — refused otherwise — and each
+  attempt is clamped by the rung member's `webrtc` flag (§4): a member declared
+  `webrtc: false` is offered plain SIP/RTP straight away.
 
 ## 10. Configuration
 
