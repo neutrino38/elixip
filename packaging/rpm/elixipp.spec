@@ -10,7 +10,7 @@
 
 Name:           elixipp
 Version:        1.10.2
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        SIP scenario test tool driven by the Finite State Language
 License:        BUSL-1.1
 URL:            https://github.com/neutrino38/elixip
@@ -46,6 +46,10 @@ install -D -m 0755 bin/elixipp %{buildroot}%{_bindir}/elixipp
 %{_bindir}/elixipp
 
 %changelog
+* Sat Dec 19 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.2-2
+- Rebuilt with kelixip 1.10.2-2: the shared elixip2 stack reports
+  {:answered, uri} to a TargetProvider when a target takes the call (the
+  hunt closes on the answer). Scenario-code change: none.
 * Sat Dec 19 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.2-1
 - Released together with kelixip 1.10.2-1. No scenario-code change.
 - User-Agent is now Elixipp-1.10.2.
