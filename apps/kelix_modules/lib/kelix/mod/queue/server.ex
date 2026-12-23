@@ -862,10 +862,10 @@ defmodule Kelix.Mod.Queue.Server do
   @doc """
   The members as the live view reads them (lot A7): the flags of the state
   file — including the `ext_proxy1` / `ext_proxy2` slugs of an external agent
-  (acd-proxy-exterieur.md) — and each member's live `state`, which an invalid
-  external member renders as `:invalid` before the autopause override (lot A9).
-  The service answers the same rows when a queue's server is down (`base_row`),
-  so a pushed row never changes shape.
+  (acd-proxy-exterieur.md) and the `webrtc` capability flag — and each member's
+  live `state`, which an invalid external member renders as `:invalid` before
+  the autopause override (lot A9). The service answers the same rows when a
+  queue's server is down (`base_row`), so a pushed row never changes shape.
   """
   @spec member_rows([Kelix.Mod.Queue.Member.t()]) :: [map()]
   def member_rows(members) do
@@ -878,6 +878,7 @@ defmodule Kelix.Mod.Queue.Server do
         autologin: m.autologin,
         ext_proxy1: m.ext_proxy1,
         ext_proxy2: m.ext_proxy2,
+        webrtc: m.webrtc,
         state: if(folded == :invalid, do: :invalid, else: if(m.autopaused, do: :paused, else: folded))
       }
     end

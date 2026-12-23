@@ -6,9 +6,9 @@ defmodule Kelix.Mod.Queue.Store do
 
   One JSON file (`/var/lib/kelixip/queues.json` by default), read once at start
   and rewritten whole on every change. It holds definitions, members and a
-  member's `autopause`, `autologin` and `ext_proxy1` / `ext_proxy2` flags —
-  **no runtime state**: no login, no waiting call, no counter, no wrap-up
-  timer, no `invalid` reason (computed at read, `acd-proxy-exterieur.md`). The encoder names the fields
+  member's `autopause`, `autologin`, `webrtc` and `ext_proxy1` / `ext_proxy2`
+  flags — **no runtime state**: no login, no waiting call, no counter, no
+  wrap-up timer, no `invalid` reason (computed at read, `acd-proxy-exterieur.md`). The encoder names the fields
   it writes, one by one, so a field added to the struct is absent from the
   file until someone decides it belongs there.
 
@@ -69,7 +69,8 @@ defmodule Kelix.Mod.Queue.Store do
             "autopaused" => m.autopaused,
             "autologin" => m.autologin,
             "ext_proxy1" => m.ext_proxy1,
-            "ext_proxy2" => m.ext_proxy2
+            "ext_proxy2" => m.ext_proxy2,
+            "webrtc" => m.webrtc
           }
     end)
   end

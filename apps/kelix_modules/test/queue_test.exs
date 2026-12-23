@@ -7,7 +7,7 @@ defmodule Kelix.Mod.QueueTest do
   use ExUnit.Case, async: false
 
   alias Kelix.Mod.Queue
-  alias Kelix.Mod.Queue.{Definition, Store}
+  alias Kelix.Mod.Queue.{Definition, Member, Store}
 
   @domain "example.com"
   @acd_domain "acd.example.com"
@@ -214,6 +214,76 @@ defmodule Kelix.Mod.QueueTest do
 
       assert msg =~ "autologin"
     end
+
+    test "the webrtc flag: true by default, false declares a device that never does WebRTC" do
+      add = %{"domain" => @acd_domain, "slug" => "support", "aor" => "alice@example.com"}
+
+      # no flag: the device is presumed to do WebRTC
+      assert {:ok, q} = control("member add", add)
+      assert [%{aor: "alice@example.com", webrtc: true}] = q.members
+
+      # kelictl's strings and the API's booleans are read the same
+      assert {:ok, _} = control("create", %{"domain" => @acd_domain, "slug" => "sales"})
+
+      assert {:ok, q} =
+               control("member add", %{
+                 "domain" => @acd_domain,
+                 "slug" => "sales",
+                 "aor" => "alice@example.com",
+                 "webrtc" => "false"
+               })
+
+      assert [%{aor: "alice@example.com", webrtc: false}] = q.members
+
+      assert {:ok, q} =
+               control("member add", %{
+                 "domain" => @acd_domain,
+                 "slug" => "sales",
+                 "aor" => "bob@example.com",
+                 "webrtc" => false
+               })
+
+      assert [
+               %{aor: "alice@example.com", webrtc: false},
+               %{aor: "bob@example.com", webrtc: false}
+             ] = Enum.sort_by(q.members, & &1.aor)
+
+      # a value that is not a boolean is refused
+      assert {:error, msg} =
+               control("member add", %{
+                 "domain" => @acd_domain,
+                 "slug" => "sales",
+                 "aor" => "carol@example.com",
+                 "webrtc" => "yes"
+               })
+
+      assert msg =~ "webrtc"
+
+      # member update changes the flag; an absent key keeps it
+      assert {:ok, q} =
+               control("member update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "sales",
+                 "aor" => "alice@example.com",
+                 "webrtc" => "true"
+               })
+
+      assert [
+               %{aor: "alice@example.com", webrtc: true},
+               %{aor: "bob@example.com", webrtc: false}
+             ] = Enum.sort_by(q.members, & &1.aor)
+
+      assert {:ok, q} =
+               control("member update", %{
+                 "domain" => @acd_domain,
+                 "slug" => "sales",
+                 "aor" => "bob@example.com",
+                 "autologin" => "true"
+               })
+
+      assert [%{aor: "bob@example.com", webrtc: false, autologin: true}] =
+               Enum.filter(q.members, &(&1.aor == "bob@example.com"))
+    end
   end
 
   describe "the queue follows its domain" do
@@ -350,7 +420,8 @@ defmodule Kelix.Mod.QueueTest do
           "domain" => @acd_domain,
           "slug" => "support",
           "aor" => "alice@example.com",
-          "autologin" => "true"
+          "autologin" => "true",
+          "webrtc" => "false"
         })
 
       assert {:ok, [q]} = Store.load(path)
@@ -362,7 +433,26 @@ defmodule Kelix.Mod.QueueTest do
       assert q.retry == 3
       assert q.autopause == true
       assert q.announce == 30
-      assert [%{aor: "alice@example.com", autopaused: false, autologin: true}] = q.members
+
+      assert [
+               %Member{
+                 aor: "alice@example.com",
+                 autopaused: false,
+                 autologin: true,
+                 webrtc: false
+               }
+             ] = q.members
+    end
+
+    @tag content: ~s({"version": 1, "queues": [
+             {"domain": "acd.example.com", "slug": "support", "members": [{"aor": "alice@example.com", "autologin": true}]}]})
+    test "a file written before the webrtc flag reads it as true" do
+      assert [
+               %Definition{
+                 slug: "support",
+                 members: [%Member{aor: "alice@example.com", autologin: true, webrtc: true}]
+               }
+             ] = Queue.queues()
     end
   end
 

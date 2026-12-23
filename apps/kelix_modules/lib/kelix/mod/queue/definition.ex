@@ -15,7 +15,14 @@ defmodule Kelix.Mod.Queue.Member do
       reached through that proxy, not through the registrar, and its presence
       is read on the queue's domain, where the proxy reports it. `ext_proxy2`
       is the fallback. A member without `ext_proxy1` is a local agent,
-      unchanged.
+      unchanged;
+    * `webrtc` — whether the agent's device is known to do WebRTC (default
+      `true`). When a call reaches the queue through a media server with an
+      offer-profile ladder (the SBB's `:profile` option, `webrtc-gw.exs`
+      style), the ACD stamps the flag on each attempt: a member with
+      `webrtc: false` is offered plain SIP/RTP straight away instead of being
+      offered WebRTC first and falling back on a 488. The flag is inert when
+      no offer is generated (a signalling relay).
 
   Login, presence, call occupancy and wrap-up are runtime state and never
   reach the file.
@@ -27,14 +34,16 @@ defmodule Kelix.Mod.Queue.Member do
             autopaused: false,
             autologin: false,
             ext_proxy1: nil,
-            ext_proxy2: nil
+            ext_proxy2: nil,
+            webrtc: true
 
   @type t :: %__MODULE__{
           aor: String.t(),
           autopaused: boolean(),
           autologin: boolean(),
           ext_proxy1: String.t() | nil,
-          ext_proxy2: String.t() | nil
+          ext_proxy2: String.t() | nil,
+          webrtc: boolean()
         }
 
   # The shape a proxy slug must have — the same reading the queue slugs use.
@@ -46,34 +55,39 @@ defmodule Kelix.Mod.Queue.Member do
   `"false"` from kelictl) to set the agent's login mode; absent leaves the
   default, login by SUBSCRIBE. It may also carry `"ext_proxy1"` /
   `"ext_proxy2"` (slugs of `sip-proxy` servers of the queue's domain) to
-  declare an external agent; an empty string clears the field.
+  declare an external agent; an empty string clears the field. And `"webrtc"`
+  (a boolean, or `"true"` / `"false"`) to declare an agent whose device never
+  does WebRTC; absent leaves the default, `true`.
   """
   @spec parse(term(), map()) :: {:ok, t()} | {:error, String.t()}
   def parse(value, fields \\ %{}) when is_map(fields) do
     with {:ok, %__MODULE__{} = member} <- parse_aor(value),
-         {:ok, member} <- parse_autologin(member, fields),
+         {:ok, member} <- parse_bool(member, fields, "autologin"),
+         {:ok, member} <- parse_bool(member, fields, "webrtc"),
          {:ok, member} <- parse_proxy(member, fields, "ext_proxy1"),
          {:ok, member} <- parse_proxy(member, fields, "ext_proxy2") do
       {:ok, member}
     end
   end
 
-  defp parse_autologin(member, fields) do
-    case Map.fetch(fields, "autologin") do
+  # A boolean field: absent leaves the field as it was, `true` / `false` (or
+  # the strings kelictl gives) set it, anything else is refused.
+  defp parse_bool(member, fields, key) do
+    case Map.fetch(fields, key) do
       :error ->
         {:ok, member}
 
       {:ok, v} when is_boolean(v) ->
-        {:ok, %{member | autologin: v}}
+        {:ok, Map.put(member, String.to_existing_atom(key), v)}
 
       {:ok, "true"} ->
-        {:ok, %{member | autologin: true}}
+        {:ok, Map.put(member, String.to_existing_atom(key), true)}
 
       {:ok, "false"} ->
-        {:ok, %{member | autologin: false}}
+        {:ok, Map.put(member, String.to_existing_atom(key), false)}
 
       {:ok, v} ->
-        {:error, "autologin must be true or false, got #{inspect(v)}"}
+        {:error, "#{key} must be true or false, got #{inspect(v)}"}
     end
   end
 
@@ -142,13 +156,15 @@ defmodule Kelix.Mod.Queue.Member do
 
   @doc """
   Apply the editable fields of `fields` to an existing member — what
-  `queue member update` changes: `autologin`, `ext_proxy1`, `ext_proxy2`. A key
-  absent keeps the current value, an empty `ext_proxy` clears it (the same
-  reading as `parse/2`). The AOR and the `autopaused` flag never change.
+  `queue member update` changes: `autologin`, `webrtc`, `ext_proxy1`,
+  `ext_proxy2`. A key absent keeps the current value, an empty `ext_proxy`
+  clears it (the same reading as `parse/2`). The AOR and the `autopaused` flag
+  never change.
   """
   @spec update(t(), map()) :: {:ok, t()} | {:error, String.t()}
   def update(%__MODULE__{} = member, fields) when is_map(fields) do
-    with {:ok, member} <- parse_autologin(member, fields),
+    with {:ok, member} <- parse_bool(member, fields, "autologin"),
+         {:ok, member} <- parse_bool(member, fields, "webrtc"),
          {:ok, member} <- parse_proxy(member, fields, "ext_proxy1"),
          {:ok, member} <- parse_proxy(member, fields, "ext_proxy2") do
       {:ok, member}
@@ -226,7 +242,8 @@ defmodule Kelix.Mod.Queue.Definition do
             autopaused: m.autopaused,
             autologin: m.autologin,
             ext_proxy1: m.ext_proxy1,
-            ext_proxy2: m.ext_proxy2
+            ext_proxy2: m.ext_proxy2,
+            webrtc: m.webrtc
           }
     end)
   end

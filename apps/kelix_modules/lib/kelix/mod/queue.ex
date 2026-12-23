@@ -227,7 +227,7 @@ defmodule Kelix.Mod.Queue do
           kind: :detail,
           fields:
             ~w(domain slug strategy ring_timeout wrapup max_wait join_empty retry autopause announce),
-          nested: %{"members" => %{columns: ~w(aor autopaused autologin ext_proxy1 ext_proxy2)}}
+          nested: %{"members" => %{columns: ~w(aor autopaused autologin ext_proxy1 ext_proxy2 webrtc)}}
         },
         help: "Show one queue: its definition and its members"
       },
@@ -262,6 +262,13 @@ defmodule Kelix.Mod.Queue do
                 help: "true: a REGISTER logs the agent in; false (default): login by SUBSCRIBE"
               },
               %{
+                name: "webrtc",
+                required: false,
+                help:
+                  "false: the agent's device never does WebRTC — offered plain SIP/RTP " <>
+                    "straight away when the queue relays media (default: true)"
+              },
+              %{
                 name: "ext_proxy1",
                 required: false,
                 help:
@@ -291,6 +298,13 @@ defmodule Kelix.Mod.Queue do
                 help: "true: a REGISTER logs the agent in; false: login by SUBSCRIBE (absent: kept)"
               },
               %{
+                name: "webrtc",
+                required: false,
+                help:
+                  "false: the agent's device never does WebRTC — offered plain SIP/RTP " <>
+                    "straight away when the queue relays media (absent: kept)"
+              },
+              %{
                 name: "ext_proxy1",
                 required: false,
                 help:
@@ -303,7 +317,8 @@ defmodule Kelix.Mod.Queue do
                 help: "fallback proxy slug (absent: kept, empty: cleared)"
               }
             ],
-        help: "Change a member's own fields (autologin, ext_proxy1, ext_proxy2); the fields not given are kept"
+        help:
+          "Change a member's own fields (autologin, webrtc, ext_proxy1, ext_proxy2); the fields not given are kept"
       },
       %{
         name: "member rm",
@@ -1135,8 +1150,8 @@ defmodule Kelix.Mod.Queue do
     end
   end
 
-  # Edit a member's own fields — autologin, ext_proxy1, ext_proxy2 — the AOR
-  # and the autopause flag never change, and the fields not given are kept. The
+  # Edit a member's own fields — autologin, webrtc, ext_proxy1, ext_proxy2 — the
+  # AOR and the autopause flag never change, and the fields not given are kept. The
   # sync that follows re-computes the `invalid` reasons and moves the AOR
   # attachments to the proxies the member now declares
   # (acd-proxy-exterieur.md).
