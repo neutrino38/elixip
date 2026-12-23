@@ -322,9 +322,12 @@ call terminates. It applies to queue calls only.
 scenarios: `register-agent.exs` calls them without `queue:` (the REGISTER
 vector), `subscribe-agent.exs` with `queue: "support"` (the SUBSCRIBE vector).
 
-The peer carries `provider: {Kelix.Mod.Queue, server}`, `fork: :serial` and
-`notify_progress: true`. The script reads the hunt through the progress events
-it already knows.
+The peer carries `provider: {Kelix.Mod.Queue, server}`, `fork: :serial`,
+`notify_progress: true` and `retry_on: [400..599, 603]` — the framework's
+default retry range stops at 599, and a handset that presses Decline sends a
+603, which would otherwise be relayed to the caller and cut the call instead
+of ringing the next agent. The script reads the hunt through the progress
+events it already knows.
 
 **Login.** An agent logs in with
 

@@ -260,4 +260,43 @@ defmodule Kelix.Mod.Queue.WithAuthScriptTest do
     assert_receive {:sip_mockup, {:response_sent, 404, _}}, 5_000
     refute_receive {:sip_mockup, {:request_sent, :INVITE, _}}, 300
   end
+
+  # The traced field case: an agent's handset refuses with 603 Decline. The
+  # framework's default retry range stops at 599 (6xx is a "global" refusal
+  # that stops a search, RFC 3261 §16.7 — right for one user's phones, wrong
+  # for a queue whose targets are different agents), so unless the queue's
+  # peer says otherwise the 603 is relayed to the caller and the hunt ends:
+  # the call is cut instead of being offered to the next agent.
+  test "an agent refusing with 603 Decline does not cut the call: the next agent rings" do
+    {_aor_bob, bob_handset} = agent("bob-wr", "wr-bob")
+    {_aor_cleo, cleo_handset} = agent("cleo-wr", "wr-cleo")
+    alice_tp = peer!(handset("alice", "wr-a"))
+    bob_tp = peer!(bob_handset)
+    cleo_tp = peer!(cleo_handset)
+
+    Mockup.inject(alice_tp, invite("wr-a", "wr-call-1", @slug))
+    assert_receive {:sip_mockup, {:response_sent, 407, challenge}}, 5_000
+
+    auth = invite("wr-a", "wr-call-1", @slug, 2, challenge.proxyauthenticate)
+    Mockup.inject(alice_tp, auth)
+
+    assert_receive {:sip_mockup, {:response_sent, 180, _}}, 5_000
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, first}}, 5_000
+
+    by_user = %{"bob-wr" => bob_tp, "cleo-wr" => cleo_tp}
+
+    # the first agent pressed Decline: 603
+    Manual.simulate(Map.fetch!(by_user, first.ruri.userpart), 603, 0)
+
+    # the call is not cut: no final answer goes to the caller…
+    refute_receive {:sip_mockup, {:response_sent, 603, _}}, 500
+    refute_receive {:sip_mockup, {:response_sent, 480, _}}, 500
+
+    # …and the other agent is rung for the same call
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, second}}, 5_000
+    assert second.ruri.userpart != first.ruri.userpart
+
+    Manual.simulate(Map.fetch!(by_user, second.ruri.userpart), 200, 0)
+    assert_receive {:sip_mockup, {:response_sent, 200, _}}, 5_000
+  end
 end

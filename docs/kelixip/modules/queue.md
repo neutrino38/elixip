@@ -55,12 +55,22 @@ peer(sip_ctx, slug, opts \\ []) :: {:ok, %SIP.B2bua.Peer{}} | {:error, :unknown_
 
 The peer to forward a call to, to hunt in the queue `slug` of the context's
 (ACD) domain. The peer carries `provider: {Kelix.Mod.Queue, {domain, slug}}`,
-`fork: :serial` and `notify_progress: true`. `{:error, :unknown_queue}` when no
-such queue exists, `{:error, :empty}` when no agent is logged in.
+`fork: :serial`, `notify_progress: true` and `retry_on: [400..599, 603]`.
+`{:error, :unknown_queue}` when no such queue exists, `{:error, :empty}` when
+no agent is logged in.
+
+`retry_on` widens the framework's default (`400..599`) with `603 Decline`: the
+default stops a hunt on a 6xx (a "global" refusal, RFC 3261 §16.7 — right for
+one user's phones), but a queue's targets are different agents, and a handset
+that presses Decline sends a 603. Without it the 603 is relayed to the caller
+and the call is cut; with it the refusal is reported `{:rejected, uri, 603}`
+and the agent joins the call's `tried` round, as for a 486, so the next agent
+rings.
 
 `opts` may carry `profile:` — an offer profile of `SIP.B2bua.Profile` set on the
 peer, so every attempt walks its ladder (a media-relay call, `webrtc-gw.exs`
-style) — and `fallback_on:`, the codes that walk it down (488 by default). Each
+style) — `fallback_on:`, the codes that walk it down (488 by default), and
+`retry_on:`, the codes the hunt moves on for (the default above). Each
 attempt is additionally clamped by the rung member's own `webrtc` flag (below).
 
 ### `Queue.SBB.queue/1` (block) and `announcement/3`
