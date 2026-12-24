@@ -83,17 +83,48 @@ defmodule SIP.Transport.WSS do
 
   # Inbound connection — %Socket.Web{} already upgraded; reader not yet started.
   def init({:inbound, ws_socket, localip, localport, peer_ip, peer_port}) do
-    state = %{
+    state = inbound_state(ws_socket, localip, localport, peer_ip, peer_port)
+    {:ok, SIP.Transport.PreAuth.start(state, :wss_preauth_timeout)}
+  end
+
+  # Inbound raw TLS socket whose TLS and WebSocket handshakes share one deadline.
+  def init(
+        {:handshake, ssl_socket, localip, localport, peer_ip, peer_port, handshake_timeout,
+         preauth_timeout}
+      ) do
+    init(
+      {:handshake, ssl_socket, localip, localport, peer_ip, peer_port, handshake_timeout,
+       preauth_timeout, []}
+    )
+  end
+
+  def init(
+        {:handshake, ssl_socket, localip, localport, peer_ip, peer_port, handshake_timeout,
+         preauth_timeout, options}
+      )
+      when is_list(options) do
+    state =
+      ssl_socket
+      |> inbound_state(localip, localport, peer_ip, peer_port)
+      |> Map.put(:handshake_deadline, SIP.Transport.Handshake.deadline(handshake_timeout))
+      |> Map.put(:preauth_timeout, preauth_timeout)
+      |> Map.put(:listener_pid, Keyword.get(options, :listener_pid))
+      |> Map.put(:upperlayer, Keyword.get(options, :upperlayer))
+
+    {:ok, SIP.Transport.PreAuth.start(state, :wss_preauth_timeout)}
+  end
+
+  defp inbound_state(socket, localip, localport, peer_ip, peer_port) do
+    %{
       t_isreliable: true,
+      ready: false,
       upperlayer: nil,
       destip: peer_ip,
       destport: peer_port,
-      socket: ws_socket,
+      socket: socket,
       localip: localip,
       localport: localport
     }
-
-    {:ok, state}
   end
 
   # Set the upper layer handler for transactions to process
@@ -113,6 +144,10 @@ defmodule SIP.Transport.WSS do
 
   def handle_call(:getlocalipandport, _from, state) do
     {:reply, {:ok, state.localip, state.localport}, state}
+  end
+
+  def handle_call({:sendmsg, _msgstr, _destip, _destport}, _from, %{ready: false} = state) do
+    {:reply, :transporterror, state}
   end
 
   @spec handle_call({:sendmsg, binary(), :inet.ip_address(), :inet.port_number()}, any(), map()) ::
@@ -137,15 +172,90 @@ defmodule SIP.Transport.WSS do
     end
   end
 
-  # Activates the WebSocket reader once WSSListener has transferred the connection.
-  # Registers self() as target_pid, spawns the Socket.Web reader process, then
-  # monitors it so that a silent reader exit (e.g. socket closed by the peer without
-  # a WS close frame) propagates to this GenServer via a :DOWN message.
+  # Run both handshakes in the connection process, under one absolute deadline.
   @impl true
+  def handle_cast(:activate_socket, %{handshake_deadline: deadline} = state) do
+    case SIP.Transport.Handshake.tls_handshake(state.socket, deadline) do
+      {:ok, ssl_socket} ->
+        case SIP.Transport.Handshake.ws_upgrade(ssl_socket, deadline) do
+          {:ok, ws_socket, peer_ip, peer_port} ->
+            activate_websocket(state, ws_socket, peer_ip, peer_port)
+
+          {:error, reason} ->
+            handshake_failed(state, reason, :ws_upgrade)
+        end
+
+      {:error, reason} ->
+        handshake_failed(state, reason, :tls_handshake)
+    end
+  end
+
   def handle_cast(:activate_socket, state) do
-    ws = Socket.Web.process(state.socket, self()) |> Socket.Web.active(true)
-    Process.monitor(ws.active_pid)
-    {:noreply, start_keepalive(%{state | socket: ws})}
+    activate_websocket(state, state.socket, state.destip, state.destport)
+  end
+
+  def handle_cast(:authenticated, state) do
+    {:noreply, SIP.Transport.PreAuth.authenticated(state)}
+  end
+
+  defp activate_websocket(state, ws_socket, peer_ip, peer_port) do
+    case SIP.Transport.ImplHelpers.prepare_activation(state) do
+      {:ok, state} ->
+        # Install the listener's latest upper layer before the reader can deliver
+        # the first WebSocket frame to this process.
+        ws = Socket.Web.process(ws_socket, self()) |> Socket.Web.active(true)
+        Process.monitor(ws.active_pid)
+
+        state = %{
+          state
+          | socket: ws,
+            destip: peer_ip,
+            destport: peer_port,
+            ready: true
+        }
+
+        state =
+          state
+          |> Map.delete(:handshake_deadline)
+          |> start_keepalive()
+          |> SIP.Transport.ImplHelpers.connection_ready()
+
+        {:noreply, state}
+
+      {:error, reason} ->
+        handshake_failed(state, reason, :listener_activation)
+    end
+  end
+
+  defp handshake_failed(state, reason, stage) do
+    Logger.warning(
+      module: __MODULE__,
+      message: "WSS #{stage} failed for #{peer(state)}: #{inspect(reason)}"
+    )
+
+    SIP.Transport.ImplHelpers.report_incident(
+      :transport_error,
+      "WSS",
+      state.destip,
+      state.destport,
+      stage
+    )
+
+    {:stop, :normal, state}
+  end
+
+  @impl true
+  def handle_info({:preauth_timeout, _token} = message, state) do
+    if SIP.Transport.PreAuth.timeout?(state, message) do
+      Logger.warning(
+        module: __MODULE__,
+        message: "WSS pre-auth deadline expired for #{peer(state)}"
+      )
+
+      {:stop, :normal, state}
+    else
+      {:noreply, state}
+    end
   end
 
   # Keep-alive tick: ping, then judge the *previous* period. `rx` is set by every
@@ -319,8 +429,15 @@ defmodule SIP.Transport.WSS do
   def terminate(_reason, state) do
     SIP.Transport.ImplHelpers.notify_transport_down(__MODULE__, state)
 
-    if not is_nil(state.socket) do
-      Socket.close(state.socket)
+    cond do
+      is_nil(state.socket) ->
+        :ok
+
+      Map.has_key?(state, :handshake_deadline) ->
+        SIP.Transport.ImplHelpers.close_transport_accept_socket(state.socket)
+
+      true ->
+        Socket.close(state.socket)
     end
   end
 end

@@ -40,9 +40,10 @@ defmodule Kelixip.MixProject do
       {:myxql, "~> 0.7"},
       # 0.23.1 floor: fixes CVE-2026-139965 (CPU exhaustion in numeric encoding)
       {:postgrex, "~> 0.23.1"},
-      # REST control API (design §10.3): a Plug.Router served by Bandit. 
-      # 1.20.4 floor: fixes CVE-2026-120287 (multipart :length not charged for framing)
-      {:plug, ">= 1.20.4 and < 2.0.0"},
+      # REST control API (design §10.3): a Plug.Router served by Bandit.
+      # 1.21.0 floor: fixes CVE-2026-155471 (local reads of Plug.Upload temp files),
+      # and retains the 1.20.4 fix for CVE-2026-120287.
+      {:plug, ">= 1.21.0 and < 2.0.0"},
       {:bandit, "~> 1.5"},
       # Observability (design §11): :telemetry events → Prometheus. The `_core`
       # /health ourselves over the existing Bandit, no second HTTP stack.

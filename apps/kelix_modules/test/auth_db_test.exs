@@ -366,6 +366,55 @@ defmodule Kelix.Mod.AuthDbTest do
                AuthDb.authenticate(req, @domain, [now: @now] ++ lookup())
     end
 
+    test "only a successful digest notifies the connection transport" do
+      req = invite(invite_auth(nonce(), []))
+
+      req = %{
+        req
+        | ruri: %SIP.Uri{req.ruri | tp_pid: self(), tp_module: SIP.Transport.TCP}
+      }
+
+      assert {:ok, _identity} = AuthDb.authenticate(req, @domain, [now: @now] ++ lookup())
+      assert_receive {:"$gen_cast", :authenticated}, 100
+
+      challenged = invite(nil) |> Map.delete(:authorization)
+
+      challenged = %{
+        challenged
+        | ruri: %SIP.Uri{challenged.ruri | tp_pid: self(), tp_module: SIP.Transport.TCP}
+      }
+
+      assert AuthDb.authenticate(challenged, @domain, lookup()) == {:requireauth, false}
+      refute_received {:"$gen_cast", :authenticated}
+    end
+
+    test "stale nonces and bad digests do not notify the connection transport" do
+      on_tcp = fn req ->
+        %{
+          req
+          | ruri: %SIP.Uri{req.ruri | tp_pid: self(), tp_module: SIP.Transport.TCP}
+        }
+      end
+
+      stale = on_tcp.(invite(invite_auth(nonce(@now), [])))
+
+      assert AuthDb.authenticate(stale, @domain, [now: @now + 100, max_age: 60] ++ lookup()) ==
+               {:requireauth, true}
+
+      refute_received {:"$gen_cast", :authenticated}
+
+      bad_auth =
+        invite_auth(nonce(), [])
+        |> Map.put("response", "00000000000000000000000000000000")
+
+      bad_digest = on_tcp.(invite(bad_auth))
+
+      assert AuthDb.authenticate(bad_digest, @domain, [now: @now] ++ lookup()) ==
+               {:reject, 403, "Forbidden"}
+
+      refute_received {:"$gen_cast", :authenticated}
+    end
+
     test "no credentials → challenge, as for a REGISTER" do
       assert AuthDb.authenticate(invite(nil) |> Map.delete(:authorization), @domain, lookup()) ==
                {:requireauth, false}
@@ -390,6 +439,19 @@ defmodule Kelix.Mod.AuthDbTest do
   end
 
   describe "identity check (the From is not proof of anything)" do
+    setup do
+      previous = Application.get_env(:kelixip, AuthDb)
+      Application.delete_env(:kelixip, AuthDb)
+
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:kelixip, AuthDb, previous),
+          else: Application.delete_env(:kelixip, AuthDb)
+      end)
+
+      :ok
+    end
+
     # A valid digest proves who holds the password, not that the From is theirs.
     defp spoofed(opts) do
       %{
@@ -421,8 +483,13 @@ defmodule Kelix.Mod.AuthDbTest do
                {:reject, 403, "Forbidden"}
     end
 
-    test ":warn lets it through (and says so), which is the shipped default" do
+    test ":warn lets an INVITE mismatch through when explicitly configured" do
       opts = [now: @now, identity_check: :warn] ++ lookup()
+      assert {:ok, %{user: @user}} = AuthDb.authenticate(spoofed(nonce: nonce()), @domain, opts)
+    end
+
+    test "an INVITE mismatch keeps the historical warn default" do
+      opts = [now: @now] ++ lookup()
       assert {:ok, %{user: @user}} = AuthDb.authenticate(spoofed(nonce: nonce()), @domain, opts)
     end
 
@@ -450,15 +517,140 @@ defmodule Kelix.Mod.AuthDbTest do
       assert AuthDb.do_registration_auth(req, @domain, opts) == :ok
     end
 
-    test "a REGISTER binding an AOR that is not the authenticated user is refused" do
+    test "a REGISTER binding another user's AOR is refused by default" do
       req = %{
         method: :REGISTER,
         to: "<sip:victim@#{@domain}>",
         authorization: auth(nonce())
       }
 
-      opts = [now: @now, identity_check: :strict] ++ lookup()
+      opts = [now: @now] ++ lookup()
       assert AuthDb.do_registration_auth(req, @domain, opts) == {:reject, 403, "Forbidden"}
+    end
+
+    for identity <- [:from, :none] do
+      test "the legacy REGISTER wrapper forces To over caller identity: #{identity}" do
+        req = %{
+          method: :REGISTER,
+          from: %SIP.Uri{userpart: @user, domain: @domain},
+          to: "<sip:victim@#{@domain}>",
+          authorization: auth(nonce())
+        }
+
+        opts = [now: @now, identity: unquote(identity)] ++ lookup()
+
+        assert AuthDb.do_registration_auth(req, @domain, opts) ==
+                 {:reject, 403, "Forbidden"}
+      end
+    end
+
+    for invalid <- [false, "invalid"] do
+      test "out-of-band identity_check #{inspect(invalid)} fails closed for REGISTER and INVITE" do
+        Application.put_env(:kelixip, AuthDb, %{identity_check: unquote(invalid)})
+        opts = [now: @now] ++ lookup()
+
+        register = %{
+          method: :REGISTER,
+          to: "<sip:#{@user}@#{@domain}>",
+          authorization: auth(nonce())
+        }
+
+        assert AuthDb.do_registration_auth(register, @domain, opts) ==
+                 {:reject, 403, "Forbidden"}
+
+        assert AuthDb.do_registration_auth(
+                 %{register | to: "<sip:victim@#{@domain}>"},
+                 @domain,
+                 opts
+               ) == {:reject, 403, "Forbidden"}
+
+        matching_invite = %{
+          spoofed(nonce: nonce())
+          | from: %SIP.Uri{userpart: @user, domain: @domain}
+        }
+
+        assert AuthDb.authenticate(matching_invite, @domain, opts) ==
+                 {:reject, 403, "Forbidden"}
+
+        assert AuthDb.authenticate(spoofed(nonce: nonce()), @domain, opts) ==
+                 {:reject, 403, "Forbidden"}
+      end
+    end
+
+    for mode <- [nil, false, :any, :stric, "strict"] do
+      test "an invalid per-call policy #{inspect(mode)} fails closed even for a matching AOR" do
+        req = %{
+          method: :REGISTER,
+          to: "<sip:#{@user}@#{@domain}>",
+          authorization: auth(nonce())
+        }
+
+        opts = [now: @now, identity_check: unquote(mode)] ++ lookup()
+        assert AuthDb.do_registration_auth(req, @domain, opts) == {:reject, 403, "Forbidden"}
+      end
+    end
+
+    test "a REGISTER compares the domain as well as the username" do
+      req = %{
+        method: :REGISTER,
+        to: "<sip:#{@user}@evil.example>",
+        authorization: auth(nonce())
+      }
+
+      opts = [now: @now] ++ lookup()
+      assert AuthDb.do_registration_auth(req, @domain, opts) == {:reject, 403, "Forbidden"}
+    end
+
+    test "a REGISTER alias folds to the nominal domain" do
+      Kelix.Test.Fixtures.serve_domains("""
+      [[domain]]
+      name = "#{@domain}"
+      aliases = ["alias.example"]
+      """)
+
+      req = %{
+        method: :REGISTER,
+        to: "<sip:#{@user}@alias.example>",
+        authorization: auth(nonce())
+      }
+
+      opts = [now: @now, identity: :to] ++ lookup()
+
+      assert {:ok, %{registration_aor: %SIP.Uri{domain: "alias.example"}}} =
+               AuthDb.authenticate(req, @domain, opts)
+    end
+
+    test "a successful REGISTER verdict carries the authorized AOR" do
+      req = %{
+        method: :REGISTER,
+        to: "<sip:#{@user}@#{@domain}>",
+        authorization: auth(nonce())
+      }
+
+      opts = [now: @now, identity: :to] ++ lookup()
+
+      assert {:ok,
+              %{
+                user: @user,
+                realm: @domain,
+                registration_aor: %SIP.Uri{userpart: @user, domain: @domain}
+              }} = AuthDb.authenticate(req, @domain, opts)
+    end
+
+    test "an explicit warn policy marks the requested trunk AOR as authorized" do
+      req = %{
+        method: :REGISTER,
+        to: "<sip:victim@#{@domain}>",
+        authorization: auth(nonce())
+      }
+
+      opts = [now: @now, identity: :to, identity_check: :warn] ++ lookup()
+
+      assert {:ok,
+              %{
+                user: @user,
+                registration_aor: %SIP.Uri{userpart: "victim", domain: @domain}
+              }} = AuthDb.authenticate(req, @domain, opts)
     end
   end
 

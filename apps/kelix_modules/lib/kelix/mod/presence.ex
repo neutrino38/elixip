@@ -201,7 +201,7 @@ defmodule Kelix.Mod.Presence do
   @impl Kelix.Module
   def describe(),
     do: %{
-      version: "1.0",
+      version: "1.1",
       exports: [
         publish: 2,
         watch: 2,
@@ -215,6 +215,7 @@ defmodule Kelix.Mod.Presence do
         registration_changed: 1,
         registration_changed: 2,
         registration_ended: 1,
+        registration_ended: 2,
         presentities: 1,
         watchers: 2,
         remove: 2,
@@ -490,7 +491,7 @@ defmodule Kelix.Mod.Presence do
   Report that a REGISTER was saved — whatever its outcome — so the presentity it
   names is open or closed from now on.
 
-  Called by the registrar script after `Kelix.Mod.Registrar.save/2`. The status is
+  Called by the registrar script after `Kelix.Mod.Registrar.save_authorized/3`. The status is
   not the script's to give: it is read off the registrar here, all the AOR's
   devices included, so an un-REGISTER from one handset leaves the subscriber open
   while another holds a binding. Watchers of the resource are pushed when the
@@ -530,21 +531,51 @@ defmodule Kelix.Mod.Presence do
   """
   @spec registration_ended(%SIP.Context{}) :: :ok | {:error, :down | :timeout}
   def registration_ended(%SIP.Context{} = sip_ctx),
-    do: report_registration(sip_ctx, sip_ctx.dialogpid)
+    do: report_registration(sip_ctx, sip_ctx.dialogpid, :from_request)
+
+  @doc """
+  Explicit-AOR form for authenticated registrar scripts. The ending report uses
+  the AOR authorized when the dialog was authenticated, never a later untrusted
+  `To`; `nil` means no registration was ever authorized and is a no-op. The AOR's
+  domain must match the context after alias folding.
+
+  The script pins `:registration_flow` only after an authorized save succeeds.
+  That flow, never the last request's, identifies the publication to withdraw. If
+  no authorized flow was pinned, the ending report still updates the registration
+  but does not unpublish anything.
+  """
+  @spec registration_ended(%SIP.Context{}, %SIP.Uri{} | nil) :: :ok | {:error, :down | :timeout}
+  def registration_ended(%SIP.Context{} = sip_ctx, %SIP.Uri{} = authorized_aor),
+    do:
+      report_registration(
+        sip_ctx,
+        sip_ctx.dialogpid,
+        authorized_aor,
+        SIP.Context.appdata_get(sip_ctx, :registration_flow)
+      )
+
+  # The legacy :from_request selector is private to registration_ended/1. nil and
+  # every other term are invalid here and must not reach Presence or Registrar.
+  def registration_ended(%SIP.Context{}, _no_authorized_aor), do: :ok
 
   # The AOR is the REGISTER's To, on the domain the router resolved — the key the
-  # registrar stored the bindings under.
-  defp report_registration(sip_ctx, ending_dialog) do
+  # registrar stored the bindings under. Authenticated scripts can pin it explicitly.
+  defp report_registration(
+         sip_ctx,
+         ending_dialog,
+         aor_source \\ :from_request,
+         authorized_flow \\ nil
+       ) do
     SIP.Scenario.Monitor.note_command(:db, "presence_registration")
 
     # To is the raw header string on a parsed request: read it through the
     # framework, never by matching a `%SIP.Uri{}` only a hand-built request has.
     with %{} = req <- SIP.Session.CallUAS.stored_req(sip_ctx),
-         user when is_binary(user) <- SIP.Msg.Ops.to_username(req) do
+         user when is_binary(user) <- registration_user(req, sip_ctx.domain, aor_source) do
       resource = resource_key({user, sip_ctx.domain, "presence"})
       Kelix.Module.safe_call(__MODULE__, {:registration, resource, ending_dialog})
 
-      flow = SIP.Msg.Ops.arrival_flow(req)
+      flow = registration_flow(req, aor_source, authorized_flow)
 
       if device_gone?(req, sip_ctx.domain, user, flow, ending_dialog),
         do: Kelix.Module.safe_call(__MODULE__, {:unpublish, resource, flow}),
@@ -554,9 +585,41 @@ defmodule Kelix.Mod.Presence do
     end
   end
 
+  defp registration_user(req, _domain, :from_request), do: SIP.Msg.Ops.to_username(req)
+
+  defp registration_user(
+         _req,
+         context_domain,
+         %SIP.Uri{userpart: user, domain: authorized_domain}
+       )
+       when is_binary(user) and user != "" and is_binary(authorized_domain) and
+              authorized_domain != "" and is_binary(context_domain) and context_domain != "" do
+    if same_registration_domain?(authorized_domain, context_domain), do: user, else: nil
+  end
+
+  defp registration_user(_req, _domain, _no_authorized_aor), do: nil
+
+  defp same_registration_domain?(left, right) do
+    String.downcase(Kelix.Domains.nominal(left)) ==
+      String.downcase(Kelix.Domains.nominal(right))
+  end
+
+  defp registration_flow(req, :from_request, _authorized_flow),
+    do: SIP.Msg.Ops.arrival_flow(req)
+
+  defp registration_flow(
+         _req,
+         %SIP.Uri{},
+         %{received: _received, tp_pid: _pid, tp_module: _module} = flow
+       ),
+       do: flow
+
+  defp registration_flow(_req, _aor_source, _no_authorized_flow), do: nil
+
   # An un-REGISTER is the device leaving; so is the end of its registration,
   # unless another dialog of the same device still holds a binding over the same
   # flow. Asked here, in the caller's process: the registrar is another module.
+  defp device_gone?(_req, _domain, _user, nil, _ending_dialog), do: false
   defp device_gone?(req, _domain, _user, _flow, nil), do: SIP.Msg.Ops.unregister?(req)
 
   defp device_gone?(_req, domain, user, flow, ending_dialog) do

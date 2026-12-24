@@ -47,8 +47,23 @@ defmodule SIP.Transport.TCP do
 
   # Inbound connection — socket already open and owned by this process.
   def init({:inbound, socket, localip, localport, peer_ip, peer_port}) do
-    state = %{
+    state = inbound_state(socket, localip, localport, peer_ip, peer_port)
+    {:ok, SIP.Transport.PreAuth.start(state, :tcp_preauth_timeout)}
+  end
+
+  def init({:inbound, socket, localip, localport, peer_ip, peer_port, preauth_timeout}) do
+    state =
+      socket
+      |> inbound_state(localip, localport, peer_ip, peer_port)
+      |> Map.put(:preauth_timeout, preauth_timeout)
+
+    {:ok, SIP.Transport.PreAuth.start(state, :tcp_preauth_timeout)}
+  end
+
+  defp inbound_state(socket, localip, localport, peer_ip, peer_port) do
+    %{
       t_isreliable: true,
+      ready: false,
       upperlayer: nil,
       destip: peer_ip,
       destport: peer_port,
@@ -57,8 +72,6 @@ defmodule SIP.Transport.TCP do
       localip: localip,
       localport: localport
     }
-
-    {:ok, state}
   end
 
   # Set the upper layer handler for transactions to process
@@ -78,6 +91,10 @@ defmodule SIP.Transport.TCP do
 
   def handle_call(:getlocalipandport, _from, state) do
     {:reply, {:ok, state.localip, state.localport}, state}
+  end
+
+  def handle_call({:sendmsg, _msgstr, _destip, _destport}, _from, %{ready: false} = state) do
+    {:reply, :transporterror, state}
   end
 
   @spec handle_call({:sendmsg, binary(), :inet.ip_address(), :inet.port_number()}, any(), map()) ::
@@ -105,7 +122,24 @@ defmodule SIP.Transport.TCP do
   @impl true
   def handle_cast(:activate_socket, state) do
     Socket.TCP.options(state.socket, mode: :active)
-    {:noreply, state}
+    {:noreply, Map.put(state, :ready, true)}
+  end
+
+  def handle_cast(:authenticated, state) do
+    {:noreply, SIP.Transport.PreAuth.authenticated(state)}
+  end
+
+  def handle_info({:preauth_timeout, _token} = message, state) do
+    if SIP.Transport.PreAuth.timeout?(state, message) do
+      Logger.warning(
+        module: __MODULE__,
+        message: "TCP pre-auth deadline expired for #{inspect(state.destip)}:#{state.destport}"
+      )
+
+      {:stop, :normal, state}
+    else
+      {:noreply, state}
+    end
   end
 
   # Handle data reception

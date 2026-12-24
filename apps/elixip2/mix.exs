@@ -45,9 +45,10 @@ defmodule SIPParser.MixProject do
       {:logger_file_backend, "~> 0.0.12"},
       {:jason, "~> 1.4"},
       {:req, "~> 0.6"},
-      # Our fork, on a tag. It carries what upstream lacks and we depend on: active
-      # mode for WebSocket, IPv6 improvments and mTLS support
-      {:socket2, github: "neutrino38/elixir-socket", tag: "2.2.1"},
+      # Our fork, pinned to the commit that bounds reassembly metadata from empty
+      # fragments. It also carries active WebSocket mode, IPv6 improvements and mTLS.
+      {:socket2,
+       github: "neutrino38/elixir-socket", ref: "d7f6635c6d7e99788f9d20fcf6944d8342fee3da"},
       # 1.2 parses the m= fmt list as payload types for every RTP profile and
       # accepts the a=fingerprint hash-func token case-insensitively 
       {:ex_sdp, "~> 1.2"},

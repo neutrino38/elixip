@@ -20,7 +20,7 @@ the 401 or the 407 from the verdict
 | Function | Answers |
 |---|---|
 | `authenticate(req, realm, opts)` | `{:ok, identity}` · `{:requireauth, stale?}` · `{:reject, code, reason}` — the verdict for **any** request |
-| `do_registration_auth(req, domain, opts)` | the same, for REGISTER, pinning the identity to `To` and flattening `{:ok, _}` to `:ok` |
+| `do_registration_auth(req, domain, opts)` | compatibility wrapper for older REGISTER scripts, pinning the identity to `To` and flattening `{:ok, _}` to `:ok`; new scripts call `authenticate/3` with `identity: :to` and keep `:registration_aor` |
 | `challengeable?(req)` | whether this request may be challenged at all (§2.4) |
 | `lookup_ha1(user, realm)`, `fetch_credential(user, realm, opts)` | the stored secret |
 | `challenge_algorithm()` | what a challenge must advertise |
@@ -74,8 +74,9 @@ authenticatable against the wrong subscriber table.
 
 ### 2.2 Which identity, and checking it
 
-REGISTER binds the AOR in `To`; the digest username must be that AOR (or its
-subscriber, cf. `subscriber_of/1`).
+REGISTER binds the full AOR in `To`; the digest username must match its user and
+domain (or its subscriber, cf. `subscriber_of/1`), with aliases folded to the
+nominal domain.
 
 INVITE is the dangerous one: **a successful digest proves who holds the password,
 not who the `From` claims to be.** Without an explicit check, Alice authenticates
@@ -96,11 +97,22 @@ against the claim the request makes: `To` for a REGISTER, `From` for everything
 else (`identity: :auto`). A mismatch is logged either way; `:strict` also rejects
 with a 403.
 
-**The default is `:warn`, not `:strict`**, and that is a deliberate hold rather
-than a verdict: `:strict` breaks trunk scenarios where one account legitimately
-asserts many `From`s. **OPEN:** a per-domain or per-subscriber "may assert" list
-is the real answer, and is its own feature — `:warn` exists so the check can run
-in observation mode until it lands.
+**REGISTER defaults to `:strict`; other methods keep `:warn`.** A subscriber's
+digest must never bind another user's AOR, and the REGISTER comparison includes
+the domain (aliases fold to the nominal domain). An explicit `identity_check`
+configuration or per-call option overrides both defaults: `warn`/`off` is the
+reviewed trunk exception, not the subscriber default.
+
+A successful REGISTER verdict carries `:registration_aor`, the AOR authorized by
+that policy. Reference scripts pin the first authorized AOR to the dialog and pass
+it to `Kelix.Mod.Registrar.save_authorized/3`, which refuses any later AOR hop or
+mismatch before changing a binding. Queue autologin is stricter:
+`register-agent.exs` requires the current digest to prove the current `To`, and
+that AOR to match the one pinned to the dialog, before changing appdata or saving.
+Any mismatch answers 403 **even under `warn`/`off`**; a trunk exception therefore
+never logs an agent in or out implicitly. **OPEN:** a per-domain or per-subscriber
+"may assert" list is still the finer-grained answer for trunks; until it lands,
+the exception must be an explicit administrative choice.
 
 ### 2.3 401 or 407
 

@@ -155,7 +155,11 @@ agent_logout(sip_ctx, aor, opts \\ []) :: :ok | {:error, :down | :timeout}
 The agent login, called by the login scripts — `register-agent.exs` on the
 REGISTER vector, `subscribe-agent.exs` on the SUBSCRIBE vector with
 `queue: "<slug>"` — the member's `autologin` flag deciding which vector
-applies. A login is an identity the digest proved (`auth_db`).
+applies. A login is an identity the digest proved (`auth_db`). On the REGISTER
+vector, `register-agent.exs` refuses a digest/`To`/pinned-AOR mismatch with 403
+even under a module-wide `warn`/`off` trunk policy. AORs compare without a
+leading `sip:` scheme, case-insensitively, with configured domain aliases folded
+to the nominal domain.
 
 ### `subscribe_queues/2` and `unsubscribe_queues/2`
 

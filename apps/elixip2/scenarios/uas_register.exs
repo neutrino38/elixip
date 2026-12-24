@@ -197,9 +197,21 @@ defmodule UAS.RegisterExample do
         # out. `check_authrequest/3` then verifies the digest itself; its own
         # nonce-equality check is left off (nil) — it is this validation's job.
         case SIP.Auth.Nonce.validate(auth["nonce"], @domain) do
-          :ok -> SIP.Msg.Ops.check_authrequest(req, Keyword.get(opts, :password), nil)
-          :stale -> :stale_nonce
-          :invalid -> :invalid_nonce
+          :ok ->
+            case SIP.Msg.Ops.check_authrequest(req, Keyword.get(opts, :password), nil) do
+              :ok ->
+                SIP.Transport.ImplHelpers.mark_authenticated(req)
+                :ok
+
+              other ->
+                other
+            end
+
+          :stale ->
+            :stale_nonce
+
+          :invalid ->
+            :invalid_nonce
         end
     end
   end

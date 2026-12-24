@@ -774,6 +774,7 @@ defmodule Kelix.Mod.PresenceTest do
       Kelix.Test.Fixtures.serve_domains("""
       [[domain]]
       name = "weshwesh.eu"
+      aliases = ["alias.weshwesh.eu"]
 
         [domain.registrar]
         script = "registrar.exs"
@@ -844,6 +845,12 @@ defmodule Kelix.Mod.PresenceTest do
     defp registration_ended(device),
       do: :ok = Presence.registration_ended(ctx(device, register_req(device, 3600)))
 
+    defp authorized_registration_ended(device, last_req, authorized_aor, authorized_flow) do
+      ctx(device, last_req)
+      |> SIP.Context.appdata_set(:registration_flow, authorized_flow)
+      |> Presence.registration_ended(authorized_aor)
+    end
+
     defp status(%SIP.Presence.Doc{} = doc), do: SIP.Presence.Doc.status(doc)
 
     # An un-REGISTER is also the unPUBLISH of the device that sends it: told by
@@ -885,6 +892,117 @@ defmodule Kelix.Mod.PresenceTest do
       registration_ended(phone)
 
       assert Presence.state_of("weshwesh.eu", {"magali.buu", "presence"}) == nil
+    end
+
+    test "an explicit-AOR ending folds its domain alias and unpublishes the authorized flow" do
+      phone = device("10.0.0.9")
+      :registered = register(phone)
+      authorized_req = register_req(phone, 3600)
+      authorized_flow = SIP.Msg.Ops.arrival_flow(authorized_req)
+
+      refused_req = %{
+        register_req(phone, 0)
+        | ruri: %{
+            register_req(phone, 0).ruri
+            | destip: {5, 6, 7, 8},
+              destport: 5090
+          }
+      }
+
+      refused_flow = SIP.Msg.Ops.arrival_flow(refused_req)
+
+      {:ok, authorized_tag, _} =
+        Presence.publish(
+          "weshwesh.eu",
+          %{
+            publication("magali.buu",
+              flow: authorized_flow,
+              doc: doc("magali.buu", :open, "authorized")
+            )
+            | domain: "weshwesh.eu"
+          }
+        )
+
+      {:ok, refused_tag, _} =
+        Presence.publish(
+          "weshwesh.eu",
+          %{
+            publication("magali.buu",
+              flow: refused_flow,
+              doc: doc("magali.buu", :open, "refused")
+            )
+            | domain: "weshwesh.eu"
+          }
+        )
+
+      assert :ok =
+               authorized_registration_ended(
+                 phone,
+                 refused_req,
+                 %SIP.Uri{userpart: "magali.buu", domain: "alias.weshwesh.eu"},
+                 authorized_flow
+               )
+
+      assert [%{source: "publish", etag: ^refused_tag}] =
+               Enum.filter(Presence.presentities("weshwesh.eu"), &(&1.source == "publish"))
+
+      refute authorized_tag == refused_tag
+    end
+
+    test "an explicit-AOR ending without an authorized flow unpublishes nothing" do
+      phone = device("10.0.0.9")
+      :registered = register(phone)
+      req = register_req(phone, 3600)
+      flow = SIP.Msg.Ops.arrival_flow(req)
+
+      {:ok, tag, _} =
+        Presence.publish(
+          "weshwesh.eu",
+          %{publication("magali.buu", flow: flow) | domain: "weshwesh.eu"}
+        )
+
+      assert :ok =
+               Presence.registration_ended(
+                 ctx(phone, req),
+                 %SIP.Uri{userpart: "magali.buu", domain: "weshwesh.eu"}
+               )
+
+      assert [%{source: "publish", etag: ^tag}] =
+               Enum.filter(Presence.presentities("weshwesh.eu"), &(&1.source == "publish"))
+    end
+
+    test "foreign, empty or invalid explicit AOR terms are no-ops" do
+      phone = device("10.0.0.9")
+      :registered = register(phone)
+      req = register_req(phone, 3600)
+      flow = SIP.Msg.Ops.arrival_flow(req)
+
+      {:ok, tag, _} =
+        Presence.publish(
+          "weshwesh.eu",
+          %{publication("magali.buu", flow: flow) | domain: "weshwesh.eu"}
+        )
+
+      invalid_aors = [
+        nil,
+        :from_request,
+        :any,
+        %{},
+        %SIP.Uri{userpart: "magali.buu", domain: "evil.example"},
+        %SIP.Uri{userpart: "", domain: "weshwesh.eu"},
+        %SIP.Uri{userpart: "magali.buu", domain: ""}
+      ]
+
+      Enum.each(invalid_aors, fn aor ->
+        assert :ok = authorized_registration_ended(phone, req, aor, flow)
+
+        rows = Presence.presentities("weshwesh.eu")
+
+        assert [%{source: "publish", etag: ^tag}] =
+                 Enum.filter(rows, &(&1.source == "publish"))
+
+        assert [%{source: "registrar"}] = Enum.filter(rows, &(&1.source == "registrar"))
+      end)
     end
 
     # The same device (same flow) registered again through another dialog: the

@@ -116,13 +116,16 @@ defmodule Kelix.Mod.Queue.Member do
 
   defp parse_aor(value) when is_binary(value) do
     value = String.trim(value)
+    normalized = Agents.normalize(value)
 
-    case Agents.split_aor(value) do
-      {user, host} when user != "" and is_binary(host) and host != "" ->
-        {:ok, %__MODULE__{aor: String.downcase(value)}}
-
-      _ ->
-        {:error, "aor must be user@domain, got #{inspect(value)}"}
+    with {user, host} <- Agents.split_aor(normalized),
+         true <- user != "" and is_binary(host) and host != "",
+         # One canonical, idempotent form for declarations, persistence and lookups;
+         # input that does not normalize to a full AOR is rejected above.
+         true <- Agents.normalize(normalized) == normalized do
+      {:ok, %__MODULE__{aor: normalized}}
+    else
+      _ -> {:error, "aor must be user@domain, got #{inspect(value)}"}
     end
   end
 

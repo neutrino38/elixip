@@ -42,7 +42,7 @@ import Kelix.Mod.AuthDb, only: [authenticate: 3, challengeable?: 1]
 | `user_column` | string | `"username"` | Column matched against the SIP username |
 | `domain_column` | string | `"domain"` | Column matched against the realm |
 | `password_hash` | string | `"md5"` | HA1 hash: `md5` or `sha256` |
-| `identity_check` | string | `"warn"` | What to do when the digest proves one identity and the request claims another: `strict` (403), `warn` (allow + log), `off` |
+| `identity_check` | string | `"strict"` for REGISTER, `"warn"` otherwise | What to do when the digest proves one identity and the request claims another: `strict` (403), `warn` (allow + log), `off`; an explicit value overrides both defaults |
 | `call_timeout_ms` | integer | `5000` | Upper bound on a DB query / facade call (ms) |
 | `pool_size` | integer | `4` | Connections kept open to the base. `1` serialises every REGISTER behind one socket |
 | `connect_timeout_ms` | integer | `5000` | Upper bound on establishing one connection |
@@ -193,11 +193,22 @@ necessarily the domain that routed the request. A script serving one domain pass
 The digest covers the **method**, so a credential is not transferable between
 requests: a registration's `Authorization` replayed on an `INVITE` is refused.
 
+On TCP, TLS and WSS, an `{:ok, identity}` verdict also disarms that connection's
+absolute **pre-authentication deadline**. Missing credentials, a challenge, a
+stale nonce, a bad digest, a database error and an identity mismatch do not.
+This only releases a transport resource after proof of the password: it does not
+authorize a registration, an asserted identity or a call, which remain the
+script's checks. A custom authentication backend must likewise call
+`SIP.Transport.ImplHelpers.mark_authenticated(req)` after an equivalent successful
+digest verification. An intentionally unauthenticated trunk must instead have
+its listener pre-auth timeout explicitly disabled (`0` or `:infinity`); traffic,
+keep-alives and failed authentication never extend a finite deadline.
+
 `opts`:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `:identity_check` | `[module.auth_db] identity_check` (`warn`) | `:strict` / `:warn` / `:off` — see below |
+| `:identity_check` | `[module.auth_db] identity_check` (`strict` for REGISTER, `warn` otherwise) | `:strict` / `:warn` / `:off` — see below |
 | `:identity` | `:auto` | Which claim to check: `:auto` (`To` for REGISTER, `From` otherwise), `:to`, `:from`, `:none` |
 | `:ha1_lookup` | — | `fn user, realm -> {:ok, ha1} \| :notfound \| {:error, r}`, for tests |
 | `:now`, `:max_age`, `:secret` | — | forwarded to nonce validation |
@@ -209,11 +220,22 @@ A valid digest proves **who holds the password**. It does *not* prove that the
 and places a call as `From: Bob` — identity spoofing, and in a metered deployment,
 fraud.
 
-`identity_check` decides what happens on a mismatch. It ships as **`warn`**:
-`strict` is the safe answer but it refuses deployments that are legitimate (a trunk
-account asserting many `From` identities, a subscriber registering an AOR that is
-not its username), so turning those into `403`s on upgrade would be an ambush. Run
-in `warn`, read the logs, then decide.
+`identity_check` decides what happens on a mismatch. **REGISTER ships as
+`strict`**: Alice's digest cannot bind Bob's AOR, and the comparison includes the
+domain (aliases fold to the nominal domain). Other methods keep **`warn`** for
+trunk compatibility. An explicit `strict`/`warn`/`off` configuration or per-call
+option overrides both defaults; `warn`/`off` is therefore the reviewed trunk
+exception, not the subscriber default.
+
+A successful REGISTER verdict also carries `:registration_aor`, the AOR authorized
+by that policy. Reference scripts pin the first authorized AOR to the dialog and
+pass it to `Registrar.save_authorized/3`, which refuses any later AOR hop or
+mismatch before changing a binding. `register-agent.exs` additionally revalidates
+the current digest against both the current `To` and the pinned AOR before any
+appdata mutation or save: a mismatch answers 403 even when the module-wide trunk
+policy is `warn`/`off`, so those modes never confer a Queue login implicitly.
+Only `:strict`, `:warn` and `:off` are valid per-call policies; any other value
+fails closed with 403.
 
 A refused request logs one line naming the cause (`bad_password`, `unknown_user`,
 `bad_realm`) while the wire answer stays a bare `403` — nothing leaks whether the
@@ -243,8 +265,10 @@ do_registration_auth(req, domain, opts \\ []) ::
   :ok | {:requireauth, boolean} | {:reject, integer, String.t()}
 ```
 
-`authenticate/3` for a `REGISTER`: the identity checked is the `To` (the AOR being
-bound), and a success answers the bare `:ok` the registrar scripts match on.
+Compatibility wrapper around `authenticate/3` for a `REGISTER`: the identity
+checked is the `To`, and a success answers the bare `:ok` older scripts match on.
+New registrar scripts call `authenticate(req, domain, identity: :to)` instead and
+keep the successful identity's `:registration_aor` for `save_authorized/3`.
 
 ### `fetch_credential/3`
 
@@ -477,8 +501,12 @@ password = "s3cret"
 
 ```elixir
 # in a registrar scenario — see apps/kelixip/scripts/registrar.exs
-case Kelix.Mod.AuthDb.do_registration_auth(req, sip_ctx.domain) do
-  :ok -> goto save_registration, "REGISTER auth OK"
+case Kelix.Mod.AuthDb.authenticate(req, sip_ctx.domain, identity: :to) do
+  {:ok, identity} ->
+    # Keeps the first authorized AOR pinned to this dialog across refreshes.
+    sip_ctx = remember_registration_aor(sip_ctx, identity)
+    goto save_registration, "REGISTER auth OK"
+
   {:requireauth, stale} -> ...                          # the script builds the 401
   {:reject, code, reason} -> ...
 end

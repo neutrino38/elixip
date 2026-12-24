@@ -14,8 +14,9 @@ defmodule Kelix.Mod.AuthDb do
 
     * `authenticate/3`         — verdict for **any** request, with the identity it
       proved; the general form;
-    * `do_registration_auth/3` — `authenticate/3` for a REGISTER, answering the bare
-      `:ok` the registrar scripts match on;
+    * `do_registration_auth/3` — compatibility wrapper for older REGISTER scripts,
+      answering the bare `:ok` they match on; new scripts use `authenticate/3` and
+      keep the authorized `:registration_aor`;
     * `challengeable?/1`       — is this request one to authenticate at all;
     * `fetch_credential/3`     — the secret, and the one function a different backend
       would rewrite (see docs/design/kelixip_roadmap.md);
@@ -102,7 +103,11 @@ defmodule Kelix.Mod.AuthDb do
   @type credential :: {:ha1, algorithm :: String.t(), hex :: String.t()}
 
   @typedoc "Who the digest proved the sender to be. `user` is the subscriber key, not the claim."
-  @type identity :: %{user: String.t(), realm: String.t()}
+  @type identity :: %{
+          optional(:registration_aor) => %SIP.Uri{} | nil,
+          user: String.t(),
+          realm: String.t()
+        }
 
   @type verdict :: :ok | {:requireauth, boolean} | {:reject, integer, String.t()}
   @type auth_verdict ::
@@ -123,13 +128,14 @@ defmodule Kelix.Mod.AuthDb do
                   identity_check) ++ Kelix.DB.Pool.link_keys()
 
   # What to do when the digest proves one identity and the request claims another
-  # (see check_identity/3). `warn` is the default on purpose: `strict` is the safe
-  # answer but it refuses deployments that are legitimate — a trunk account
-  # asserting many From identities, a subscriber registering an AOR that is not its
-  # username — and turning those into 403s on upgrade would be an ambush. Run in
-  # `warn`, read the logs, then decide.
+  # (see check_identity/3). REGISTER defaults to `strict`: allowing Alice's digest
+  # to bind Bob's AOR would let any subscriber take over another subscriber's
+  # registration. Other methods keep `warn` for trunk compatibility. An explicit
+  # `identity_check` configuration overrides both defaults and is the opt-in
+  # exception path for a trunk that has reviewed the risk.
   @identity_checks ~w(strict warn off)
   @default_identity_check "warn"
+  @default_registration_identity_check "strict"
 
   # ── Kelix.Module behaviour ───────────────────────────────────────────────────
 
@@ -460,7 +466,9 @@ defmodule Kelix.Mod.AuthDb do
       user_column: config["user_column"] || "username",
       domain_column: config["domain_column"] || "domain",
       password_hash: config["password_hash"] || "md5",
-      identity_check: config["identity_check"] || @default_identity_check,
+      # Keep an unset policy unset: the default depends on the request method
+      # (`strict` for REGISTER, `warn` otherwise), decided in check_identity/3.
+      identity_check: config["identity_check"],
       driver: Pool.driver(config),
       call_timeout_ms: config["call_timeout_ms"] || Kelix.Module.default_call_timeout_ms()
     }
@@ -475,7 +483,7 @@ defmodule Kelix.Mod.AuthDb do
     user_column: "username",
     domain_column: "domain",
     password_hash: "md5",
-    identity_check: @default_identity_check,
+    identity_check: nil,
     driver: :mysql
   }
 
@@ -638,7 +646,8 @@ defmodule Kelix.Mod.AuthDb do
   `opts`:
 
     * `:identity_check` — `:strict | :warn | :off`, overriding `[module.auth_db]
-      identity_check` (default `warn`). See below.
+      identity_check`. The default is `strict` for REGISTER and `warn` for other
+      methods; an explicit configuration overrides both defaults. See below.
     * `:identity` — which claim to compare against: `:auto` (default — `To` for a
       REGISTER, `From` otherwise), `:to`, `:from`, or `:none`.
     * `:ha1_lookup` — `fn user, realm -> {:ok, ha1} | :notfound | {:error, r}`, for
@@ -684,13 +693,17 @@ defmodule Kelix.Mod.AuthDb do
   end
 
   @doc """
-  Authentication verdict for a REGISTER — `authenticate/3` with the registrar's
-  reading of who is being authenticated (`To`), answering the bare `:ok` the
-  registrar scripts match on.
+  Compatibility wrapper for a REGISTER — `authenticate/3` with the identity pinned
+  to `To`, answering the bare `:ok` older registrar scripts match on.
+
+  New registrar scripts should call `authenticate/3` with `identity: :to` instead:
+  the successful identity then carries `:registration_aor`, which can be passed to
+  `Kelix.Mod.Registrar.save_authorized/3`. REGISTER defaults to `identity_check:
+  :strict`; an explicit module or per-call policy remains the trunk exception path.
   """
   @spec do_registration_auth(map, String.t(), keyword) :: verdict
   def do_registration_auth(req, domain, opts \\ []) do
-    case authenticate(req, domain, Keyword.put_new(opts, :identity, :to)) do
+    case authenticate(req, domain, Keyword.put(opts, :identity, :to)) do
       {:ok, _identity} -> :ok
       other -> other
     end
@@ -755,55 +768,131 @@ defmodule Kelix.Mod.AuthDb do
 
   # The digest proved `identity.user`. Does the request claim to be someone else?
   defp check_identity(req, identity, opts) do
-    mode = Keyword.get(opts, :identity_check, configured_identity_check())
+    mode = Keyword.get(opts, :identity_check, configured_identity_check(req))
+    claimed = claimed_identity(req, opts)
 
-    case {mode, claimed_identity(req, opts)} do
+    case {mode, claimed} do
+      {mode, _claimed} when mode not in [:strict, :warn, :off] ->
+        Logger.warning(
+          module: __MODULE__,
+          message: "#{req_method(req)} refused: invalid identity_check #{inspect(mode)}"
+        )
+
+        {:reject, 403, "Forbidden"}
+
       {:off, _} ->
-        {:ok, identity}
+        allow_identity(req, identity, claimed)
 
-      # Nothing to compare with (no From/To user part): not a mismatch.
+      # Nothing to compare with (no From/To user part): not a mismatch. REGISTER
+      # still carries a nil registration_aor, which save_authorized/3 refuses for
+      # a request that does have an AOR.
       {_mode, nil} ->
-        {:ok, identity}
+        allow_identity(req, identity, claimed)
 
       {mode, claimed} ->
-        if String.downcase(claimed) == String.downcase(identity.user) do
-          {:ok, identity}
+        if identity_matches?(req, claimed, identity) do
+          allow_identity(req, identity, claimed)
         else
           Logger.warning(
             module: __MODULE__,
             message:
               "#{req_method(req)} authenticated as #{inspect(identity.user)} but asserts " <>
-                "#{inspect(claimed)} (identity_check: #{mode})"
+                "#{inspect(claimed_label(claimed))} (identity_check: #{mode})"
           )
 
           if mode == :strict,
             do: {:reject, 403, "Forbidden"},
-            else: {:ok, identity}
+            else: allow_identity(req, identity, claimed)
         end
     end
   end
 
-  # Which claim to hold the authenticated user against. A REGISTER binds the AOR in
-  # To; everything else asserts its sender in From. Read through SIP.Msg.Ops, the
-  # stack's single reading of both (CLAUDE.md, Message Layer) — `:to` in particular
-  # arrives as a RAW header string on a parsed message, not as a %SIP.Uri{}.
+  # A successful REGISTER verdict carries the AOR the policy authorized. Under the
+  # default strict policy it is the verified identity; under an explicit warn/off
+  # trunk exception it is the requested AOR whose mismatch was knowingly allowed.
+  defp allow_identity(req, identity, claimed) do
+    SIP.Transport.ImplHelpers.mark_authenticated(req)
+
+    if req_method(req) == :REGISTER do
+      {:ok, Map.put(identity, :registration_aor, claimed)}
+    else
+      {:ok, identity}
+    end
+  end
+
+  defp identity_matches?(
+         req,
+         %SIP.Uri{userpart: claimed_user, domain: claimed_domain},
+         %{user: user, realm: realm}
+       )
+       when is_binary(claimed_user) and is_binary(user) do
+    String.downcase(claimed_user) == String.downcase(user) and
+      (req_method(req) != :REGISTER or same_domain?(claimed_domain, realm))
+  end
+
+  defp identity_matches?(_req, claimed, %{user: user})
+       when is_binary(claimed) and is_binary(user),
+       do: String.downcase(claimed) == String.downcase(user)
+
+  defp identity_matches?(_req, _claimed, _identity), do: false
+
+  defp same_domain?(left, right),
+    do: normalize_domain(left) == normalize_domain(right)
+
+  defp normalize_domain(nil), do: nil
+
+  defp normalize_domain(domain),
+    do: domain |> Kelix.Domains.nominal() |> String.downcase()
+
+  defp claimed_label(%SIP.Uri{userpart: user, domain: domain}), do: "#{user}@#{domain}"
+  defp claimed_label(claimed), do: claimed
+
+  # Which claim to hold the authenticated user against. A REGISTER binds the full
+  # AOR in To (user and domain); everything else keeps the historical username-only
+  # From comparison so existing trunk policies do not change. Read through
+  # SIP.Msg.Ops, the stack's single reading of raw and struct headers.
   defp claimed_identity(req, opts) do
     case Keyword.get(opts, :identity, :auto) do
       :none -> nil
-      :to -> SIP.Msg.Ops.to_username(req)
-      :from -> SIP.Msg.Ops.from_username(req)
+      :to -> claim_for(req, :to)
+      :from -> claim_for(req, :from)
       :auto -> claimed_identity(req, identity: default_claim(req))
+    end
+  end
+
+  defp claim_for(req, header) do
+    if req_method(req) == :REGISTER do
+      SIP.Msg.Ops.header_uri(req, header)
+    else
+      case header do
+        :to -> SIP.Msg.Ops.to_username(req)
+        :from -> SIP.Msg.Ops.from_username(req)
+      end
     end
   end
 
   defp default_claim(req), do: if(req_method(req) == :REGISTER, do: :to, else: :from)
 
-  defp configured_identity_check() do
-    case Map.get(cfg(), :identity_check) do
+  defp configured_identity_check(req) do
+    policy = Map.get(cfg(), :identity_check)
+    # Only nil means unset. In particular, false must not fall back through ||.
+    policy = if is_nil(policy), do: default_identity_check(req), else: policy
+
+    case policy do
       "strict" -> :strict
+      "warn" -> :warn
       "off" -> :off
-      _ -> :warn
+      # Invalid out-of-band configuration reaches check_identity/3 unchanged and
+      # is refused there. Normal validation rejects it before boot; this is defence
+      # in depth, not a fallback to strict/warn that could accept a matching claim.
+      invalid -> invalid
     end
+  end
+
+  defp default_identity_check(req) do
+    if req_method(req) == :REGISTER,
+      do: @default_registration_identity_check,
+      else: @default_identity_check
   end
 
   # One 403 on the wire, one named cause in the log, one security incident. The

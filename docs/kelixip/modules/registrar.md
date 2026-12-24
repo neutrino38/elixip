@@ -22,7 +22,7 @@ min_expires = 60
 ```
 
 ```elixir
-import Kelix.Mod.Registrar, only: [save: 2, lookup: 1]
+import Kelix.Mod.Registrar, only: [save_authorized: 3, lookup: 1]
 ```
 
 Per-domain activation and expiry bounds are a **separate** block, on each domain:
@@ -63,7 +63,7 @@ Per-domain block — `[domain.registrar]` (activates the function for a domain):
 
 ## Facades
 
-### `save/2`, `save/4`
+### `save/2`, `save/4` — legacy forms for callers already authorized
 
 ```elixir
 save(sip_ctx, req)                                   # scenario form
@@ -89,7 +89,7 @@ The verdict says what happened to the AOR:
 
 An `Expires: 0` removes the bindings it names and no other; only `Contact: *`
 removes all of them (RFC 3261 §10.3 step 7).
-| `{:error, {code, reason}}` | `400` (no Contact / bad wildcard), `423` (too brief), `403` (too many contacts) |
+| `{:error, {code, reason}}` | `400` (no Contact / bad wildcard), `423` (too brief), `403` (too many contacts or, with `save_authorized/3`, an AOR mismatch) |
 | `{:error, :down \| :timeout}` | the store could not answer |
 
 `granted` is `%{aor, contacts, expires}`: **all** the AOR's current bindings, each
@@ -101,6 +101,31 @@ the `200 OK`; the script does, with
 - The stored `received` is the **real** transport source of the REGISTER (proto,
   IP, port) — not the announced, possibly-NATed `Contact`.
 - The call is reported to the monitor as a `:db` command.
+
+### `save_authorized/3`
+
+```elixir
+save_authorized(sip_ctx, req, authorized_aor)
+  :: {:registered, granted}
+   | {:unregistered, granted}
+   | {:error, {code, reason}}
+   | {:error, :down | :timeout}
+```
+
+The authenticated scenario form used by all reference registrar scripts. The
+REGISTER's `To` must match `authorized_aor` **as a full AOR**: user and domain are
+compared case-insensitively, and aliases fold to the nominal domain. The requested,
+authorized and `sip_ctx.domain` domains must all match after that folding. A
+mismatch returns `{:error, {403, "Forbidden"}}` before any binding is changed,
+including for `Contact: *` and `Expires: 0`. Scripts pin the first authorized AOR
+to the dialog, so a refresh cannot hop to another AOR even under `warn`/`off`.
+
+`authorized_aor` comes from `AuthDb.authenticate(req, domain, identity: :to)`:
+under the default `strict` REGISTER policy it is the identity proven by the digest;
+under an explicit `warn`/`off` trunk exception it is the requested AOR whose
+mismatch the administrator knowingly allowed. The Queue autologin script is
+deliberately stricter and refuses such a mismatch with 403 rather than applying a
+login/logout hook.
 
 ### `lookup/1`
 
@@ -166,16 +191,20 @@ bindings owned by `ending_dialog`, and the bindings over TCP, TLS or WSS whose
 dialog is gone. `false` when the store cannot answer. Used by the presence module
 when a registration changes or ends.
 
-### `remaining_ms/1`
+### `remaining_ms/1`, `remaining_ms/2`
 
 ```elixir
-remaining_ms(sip_ctx) :: non_neg_integer | :infinity
+remaining_ms(sip_ctx)                    :: non_neg_integer | :infinity
+remaining_ms(sip_ctx, authorized_aor)    :: non_neg_integer | :infinity
 ```
 
 How long the registration held by the calling instance's dialog has left, in
 milliseconds: the latest expiry among the AOR's bindings that this dialog owns.
-`0` when it owns none, `:infinity` when the store cannot answer. Used by
-`registrar-presence.exs` to wait for the end of its registration.
+`0` when it owns none, `:infinity` when the store cannot answer. The two-argument
+form reads the explicitly authorized AOR instead of a later untrusted `To`; `nil`,
+an invalid AOR, or a domain that does not match `sip_ctx.domain` after alias
+folding answers `0`. Authenticated registrar scripts use this form while waiting
+for refresh or refusal handling.
 
 ### `subscribe_register_event/2`, `unsubscribe_register_event/2`
 
@@ -360,7 +389,9 @@ name = "example.com"
 state save_registration do
   req = last_uas_req()
 
-  case Kelix.Mod.Registrar.save(sip_ctx, req) do
+  # Set by remember_registration_aor after AuthDb.authenticate/3; the first AOR
+  # remains pinned to this dialog across refreshes.
+  case Kelix.Mod.Registrar.save_authorized(sip_ctx, req, appdata_get(:registration_aor)) do
     {:registered, granted} ->
       SIP.Session.Registrar.accept_registration(sip_ctx, req, granted)
       goto wait_refresh, "200 OK"

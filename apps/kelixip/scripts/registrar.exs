@@ -46,7 +46,7 @@ defmodule Kelix.Registrar do
   state process_register do
     req = last_uas_req()
 
-    case Kelix.Mod.AuthDb.do_registration_auth(req, sip_ctx.domain) do
+    case Kelix.Mod.AuthDb.authenticate(req, sip_ctx.domain, identity: :to) do
       {:requireauth, stale} ->
         params =
           Kelix.Auth.challenge_params(sip_ctx.domain,
@@ -61,7 +61,8 @@ defmodule Kelix.Registrar do
         # :registerexpire rather than a fresh 5 s.
         goto(back, if(stale, do: "401 stale", else: "401 challenge"))
 
-      :ok ->
+      {:ok, identity} ->
+        sip_ctx = remember_registration_aor(sip_ctx, identity)
         goto(save_registration, "REGISTER auth OK")
 
       # Answer and keep waiting — give a small grace window for the UA to send
@@ -75,7 +76,7 @@ defmodule Kelix.Registrar do
   state save_registration do
     req = last_uas_req()
 
-    case Kelix.Mod.Registrar.save(sip_ctx, req) do
+    case Kelix.Mod.Registrar.save_authorized(sip_ctx, req, appdata_get(:registration_aor)) do
       {:registered, granted} ->
         SIP.Session.Registrar.accept_registration(sip_ctx, req, granted)
         goto(wait_refresh, "200 OK")
@@ -119,6 +120,20 @@ defmodule Kelix.Registrar do
 
       {:dialog_terminated, _dialog_pid, _reason} ->
         scenario_success("registration ended")
+    end
+  end
+
+  # Pin the first authorized AOR to this dialog. A later REGISTER for another AOR
+  # keeps the original value, so save_authorized/3 refuses the AOR hop.
+  defp remember_registration_aor(sip_ctx, identity) do
+    if SIP.Context.appdata_get(sip_ctx, :registration_aor) do
+      sip_ctx
+    else
+      SIP.Context.appdata_set(
+        sip_ctx,
+        :registration_aor,
+        Map.fetch!(identity, :registration_aor)
+      )
     end
   end
 

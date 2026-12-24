@@ -13,6 +13,10 @@ defmodule SIP.Test.ListenerClient do
   @doc "Open a client connection to `port` on the loopback."
   @callback connect(port :: :inet.port_number()) :: handle()
 
+  @doc "Open a connection without raising when the peer rejects its handshake."
+  @callback connect_nothrow(port :: :inet.port_number()) ::
+              {:ok, handle()} | {:error, term()}
+
   @doc "Close it. Must tolerate an already-closed peer."
   @callback close(handle()) :: term()
 
@@ -48,6 +52,9 @@ defmodule SIP.Test.ListenerClient.TCP do
     {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, @opts)
     socket
   end
+
+  @impl true
+  def connect_nothrow(port), do: {:ok, connect(port)}
 
   @impl true
   def close(socket), do: :gen_tcp.close(socket)
@@ -91,6 +98,10 @@ defmodule SIP.Test.ListenerClient.TLS do
   end
 
   @impl true
+  def connect_nothrow(port),
+    do: :ssl.connect({127, 0, 0, 1}, port, @opts, 2_000)
+
+  @impl true
   def close(socket), do: :ssl.close(socket)
 
   @impl true
@@ -127,6 +138,15 @@ defmodule SIP.Test.ListenerClient.WSS do
 
   @impl true
   def connect(port), do: Socket.Web.connect!("127.0.0.1", port, @opts)
+
+  @impl true
+  def connect_nothrow(port) do
+    {:ok, connect(port)}
+  rescue
+    error -> {:error, error}
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
 
   @impl true
   def close(ws), do: Socket.Web.abort(ws)
@@ -330,14 +350,19 @@ defmodule SIP.Test.ListenerCase do
         h1 = @client.connect(port)
         assert until(fn -> count(limited) == 1 end, @settle)
 
-        # The connection is established — a TCP handshake, or a WS upgrade whose 101
-        # is sent before the limit is checked — and the server then closes on us.
-        h2 = @client.connect(port)
-        assert until(fn -> @client.closed?(h2) end, @settle + 1_000)
+        # Pending connections count towards the cap. TLS/WSS may therefore reject
+        # during the handshake; a transport that completes it must close the peer.
+        case @client.connect_nothrow(port) do
+          {:ok, h2} ->
+            assert until(fn -> @client.closed?(h2) end, @settle + 1_000)
+            @client.close(h2)
+
+          {:error, _reason} ->
+            :ok
+        end
 
         assert count(limited) == 1
         @client.close(h1)
-        @client.close(h2)
       end
 
       # ---- SIP data flow (through Depack and the transaction layer) -----------

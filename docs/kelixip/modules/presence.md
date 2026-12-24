@@ -331,18 +331,25 @@ unwatch(sip_ctx) :: :ok | {:error, :down | :timeout}
 Stops watching, on every domain the instance was registered on. For the scenario
 that ends its subscription and keeps running.
 
-### `registration_changed/1`, `registration_ended/1`
+### `registration_changed/1`, `registration_ended/1`, `registration_ended/2`
 
 ```elixir
-registration_changed(sip_ctx) :: :ok | {:error, :down | :timeout}
-registration_ended(sip_ctx)   :: :ok | {:error, :down | :timeout}
-registration_changed(domain, aor) :: :ok | {:error, :down | :timeout}
+registration_changed(sip_ctx)                 :: :ok | {:error, :down | :timeout}
+registration_ended(sip_ctx)                   :: :ok | {:error, :down | :timeout}
+registration_ended(sip_ctx, authorized_aor)   :: :ok | {:error, :down | :timeout}
+registration_changed(domain, aor)             :: :ok | {:error, :down | :timeout}
 ```
 
 Called by the registrar script, with the context of the REGISTER dialog.
-`registration_changed/1` follows a `Kelix.Mod.Registrar.save/2`, whatever its
-verdict; `registration_ended/1` follows the end of the dialog — connection lost,
-or registration not refreshed.
+`registration_changed/1` follows a `Kelix.Mod.Registrar.save_authorized/3`,
+whatever its verdict; `registration_ended/1` follows the end of the dialog —
+connection lost, or registration not refreshed. Authenticated scripts use
+`registration_ended/2` with the AOR pinned at authentication, so a later untrusted
+`To` cannot redirect the ending report. `nil` and every term other than a
+`%SIP.Uri{}` are immediate no-ops; the legacy `:from_request` selector is private
+to the one-argument form. The explicit AOR's domain must match `sip_ctx.domain`
+after alias folding, otherwise the call is a no-op. An empty user-part or domain
+is invalid and is also a no-op.
 
 `registration_changed/2` is the same report for a registration removed by hand:
 `kelictl registration remove` and `DELETE /domains/<domain>/registrations/<aor>`
@@ -355,9 +362,13 @@ AOR still hold a registration, leaving out the ending dialog's own bindings
 An un-REGISTER reported by `registration_changed/1` also removes, on every event
 package of the AOR, the publications of the device that sent it — the publisher
 on the same flow. Publications of the AOR's other devices are kept.
-`registration_ended/1` does the same — the registration was not refreshed, or its
-connection dropped — unless the device still holds a binding over the same flow
-through another REGISTER dialog.
+`registration_ended/1` and `registration_ended/2` do the same — the registration
+was not refreshed, or its connection dropped — unless the device still holds a
+binding over the same flow through another REGISTER dialog. For the explicit-AOR
+form, the script pins `:registration_flow` only after `save_authorized/3` succeeds;
+that authorized flow identifies the publication, never the last refused request.
+If no flow was pinned, the registration report still runs but nothing is
+unpublished.
 
 ### `exists?/2`
 

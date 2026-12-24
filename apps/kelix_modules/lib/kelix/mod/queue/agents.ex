@@ -830,8 +830,17 @@ defmodule Kelix.Mod.Queue.Agents do
   end
 
   @doc false
-  def normalize(aor) when is_binary(aor),
-    do: aor |> String.trim() |> String.trim_leading("sip:") |> String.downcase()
+  def normalize(aor) when is_binary(aor) do
+    normalized = aor |> String.trim() |> String.downcase() |> String.trim_leading("sip:")
+
+    case split_aor(normalized) do
+      {user, domain} when user != "" and is_binary(domain) and domain != "" ->
+        "#{user}@#{nominal_domain(domain)}"
+
+      _no_domain ->
+        normalized
+    end
+  end
 
   @doc """
   Split an AOR into `{user, domain}` — `{aor, nil}` when it has no `@`. The

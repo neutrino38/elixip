@@ -62,11 +62,11 @@ defmodule Kelix.RegistrarPresence do
       # reach any more. Over UDP nothing dies, and the net is the dialog's own
       # `:registerexpire` timer, which stops it `:normal` — the clause below.
       {:dialog_terminated, _dialog_pid, :transport_down} ->
-        Kelix.Mod.Presence.registration_ended(sip_ctx)
+        Kelix.Mod.Presence.registration_ended(sip_ctx, appdata_get(:registration_aor))
         scenario_aborted("client connection lost")
 
       {:dialog_terminated, _dialog_pid, _reason} ->
-        Kelix.Mod.Presence.registration_ended(sip_ctx)
+        Kelix.Mod.Presence.registration_ended(sip_ctx, appdata_get(:registration_aor))
         scenario_success("registration ended")
     after
       5_000 ->
@@ -77,7 +77,7 @@ defmodule Kelix.RegistrarPresence do
   state process_register do
     req = last_uas_req()
 
-    case Kelix.Mod.AuthDb.do_registration_auth(req, sip_ctx.domain) do
+    case Kelix.Mod.AuthDb.authenticate(req, sip_ctx.domain, identity: :to) do
       {:requireauth, stale} ->
         params =
           Kelix.Auth.challenge_params(sip_ctx.domain,
@@ -92,7 +92,8 @@ defmodule Kelix.RegistrarPresence do
         # :registerexpire rather than a fresh 5 s.
         goto(back, if(stale, do: "401 stale", else: "401 challenge"))
 
-      :ok ->
+      {:ok, identity} ->
+        sip_ctx = remember_registration_aor(sip_ctx, identity)
         goto(save_registration, "REGISTER auth OK")
 
       # Answer and keep waiting — give a small grace window for the UA to send
@@ -106,13 +107,15 @@ defmodule Kelix.RegistrarPresence do
   state save_registration do
     req = last_uas_req()
 
-    case Kelix.Mod.Registrar.save(sip_ctx, req) do
+    case Kelix.Mod.Registrar.save_authorized(sip_ctx, req, appdata_get(:registration_aor)) do
       {:registered, granted} ->
+        sip_ctx = remember_registration_flow(sip_ctx, req)
         SIP.Session.Registrar.accept_registration(sip_ctx, req, granted)
         Kelix.Mod.Presence.registration_changed(sip_ctx)
         goto(wait_refresh, "200 OK")
 
       {:unregistered, granted} ->
+        sip_ctx = remember_registration_flow(sip_ctx, req)
         SIP.Session.Registrar.accept_registration(sip_ctx, req, granted)
         Kelix.Mod.Presence.registration_changed(sip_ctx)
         scenario_success("unregistered")
@@ -146,7 +149,7 @@ defmodule Kelix.RegistrarPresence do
   # was before, and waits accordingly — for a first REGISTER that works, or for
   # the refresh of the registration it still holds.
   state refused do
-    case Kelix.Mod.Registrar.remaining_ms(sip_ctx) do
+    case Kelix.Mod.Registrar.remaining_ms(sip_ctx, appdata_get(:registration_aor)) do
       0 -> goto(wait_register, "not registered")
       _still_running -> goto(wait_refresh, "registration still running")
     end
@@ -158,17 +161,41 @@ defmodule Kelix.RegistrarPresence do
         goto(process_register, "registering")
 
       {:dialog_terminated, _dialog_pid, :transport_down} ->
-        Kelix.Mod.Presence.registration_ended(sip_ctx)
+        Kelix.Mod.Presence.registration_ended(sip_ctx, appdata_get(:registration_aor))
         scenario_aborted("client connection lost")
 
       {:dialog_terminated, _dialog_pid, _reason} ->
-        Kelix.Mod.Presence.registration_ended(sip_ctx)
+        Kelix.Mod.Presence.registration_ended(sip_ctx, appdata_get(:registration_aor))
         scenario_success("registration ended")
     after
       # No refresh came before the registration lapsed in the registrar.
-      Kelix.Mod.Registrar.remaining_ms(sip_ctx) ->
-        Kelix.Mod.Presence.registration_ended(sip_ctx)
+      Kelix.Mod.Registrar.remaining_ms(sip_ctx, appdata_get(:registration_aor)) ->
+        Kelix.Mod.Presence.registration_ended(sip_ctx, appdata_get(:registration_aor))
         scenario_success("registration not refreshed")
+    end
+  end
+
+  # Called only after save_authorized/3 succeeds. A refused refresh therefore
+  # cannot replace the flow that registration_ended/2 may unpublish.
+  defp remember_registration_flow(sip_ctx, req) do
+    SIP.Context.appdata_set(
+      sip_ctx,
+      :registration_flow,
+      SIP.Msg.Ops.arrival_flow(req)
+    )
+  end
+
+  # Pin the first authorized AOR to this dialog. A later REGISTER for another AOR
+  # keeps the original value, so save_authorized/3 refuses the AOR hop.
+  defp remember_registration_aor(sip_ctx, identity) do
+    if SIP.Context.appdata_get(sip_ctx, :registration_aor) do
+      sip_ctx
+    else
+      SIP.Context.appdata_set(
+        sip_ctx,
+        :registration_aor,
+        Map.fetch!(identity, :registration_aor)
+      )
     end
   end
 

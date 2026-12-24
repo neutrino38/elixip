@@ -4,6 +4,7 @@ defmodule SIP.Transport.TCPListener do
   connections, and spawns one SIP.Transport.TCP instance per accepted connection.
 
   Configurable limit: config :elixip2, :tcp_max_connections, 100
+  Pre-auth deadline: config :elixip2, :tcp_preauth_timeout, 60_000 ms
 
   Ownership transfer sequence
   ----------------------------
@@ -45,7 +46,7 @@ defmodule SIP.Transport.TCPListener do
   @spec start({:all | :inet.ip_address(), :inet.port_number()}) :: GenServer.on_start()
   def start({addr, port}), do: GenServer.start(__MODULE__, {addr, port, []})
 
-  @doc "Returns the number of currently active inbound connections."
+  @doc "Returns the number of accepted inbound connections, including pending activation."
   @spec connection_count(pid()) :: non_neg_integer()
   def connection_count(pid), do: GenServer.call(pid, :connection_count)
 
@@ -66,6 +67,8 @@ defmodule SIP.Transport.TCPListener do
         :max_connections,
         Application.get_env(:elixip2, :tcp_max_connections, @default_max_connections)
       )
+
+    preauth_timeout = SIP.Transport.PreAuth.configured(:tcp_preauth_timeout, opts)
 
     bind_addr = wildcard_of(addr, family)
 
@@ -93,6 +96,7 @@ defmodule SIP.Transport.TCPListener do
           socket: listen_socket,
           upperlayer: nil,
           max_connections: max_conn,
+          preauth_timeout: preauth_timeout,
           connections: %{}
         }
 
@@ -163,7 +167,8 @@ defmodule SIP.Transport.TCPListener do
 
       case GenServer.start_link(
              SIP.Transport.TCP,
-             {:inbound, client_socket, state.localip, state.localport, peer_ip, peer_port}
+             {:inbound, client_socket, state.localip, state.localport, peer_ip, peer_port,
+              state.preauth_timeout}
            ) do
         {:ok, conn_pid} ->
           unless is_nil(state.upperlayer) do
@@ -202,6 +207,7 @@ defmodule SIP.Transport.TCPListener do
   @impl true
   def terminate(_reason, state) do
     Socket.close(state.socket)
+    SIP.Transport.ImplHelpers.stop_listener_connections(state)
   end
 
   # ---- Private helpers ------------------------------------------------------
@@ -213,10 +219,24 @@ defmodule SIP.Transport.TCPListener do
       {:ok, client_socket} ->
         case GenServer.call(listener_pid, {:spawn_connection, client_socket}) do
           {:ok, conn_pid} ->
-            # Transfer ownership: Task → TCP GenServer (valid because Task owns it).
-            Socket.TCP.process(client_socket, conn_pid)
-            # Ask the TCP process to activate its socket now that it owns it.
-            GenServer.cast(conn_pid, :activate_socket)
+            case Socket.TCP.process(client_socket, conn_pid) do
+              :ok ->
+                GenServer.cast(conn_pid, :activate_socket)
+
+              error ->
+                Logger.warning(
+                  module: __MODULE__,
+                  message: "TCP controlling_process failed: #{inspect(error)}"
+                )
+
+                Socket.close(client_socket)
+
+                try do
+                  GenServer.stop(conn_pid)
+                catch
+                  :exit, _ -> :ok
+                end
+            end
 
           :rejected ->
             # Listener already closed the socket.

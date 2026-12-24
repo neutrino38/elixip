@@ -52,12 +52,12 @@ defmodule Kelix.RegisterAgent do
       # reach any more. Over UDP nothing dies, and the net is the dialog's own
       # `:registerexpire` timer, which stops it `:normal` — the clause below.
       {:dialog_terminated, _dialog_pid, :transport_down} ->
-        Kelix.Mod.Presence.registration_ended(sip_ctx)
+        Kelix.Mod.Presence.registration_ended(sip_ctx, appdata_get(:registration_aor))
         agent_logout(sip_ctx, last_uas_req())
         scenario_aborted("client connection lost")
 
       {:dialog_terminated, _dialog_pid, _reason} ->
-        Kelix.Mod.Presence.registration_ended(sip_ctx)
+        Kelix.Mod.Presence.registration_ended(sip_ctx, appdata_get(:registration_aor))
         agent_logout(sip_ctx, last_uas_req())
         scenario_success("registration ended")
     after
@@ -69,7 +69,7 @@ defmodule Kelix.RegisterAgent do
   state process_register do
     req = last_uas_req()
 
-    case Kelix.Mod.AuthDb.do_registration_auth(req, sip_ctx.domain) do
+    case Kelix.Mod.AuthDb.authenticate(req, sip_ctx.domain, identity: :to) do
       {:requireauth, stale} ->
         params =
           Kelix.Auth.challenge_params(sip_ctx.domain,
@@ -84,8 +84,19 @@ defmodule Kelix.RegisterAgent do
         # :registerexpire rather than a fresh 5 s.
         goto(back, if(stale, do: "401 stale", else: "401 challenge"))
 
-      :ok ->
-        goto(save_registration, "REGISTER auth OK")
+      {:ok, identity} ->
+        case authorize_agent_identity(sip_ctx, identity) do
+          {:ok, current_agent_aor} ->
+            sip_ctx = remember_registration_identity(sip_ctx, identity, current_agent_aor)
+            goto(save_registration, "REGISTER auth OK")
+
+          :error ->
+            # This script turns registration into a Queue login. Even when AuthDb
+            # allows a warn/off trunk mismatch, no Queue hook may run for an
+            # identity other than the AOR pinned to this dialog.
+            SIP.Session.Registrar.reject_registration(sip_ctx, req, 403, "Forbidden")
+            goto(refused, "403 Forbidden")
+        end
 
       # Answer and keep waiting — give a small grace window for the UA to send
       # a correct REGISTER
@@ -98,8 +109,9 @@ defmodule Kelix.RegisterAgent do
   state save_registration do
     req = last_uas_req()
 
-    case Kelix.Mod.Registrar.save(sip_ctx, req) do
+    case Kelix.Mod.Registrar.save_authorized(sip_ctx, req, appdata_get(:registration_aor)) do
       {:registered, granted} ->
+        sip_ctx = remember_registration_flow(sip_ctx, req)
         SIP.Session.Registrar.accept_registration(sip_ctx, req, granted)
         Kelix.Mod.Presence.registration_changed(sip_ctx)
         # After the 200: what was kept for this AOR, to the devices just bound.
@@ -109,6 +121,7 @@ defmodule Kelix.RegisterAgent do
         goto(wait_refresh, "200 OK")
 
       {:unregistered, granted} ->
+        sip_ctx = remember_registration_flow(sip_ctx, req)
         SIP.Session.Registrar.accept_registration(sip_ctx, req, granted)
         Kelix.Mod.Presence.registration_changed(sip_ctx)
         # The explicit un-REGISTER ends the login as it ends the registration.
@@ -144,7 +157,7 @@ defmodule Kelix.RegisterAgent do
   # was before, and waits accordingly — for a first REGISTER that works, or for
   # the refresh of the registration it still holds.
   state refused do
-    case Kelix.Mod.Registrar.remaining_ms(sip_ctx) do
+    case Kelix.Mod.Registrar.remaining_ms(sip_ctx, appdata_get(:registration_aor)) do
       0 -> goto(wait_register, "not registered")
       _still_running -> goto(wait_refresh, "registration still running")
     end
@@ -156,18 +169,18 @@ defmodule Kelix.RegisterAgent do
         goto(process_register, "registering")
 
       {:dialog_terminated, _dialog_pid, :transport_down} ->
-        Kelix.Mod.Presence.registration_ended(sip_ctx)
+        Kelix.Mod.Presence.registration_ended(sip_ctx, appdata_get(:registration_aor))
         agent_logout(sip_ctx, last_uas_req())
         scenario_aborted("client connection lost")
 
       {:dialog_terminated, _dialog_pid, _reason} ->
-        Kelix.Mod.Presence.registration_ended(sip_ctx)
+        Kelix.Mod.Presence.registration_ended(sip_ctx, appdata_get(:registration_aor))
         agent_logout(sip_ctx, last_uas_req())
         scenario_success("registration ended")
     after
       # No refresh came before the registration lapsed in the registrar.
-      Kelix.Mod.Registrar.remaining_ms(sip_ctx) ->
-        Kelix.Mod.Presence.registration_ended(sip_ctx)
+      Kelix.Mod.Registrar.remaining_ms(sip_ctx, appdata_get(:registration_aor)) ->
+        Kelix.Mod.Presence.registration_ended(sip_ctx, appdata_get(:registration_aor))
         agent_logout(sip_ctx, last_uas_req())
         scenario_success("registration not refreshed")
     end
@@ -175,14 +188,76 @@ defmodule Kelix.RegisterAgent do
 
   # ── the autologin hooks (lot A5) ─────────────────────────────────────────────
 
-  # The AOR this REGISTER binds: the To user part, on the domain the router
-  # resolved — the key the registrar stored the bindings under.
-  defp aor_of(sip_ctx, req) do
-    case req && SIP.Msg.Ops.to_username(req) do
-      nil -> nil
-      user -> %SIP.Uri{scheme: "sip:", userpart: user, domain: sip_ctx.domain}
+  # Called only after save_authorized/3 succeeds. A refused refresh therefore
+  # cannot replace the flow that registration_ended/2 may unpublish.
+  defp remember_registration_flow(sip_ctx, req) do
+    SIP.Context.appdata_set(
+      sip_ctx,
+      :registration_flow,
+      SIP.Msg.Ops.arrival_flow(req)
+    )
+  end
+
+  # The current digest must prove the current To, and that To must still be the
+  # first AOR pinned to this dialog. Checking both before changing appdata keeps a
+  # refused refresh from replacing the proof used by the termination hooks.
+  defp authorize_agent_identity(sip_ctx, identity) do
+    current = agent_aor(identity)
+    pinned = SIP.Context.appdata_get(sip_ctx, :registration_aor)
+
+    cond do
+      is_nil(current) -> :error
+      is_nil(pinned) -> {:ok, current}
+      canonical_aor(pinned) == current -> {:ok, current}
+      true -> :error
     end
   end
+
+  # Pin the first authorized AOR to this dialog. The Queue proof is refreshed only
+  # after authorize_agent_identity/2 has proved that it names that same AOR.
+  defp remember_registration_identity(sip_ctx, identity, current_agent_aor) do
+    sip_ctx =
+      if SIP.Context.appdata_get(sip_ctx, :registration_aor) do
+        sip_ctx
+      else
+        SIP.Context.appdata_set(
+          sip_ctx,
+          :registration_aor,
+          Map.fetch!(identity, :registration_aor)
+        )
+      end
+
+    SIP.Context.appdata_set(sip_ctx, :agent_aor, current_agent_aor)
+  end
+
+  defp agent_aor(%{user: user, realm: realm, registration_aor: registration_aor}) do
+    verified = canonical_aor(%SIP.Uri{scheme: "sip:", userpart: user, domain: realm})
+    authorized = canonical_aor(registration_aor)
+
+    if verified && authorized && verified.userpart == authorized.userpart &&
+         verified.domain == authorized.domain,
+       do: verified,
+       else: nil
+  end
+
+  defp agent_aor(_identity), do: nil
+
+  defp canonical_aor(%SIP.Uri{userpart: user, domain: domain})
+       when is_binary(user) and is_binary(domain) do
+    %SIP.Uri{
+      scheme: "sip:",
+      userpart: String.downcase(user),
+      domain: domain |> Kelix.Domains.nominal() |> String.downcase()
+    }
+  end
+
+  defp canonical_aor(_aor), do: nil
+
+  # Before the first successful authentication this is nil: an unauthenticated To
+  # must never log an agent in or out. The value is canonical, so alias refresh and
+  # un-REGISTER operate on the same Queue member as the original REGISTER.
+  defp aor_of(sip_ctx, _req),
+    do: SIP.Context.appdata_get(sip_ctx, :agent_aor)
 
   # Register = login. The queue module applies it only to the members declared
   # autologin and answers :ok for everyone else.

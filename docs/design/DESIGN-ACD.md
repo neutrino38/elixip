@@ -274,7 +274,13 @@ flag, its login mode — `autologin: true` means register = login
 (`register-agent.exs`), `false` (the default) means login by SUBSCRIBE
 (`subscribe-agent.exs`) — and its `webrtc` flag, `true` by default: whether the
 agent's device is known to do WebRTC. The members of one queue may be on
-several domains.
+several domains. AOR comparison ignores a leading `sip:` scheme, is
+case-insensitive and folds configured domain aliases to their nominal name:
+declaring `sip:alice@alias.example` and `alice@example.com` names the same member,
+not two rows. When `queue_file` is
+restored, identical rows that collapse to one canonical AOR are merged;
+contradictory duplicates are logged and that queue entry is skipped rather than
+resolved by file order.
 
 **`webrtc: false` — a device that never does WebRTC.** When a call reaches the
 queue through a media server with an offer-profile ladder (the block's
@@ -360,7 +366,10 @@ on an un-REGISTER, a lost connection or a lapsed registration. The module applie
 the register vector only to the members declared autologin — for anyone else it
 answers `:ok` and does nothing — and the SUBSCRIBE vector only to the members
 without the flag. The lifetime of the login is then the lifetime of the
-registration.
+registration. Before every save or Queue hook, the script requires the current
+digest to prove the current `To` and that AOR to match the first AOR pinned to the
+dialog. A mismatch answers 403 even under `warn`/`off`: those trunk exceptions
+never reuse an earlier agent proof on a refresh.
 
 The queue states its own presence with `Kelix.Mod.Presence.report/5`, driven by
 its agents rather than by its existence, so a watcher of `sip:<slug>@<domain>`

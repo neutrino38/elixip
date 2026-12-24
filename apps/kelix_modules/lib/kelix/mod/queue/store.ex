@@ -131,8 +131,21 @@ defmodule Kelix.Mod.Queue.Store do
            %{"aor" => aor} = row, {:ok, acc} ->
              case Member.parse(aor, row) do
                {:ok, member} ->
-                 autopaused = row["autopaused"] == true
-                 {:cont, {:ok, [%Member{member | autopaused: autopaused} | acc]}}
+                 member = %Member{member | autopaused: row["autopaused"] == true}
+
+                 case Enum.find(acc, &(&1.aor == member.aor)) do
+                   nil ->
+                     {:cont, {:ok, [member | acc]}}
+
+                   ^member ->
+                     # Alias and canonical spellings may collapse to one AOR.
+                     # Identical rows are one member; contradictory flags are not
+                     # resolved by file order.
+                     {:cont, {:ok, acc}}
+
+                   _conflicting ->
+                     {:halt, {:error, "conflicting duplicate member #{inspect(member.aor)}"}}
+                 end
 
                {:error, reason} ->
                  {:halt, {:error, reason}}

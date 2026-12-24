@@ -212,7 +212,7 @@ Unknown keys are rejected too — a typo must not silently fall back to a defaul
 | `module_dir` | string | `/usr/lib/kelixip/modules` | Where module `.beam` files are loaded from |
 | `user_agent` | string | `Kelixip/1.6.4` | `User-Agent` / `Server` header value |
 | `max_calls` | int > 0 | *unlimited* | Node-wide concurrent-instance cap; beyond it, new requests get `503` |
-| `max_message_size` | int > 0 | `64000` | Biggest inbound SIP message, in bytes. A memory bound, not a protocol one: keep it well above a WebRTC offer, which weighs about 13 kB. Beyond it a request is answered `513 Message too large`; a response or an ACK, which are never answered, is dropped with a log line. On **TCP and TLS** the bound also applies to what the framing layer accumulates — an announced `Content-Length` past it, or a header block that never ends — and there the connection is **closed** after the answer: refusing means not reading the octets `Content-Length` announced, so no later point in the stream is a message boundary any more. An unusable `Content-Length` is answered `400 Bad request`, then closed the same way |
+| `max_message_size` | int > 0 | `64000` | Biggest inbound SIP message, in bytes. A memory bound, not a protocol one: keep it well above a WebRTC offer, which weighs about 13 kB. Beyond it a request is answered `513 Message too large`; a response or an ACK, which are never answered, is dropped with a log line. On **TCP and TLS** the bound also applies to what the framing layer accumulates — an announced `Content-Length` past it, or a header block that never ends — and there the connection is **closed** after the answer: refusing means not reading the octets `Content-Length` announced, so no later point in the stream is a message boundary any more. An unusable `Content-Length` is answered `400 Bad request`, then closed the same way. On **WS and WSS**, the same bound is passed to `socket2`: an oversized frame is refused before its payload is read, and the sum of fragments is bounded before the complete message is delivered. The connection is closed with WebSocket code `1009` (`message_too_big`), rather than answered with a SIP `513` |
 
 #### `[log]`
 
@@ -282,6 +282,18 @@ key   = "/etc/pki/kelixip/privkey.pem"
 > outbound leg resolves a name in the family of that block's `addr`. So an IPv6
 > node names an IPv6 address there, and a node whose only IPv6 listener is tcp,
 > tls or wss still dials IPv4 first.
+>
+> TCP, TLS and WSS connections count against the listener quota **from accept**,
+> including handshakes. TLS/WSS handshakes default to 10 s; reliable inbound
+> connections have an absolute 60 s pre-authentication deadline that traffic
+> cannot extend and only a successful digest disarms. The framework application
+> environment keys are `:tcp_preauth_timeout`, `:tls_preauth_timeout`,
+> `:wss_preauth_timeout`, `:tls_handshake_timeout` and
+> `:wss_handshake_timeout` (milliseconds). They are **not new `config.toml` keys**
+> in this release. Set a pre-auth timeout to `0` or `:infinity` only for an
+> intentionally open trunk; when both values are finite, the handshake timeout
+> must not exceed it. See [DESIGN-SIPSTACK.md](../design/DESIGN-SIPSTACK.md#34-listeners)
+> for the accept, ownership and error-cleanup model.
 
 #### `[module.<name>]` — loadable modules
 

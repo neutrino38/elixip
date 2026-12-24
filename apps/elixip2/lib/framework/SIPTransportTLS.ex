@@ -50,8 +50,41 @@ defmodule SIP.Transport.TLS do
 
   # Inbound connection — TLS socket already handshaked and owned by this process.
   def init({:inbound, ssl_socket, localip, localport, peer_ip, peer_port}) do
-    state = %{
+    state = inbound_state(ssl_socket, localip, localport, peer_ip, peer_port)
+    {:ok, SIP.Transport.PreAuth.start(state, :tls_preauth_timeout)}
+  end
+
+  # Inbound connection whose TLS handshake still has to run in this process.
+  def init(
+        {:handshake, ssl_socket, localip, localport, peer_ip, peer_port, handshake_timeout,
+         preauth_timeout}
+      ) do
+    init(
+      {:handshake, ssl_socket, localip, localport, peer_ip, peer_port, handshake_timeout,
+       preauth_timeout, []}
+    )
+  end
+
+  def init(
+        {:handshake, ssl_socket, localip, localport, peer_ip, peer_port, handshake_timeout,
+         preauth_timeout, options}
+      )
+      when is_list(options) do
+    state =
+      ssl_socket
+      |> inbound_state(localip, localport, peer_ip, peer_port)
+      |> Map.put(:handshake_deadline, SIP.Transport.Handshake.deadline(handshake_timeout))
+      |> Map.put(:preauth_timeout, preauth_timeout)
+      |> Map.put(:listener_pid, Keyword.get(options, :listener_pid))
+      |> Map.put(:upperlayer, Keyword.get(options, :upperlayer))
+
+    {:ok, SIP.Transport.PreAuth.start(state, :tls_preauth_timeout)}
+  end
+
+  defp inbound_state(ssl_socket, localip, localport, peer_ip, peer_port) do
+    %{
       t_isreliable: true,
+      ready: false,
       upperlayer: nil,
       destip: peer_ip,
       destport: peer_port,
@@ -60,8 +93,6 @@ defmodule SIP.Transport.TLS do
       localip: localip,
       localport: localport
     }
-
-    {:ok, state}
   end
 
   # Set the upper layer handler for transactions to process.
@@ -81,6 +112,10 @@ defmodule SIP.Transport.TLS do
 
   def handle_call(:getlocalipandport, _from, state) do
     {:reply, {:ok, state.localip, state.localport}, state}
+  end
+
+  def handle_call({:sendmsg, _msgstr, _destip, _destport}, _from, %{ready: false} = state) do
+    {:reply, :transporterror, state}
   end
 
   @spec handle_call({:sendmsg, binary(), :inet.ip_address(), :inet.port_number()}, any(), map()) ::
@@ -106,9 +141,70 @@ defmodule SIP.Transport.TLS do
   # Activates the socket once the accept Task has transferred ownership.
   # Only meaningful for inbound connections; outbound sockets are already active.
   @impl true
+  def handle_cast(:activate_socket, %{handshake_deadline: deadline} = state) do
+    case SIP.Transport.Handshake.tls_handshake(state.socket, deadline) do
+      {:ok, ssl_socket} ->
+        case SIP.Transport.ImplHelpers.prepare_activation(state) do
+          {:ok, state} ->
+            # The listener supplied the latest upper layer before any socket
+            # message can be delivered to this process.
+            Socket.SSL.options(ssl_socket, mode: :active)
+
+            state =
+              %{state | socket: ssl_socket}
+              |> Map.delete(:handshake_deadline)
+              |> Map.put(:ready, true)
+              |> SIP.Transport.ImplHelpers.connection_ready()
+
+            {:noreply, state}
+
+          {:error, reason} ->
+            handshake_failed(state, reason, :listener_activation)
+        end
+
+      {:error, reason} ->
+        handshake_failed(state, reason, :tls_handshake)
+    end
+  end
+
   def handle_cast(:activate_socket, state) do
     Socket.SSL.options(state.socket, mode: :active)
-    {:noreply, state}
+    {:noreply, Map.put(state, :ready, true)}
+  end
+
+  def handle_cast(:authenticated, state) do
+    {:noreply, SIP.Transport.PreAuth.authenticated(state)}
+  end
+
+  defp handshake_failed(state, reason, stage) do
+    Logger.warning(
+      module: __MODULE__,
+      message:
+        "TLS #{stage} failed with #{inspect(state.destip)}:#{state.destport}: #{inspect(reason)}"
+    )
+
+    SIP.Transport.ImplHelpers.report_incident(
+      :transport_error,
+      "TLS",
+      state.destip,
+      state.destport,
+      stage
+    )
+
+    {:stop, :normal, state}
+  end
+
+  def handle_info({:preauth_timeout, _token} = message, state) do
+    if SIP.Transport.PreAuth.timeout?(state, message) do
+      Logger.warning(
+        module: __MODULE__,
+        message: "TLS pre-auth deadline expired for #{inspect(state.destip)}:#{state.destport}"
+      )
+
+      {:stop, :normal, state}
+    else
+      {:noreply, state}
+    end
   end
 
   # Handle data reception.
@@ -196,8 +292,15 @@ defmodule SIP.Transport.TLS do
   def terminate(_reason, state) do
     SIP.Transport.ImplHelpers.notify_transport_down(__MODULE__, state)
 
-    if not is_nil(state.socket) do
-      Socket.close(state.socket)
+    cond do
+      is_nil(state.socket) ->
+        :ok
+
+      Map.has_key?(state, :handshake_deadline) ->
+        SIP.Transport.ImplHelpers.close_transport_accept_socket(state.socket)
+
+      true ->
+        Socket.close(state.socket)
     end
   end
 end

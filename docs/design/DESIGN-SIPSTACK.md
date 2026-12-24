@@ -223,13 +223,42 @@ supervisor — and it holds its connections itself.
 **Ownership transfer.** The accept loop hands the socket to the spawned process
 (`controlling_process` / `:ssl.controlling_process`) and only then activates it.
 Activating first would deliver the first packets to the acceptor, which is not
-the process that will parse them.
+the process that will parse them. TLS and WSS handshakes run in the connection
+process, not in the accept task: a slow peer therefore cannot stop later accepts.
 
 **Connection limit.** Read at startup from the app env, per transport:
-`:tcp_max_connections`, `:tls_max_connections`, `:wss_max_connections`. Over the
-limit the accepted socket is closed immediately and a warning logged — rejecting
-at the transport layer is what a saturated system does anyway, and it costs no
-SIP response.
+`:tcp_max_connections`, `:tls_max_connections`, `:wss_max_connections`. The
+connection is registered and counted **when accepted**, before any TLS or
+WebSocket handshake; pending and established connections share the same quota.
+Over the limit the accepted socket is closed immediately and a warning logged —
+rejecting at the transport layer is what a saturated system does anyway, and it
+costs no SIP response.
+
+**Handshake and pre-authentication deadlines.** TLS and WSS have a monotonic
+handshake deadline (default 10 s). For WSS it covers the TLS handshake, every
+HTTP upgrade read and the 101 response; a peer dribbling bytes or headers cannot
+restart it. The upgrade also bounds each HTTP line to 8 KiB and the request to
+100 headers, including repeated fields. Every reliable inbound connection then
+has an absolute pre-authentication deadline (default 60 s), started at accept
+and never re-armed by SIP traffic, WebSocket pings/pongs or CRLF keep-alives.
+Only a successful digest verdict received **before** that deadline disarms it; a
+late verdict cannot erase a timeout already due. Until TLS/WSS activation
+completes, the transport is `ready: false` and the listener tracks its pid as
+pending, then activating. Before `mode: :active` or the WebSocket reader starts,
+the transport synchronously obtains the latest upper layer from the listener;
+the listener only answers and updates its maps, never calls that transport back.
+`sendmsg` answers `:transporterror` while pending or activating, and a final
+ready cast clears the activating marker. Handshake, transfer and termination
+errors close the socket and release its listener slot. Stopping a listener
+cleans up open-trunk, pending and activating connections with bounded stops.
+Only the current pid is unlinked before a forced shutdown; unvisited connections
+stay linked so a brutal listener exit cannot orphan them or their readers.
+
+These deadlines limit connection occupation; they are not per-IP rate limits and
+do not bound TLS CPU cost or connection churn. An intentionally open trunk can
+set its pre-auth timeout to `0` or `:infinity`. When both deadlines are finite,
+the handshake timeout must not exceed the pre-auth timeout, so a blocked
+handshake cannot outlive the connection's absolute lifetime.
 
 **Bookkeeping.** `connections` is keyed by **monitor reference**, so a `:DOWN`
 is an O(1) lookup; a reverse index on `{peer_ip, peer_port}` serves outbound
@@ -248,8 +277,8 @@ came in on (§18.2.2) without any lookup. This is also what makes replies to a
 |---|---|---|---|---|
 | UDP | no | — | shared socket | binds `:udp_local_addr`, or every interface of the node's family when it is unset; `:udp_local_port` (default 5060). Opened straight through `:gen_udp` so the family and the address reach the socket. A bind failure aborts the boot, so the log spells the posix reason out |
 | TCP | yes | `Depack` | `TCPListener` | one process per connection |
-| TLS | yes | `Depack` | `TLSListener` | mirrors TCP; `:ssl` API, `:sslsocket` cases in the helpers; per-listener `:tls_certfile` / `:tls_keyfile` |
-| WSS | yes | none | `WSSListener` | TLS accept + WebSocket upgrade, then `Socket.Web.active/2` |
+| TLS | yes | `Depack` | `TLSListener` | mirrors TCP; `:ssl` API, `:sslsocket` cases in the helpers; per-listener `:tls_certfile` / `:tls_keyfile`; handshake in the connection process under an absolute deadline |
+| WSS | yes | none | `WSSListener` | TLS + bounded HTTP WebSocket upgrade under one deadline, then `Socket.Web.active/2` |
 
 **WSS activation is the one asymmetry.** `Socket.Web.active/2` spawns a
 *separate reader process* that delivers `{:web, ws, data}` frames. The WSS
@@ -257,6 +286,13 @@ GenServer **monitors that reader**, so a silent disconnect stops the GenServer
 and decrements the listener's connection count. Without the monitor a browser
 that vanished left a live process holding a dead socket, and the listener
 counted it forever.
+
+The WebSocket reader receives `max_size: SIPMsg.max_message_size()` when the
+inbound upgrade or outbound WS/WSS connection is created. `socket2` refuses an
+announced frame length before reading its payload and applies the same bound to
+the sum of a fragmented message; an excess closes the connection with code 1009
+(`message_too_big`). This framing bound is captured per connection, before the
+SIP parser — which would otherwise be reached only after allocation.
 
 ### 3.6 `SIP.Transport.Selector` — three levels
 
@@ -332,7 +368,9 @@ gone and `notify_transport_down/2` broadcasts it to the dialogs once, from
 | `:udp_local_port` | 5060 | UDP bind port |
 | `:udp_local_addr` | first local address of the node's family | the address the socket binds AND the one advertised in Via/Contact |
 | `:udp_family` | `:ipv4` | the node's family when `:udp_local_addr` is unset. Read through `SIP.NetUtils.preferred_family/0`, which the resolver reads too |
-| `:tcp_max_connections` / `:tls_max_connections` / `:wss_max_connections` | 100 | accepted connections per listener |
+| `:tcp_max_connections` / `:tls_max_connections` / `:wss_max_connections` | 100 | accepted connections per listener, including handshakes and pre-auth connections |
+| `:tcp_preauth_timeout` / `:tls_preauth_timeout` / `:wss_preauth_timeout` | 60_000 ms | absolute inbound pre-auth deadline; `0` or `:infinity` explicitly disables it for an open trunk |
+| `:tls_handshake_timeout` / `:wss_handshake_timeout` | 10_000 ms | whole inbound TLS handshake, plus every HTTP upgrade read for WSS; must not exceed a finite pre-auth timeout |
 | `:tls_certfile` / `:tls_keyfile` | see `TLS_WSS.md` | listener certificate, overridable per listener |
 | `:tls_verify` / `:tls_cacertfile` | `false` / — | the outbound TLS/WSS leg verifies the certificate it is offered, against that CA (§3.10) |
 | `:internal_networks` | `[]` | `{address, prefix_length}` list: the node's internal side, read by `SIP.NetUtils.net_side/1` (§3.10) |

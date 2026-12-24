@@ -7,7 +7,7 @@ defmodule Kelix.Mod.QueueTest do
   use ExUnit.Case, async: false
 
   alias Kelix.Mod.Queue
-  alias Kelix.Mod.Queue.{Definition, Member, Store}
+  alias Kelix.Mod.Queue.{Agents, Definition, Member, Store}
 
   @domain "example.com"
   @acd_domain "acd.example.com"
@@ -20,6 +20,7 @@ defmodule Kelix.Mod.QueueTest do
     File.write!(toml, """
     [[domain]]
     name = "example.com"
+    aliases = ["alias.example"]
 
     [[domain]]
     name = "acd.example.com"
@@ -167,6 +168,48 @@ defmodule Kelix.Mod.QueueTest do
       assert {:ok, q} = control("member rm", rm)
       assert q.members == []
       assert {:error, :not_found} = control("member rm", rm)
+    end
+
+    test "scheme, domain alias and nominal name identify the same member" do
+      alias_add = %{
+        "domain" => @acd_domain,
+        "slug" => "support",
+        "aor" => "alice@alias.example"
+      }
+
+      assert {:ok, q} = control("member add", alias_add)
+      assert [%{aor: "alice@example.com"}] = q.members
+      assert %{aor: "alice@example.com"} = Agents.member("alice@alias.example")
+      assert %{aor: "alice@example.com"} = Agents.member("sip:alice@alias.example")
+      assert Enum.count(Agents.members(), &(&1.aor == "alice@example.com")) == 1
+
+      spellings = [
+        "alice@example.com",
+        "sip:alice@alias.example",
+        "SIP:alice@alias.example",
+        "Sip:alice@example.com",
+        "sip:sip:alice@example.com"
+      ]
+
+      Enum.each(spellings, fn spelling ->
+        normalized = Agents.normalize(spelling)
+        assert normalized == "alice@example.com"
+        assert Agents.normalize(normalized) == normalized
+        assert %{aor: "alice@example.com"} = Agents.member(spelling)
+
+        assert {:error, :exists} =
+                 control("member add", %{alias_add | "aor" => spelling})
+      end)
+
+      for invalid <- ["sip:@example.com", "@example.com", "sip:"] do
+        assert {:error, message} = control("member add", %{alias_add | "aor" => invalid})
+        assert message =~ "aor"
+      end
+
+      assert {:ok, q} =
+               control("member rm", %{alias_add | "aor" => "alice@alias.example"})
+
+      assert q.members == []
     end
 
     test "the autologin flag: register = login when true, login by SUBSCRIBE when false (the default)" do
@@ -381,6 +424,50 @@ defmodule Kelix.Mod.QueueTest do
       # and the queue's own process is back, under {domain, slug}
       assert %Definition{slug: "support"} =
                Kelix.Mod.Queue.Server.definition({@acd_domain, "support"})
+    end
+
+    test "restore merges equivalent AOR spellings and refuses contradictory duplicates", %{path: path} do
+      File.write!(
+        path,
+        Jason.encode!(%{
+          "version" => 1,
+          "queues" => [
+            %{
+              "domain" => @acd_domain,
+              "slug" => "dedup",
+              "members" => [
+                %{"aor" => "alice@alias.example", "autologin" => true},
+                %{"aor" => "alice@example.com", "autologin" => true},
+                %{"aor" => "sip:alice@alias.example", "autologin" => true},
+                %{"aor" => "SIP:alice@alias.example", "autologin" => true},
+                %{"aor" => "Sip:alice@example.com", "autologin" => true}
+              ]
+            },
+            %{
+              "domain" => @acd_domain,
+              "slug" => "conflict",
+              "members" => [
+                %{"aor" => "SIP:alice@alias.example", "autologin" => true},
+                %{"aor" => "alice@example.com", "autologin" => false}
+              ]
+            }
+          ]
+        })
+      )
+
+      restart()
+
+      assert [
+               %Definition{
+                 slug: "dedup",
+                 members: [%Member{aor: "alice@example.com", autologin: true}]
+               }
+             ] = Queue.queues()
+
+      assert %Definition{members: [%Member{aor: "alice@example.com"}]} =
+               Kelix.Mod.Queue.Server.definition({@acd_domain, "dedup"})
+
+      assert Enum.count(Agents.members(), &(&1.aor == "alice@example.com")) == 1
     end
 
     @tag content: "{ not json"

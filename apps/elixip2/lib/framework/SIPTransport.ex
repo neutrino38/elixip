@@ -247,6 +247,75 @@ defmodule SIP.Transport do
       ~c"ECDHE-RSA-AES128-GCM-SHA256"
     ]
 
+    @doc "Disarm the pre-auth deadline after a successful digest verdict."
+    def mark_authenticated(%{ruri: %{tp_pid: pid, tp_module: module}})
+        when is_pid(pid) and module in [SIP.Transport.TCP, SIP.Transport.TLS, SIP.Transport.WSS] do
+      GenServer.cast(pid, :authenticated)
+    end
+
+    def mark_authenticated(_req), do: :ok
+
+    @doc "Get the latest upper layer before activating an inbound socket."
+    def prepare_activation(state) do
+      case Map.get(state, :listener_pid) do
+        pid when is_pid(pid) ->
+          try do
+            case GenServer.call(pid, {:prepare_activation, self()}) do
+              {:ok, upperlayer} -> {:ok, Map.put(state, :upperlayer, upperlayer)}
+              {:error, reason} -> {:error, reason}
+              other -> {:error, {:unexpected_listener_reply, other}}
+            end
+          catch
+            :exit, reason -> {:error, {:listener_unavailable, reason}}
+          end
+
+        _ ->
+          {:ok, state}
+      end
+    end
+
+    @doc "Notify the inbound listener that activation has completed."
+    def connection_ready(state) do
+      case Map.get(state, :listener_pid) do
+        pid when is_pid(pid) -> GenServer.cast(pid, {:connection_ready, self()})
+        _ -> :ok
+      end
+
+      state
+    end
+
+    @doc "Stop accepted connections when their listener terminates."
+    def stop_listener_connections(state) do
+      inactive =
+        MapSet.union(
+          Map.get(state, :pending, MapSet.new()),
+          Map.get(state, :activating, MapSet.new())
+        )
+
+      pids =
+        for {_ref, {_ip, _port, pid}} <- Map.get(state, :connections, %{}), do: pid
+
+      Enum.each(pids, fn pid ->
+        if MapSet.member?(inactive, pid) do
+          # Unlink only the current pid: connections not yet visited must remain
+          # linked so a brutal listener exit cannot orphan them.
+          Process.unlink(pid)
+          Process.exit(pid, :shutdown)
+        else
+          try do
+            # Keep the link while waiting: if the listener is killed here, this
+            # transport and all unvisited ones die with it. Bound the wait so a
+            # blocked callback cannot hang administrative termination forever.
+            GenServer.stop(pid, :normal, 250)
+          catch
+            :exit, _ ->
+              Process.unlink(pid)
+              Process.exit(pid, :shutdown)
+          end
+        end
+      end)
+    end
+
     def connect(state, transport, timeout \\ 10000) do
       ssl_options =
         [
@@ -257,6 +326,10 @@ defmodule SIP.Transport do
           timeout: timeout,
           mode: :active
         ] ++ client_cert_options() ++ peer_verification_options(state)
+
+      # socket2 enforces this before reading a frame payload and across fragments.
+      # Keep it out of ssl_options, which is also used by the raw TLS transport.
+      max_size = SIPMsg.max_message_size()
 
       sock =
         case transport do
@@ -276,14 +349,21 @@ defmodule SIP.Transport do
             # With the socket2 fork, mode: :active makes Socket.Web spawn a reader
             # that delivers incoming frames as {:web, socket, data} to this process
             # (see handle_info/2). ssl_options already carries mode: :active.
-            wss_options = Keyword.merge(ssl_options, protocol: ["sip"], secure: true)
+            wss_options =
+              Keyword.merge(ssl_options,
+                protocol: ["sip"],
+                secure: true,
+                max_size: max_size
+              )
+
             Socket.Web.connect!(state.destip, state.destport, wss_options)
 
           :ws ->
             Socket.Web.connect!(state.destip, state.destport,
               timeout: timeout,
               mode: :active,
-              protocol: ["sip"]
+              protocol: ["sip"],
+              max_size: max_size
             )
 
           _ ->
@@ -693,6 +773,17 @@ defmodule SIP.Transport do
         reason: reason
       })
     end
+
+    @doc "Close a raw TLS transport-accept socket, before SSL handshake starts."
+    def close_transport_accept_socket(
+          {:sslsocket, {:gen_tcp, socket, :tls_connection, _options}, _processes}
+        ) do
+      # :ssl.close/1 returns :notsup_on_transport_accept_socket here and leaves
+      # the peer waiting. Closing the underlying TCP port reaches the peer.
+      :gen_tcp.close(socket)
+    end
+
+    def close_transport_accept_socket(socket), do: Socket.close(socket)
 
     @doc """
     The peer of an accepted TLS socket, handshaken or not — `{ip, port}`, or

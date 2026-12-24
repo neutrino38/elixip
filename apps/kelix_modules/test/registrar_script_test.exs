@@ -5,7 +5,7 @@ defmodule Kelix.RegistrarScriptTest do
   # The HA1 "DB" is injected via app env; nonce/secret run for real.
   use ExUnit.Case, async: false
 
-  alias Kelix.Mod.Registrar
+  alias Kelix.Mod.{AuthDb, Registrar}
 
   @domain "example.com"
   @user "alice"
@@ -39,6 +39,16 @@ defmodule Kelix.RegistrarScriptTest do
   setup do
     # SIP.Auth.Secret + Kelix.NonceCache come from the application tree (§2.1).
     start_supervised!(Registrar)
+
+    previous_auth_cfg = Application.get_env(:kelixip, AuthDb)
+    Application.delete_env(:kelixip, AuthDb)
+
+    on_exit(fn ->
+      if previous_auth_cfg,
+        do: Application.put_env(:kelixip, AuthDb, previous_auth_cfg),
+        else: Application.delete_env(:kelixip, AuthDb)
+    end)
+
     # the "subscriber DB": alice@example.com resolves to the known HA1
     Application.put_env(:kelixip, :authdb_ha1_lookup, fn @user, @domain -> {:ok, @ha1} end)
     on_exit(fn -> Application.delete_env(:kelixip, :authdb_ha1_lookup) end)
@@ -46,18 +56,20 @@ defmodule Kelix.RegistrarScriptTest do
   end
 
   defp register(opts \\ []) do
+    user = Keyword.get(opts, :to_user, @user)
+
     base = %{
       method: :REGISTER,
-      to: %SIP.Uri{userpart: @user, domain: @domain},
+      to: %SIP.Uri{userpart: user, domain: @domain},
       ruri: %SIP.Uri{
-        userpart: @user,
+        userpart: user,
         domain: @domain,
         destip: {1, 2, 3, 4},
         destport: 5060,
         destproto: "UDP"
       },
       contact:
-        Keyword.get(opts, :contact, %SIP.Uri{userpart: @user, domain: "10.0.0.9", port: 5060}),
+        Keyword.get(opts, :contact, %SIP.Uri{userpart: user, domain: "10.0.0.9", port: 5060}),
       expires: Keyword.get(opts, :expires, 3600),
       callid: "call-1"
     }
@@ -173,6 +185,114 @@ defmodule Kelix.RegistrarScriptTest do
     send(pid, {:REGISTER, req, nil, dialog})
     assert_receive {:replied, 401, _, fields, _}, 1000
     digest_auth(fields[:wwwauthenticate]["nonce"])
+  end
+
+  test "alice's digest cannot register bob's AOR by default", %{scenario: module} do
+    assert {:registered, _} = Registrar.save(register(to_user: "bob"), @domain)
+    {:ok, dialog} = MockDialog.start_link(self())
+    pid = spawn_registrar(module, dialog)
+
+    attack =
+      register(
+        to_user: "bob",
+        contact: %SIP.Uri{userpart: @user, domain: "10.0.0.25", port: 5060}
+      )
+
+    auth = authenticate(pid, dialog, attack)
+    send(pid, {:REGISTER, Map.put(attack, :authorization, auth), nil, dialog})
+
+    assert_receive {:replied, 403, "Forbidden", _, _}, 1000
+    assert [%{contact: %SIP.Uri{userpart: "bob"}}] = Registrar.bindings(@domain, "bob")
+    assert Registrar.bindings(@domain, @user) == []
+  end
+
+  test "alice's digest cannot wildcard-unregister bob's AOR by default", %{scenario: module} do
+    assert {:registered, _} = Registrar.save(register(to_user: "bob"), @domain)
+    {:ok, dialog} = MockDialog.start_link(self())
+    pid = spawn_registrar(module, dialog)
+    attack = register(to_user: "bob", contact: :*, expires: 0)
+
+    auth = authenticate(pid, dialog, attack)
+    send(pid, {:REGISTER, Map.put(attack, :authorization, auth), nil, dialog})
+
+    assert_receive {:replied, 403, "Forbidden", _, _}, 1000
+    assert [_binding] = Registrar.bindings(@domain, "bob")
+  end
+
+  for identity <- [:from, :none] do
+    test "the legacy wrapper cannot wildcard-unregister Bob with identity: #{identity}" do
+      assert {:registered, _} = Registrar.save(register(to_user: "bob"), @domain)
+
+      attack =
+        register(to_user: "bob", contact: :*, expires: 0)
+        |> Map.put(:from, %SIP.Uri{userpart: @user, domain: @domain})
+        |> Map.put(:authorization, digest_auth(SIP.Auth.Nonce.generate(@domain)))
+
+      verdict =
+        case AuthDb.do_registration_auth(attack, @domain, identity: unquote(identity)) do
+          :ok -> Registrar.save(attack, @domain)
+          other -> other
+        end
+
+      assert {:reject, 403, "Forbidden"} = verdict
+      assert [_binding] = Registrar.bindings(@domain, "bob")
+    end
+  end
+
+  test "an explicit warn policy authorizes the requested trunk AOR", %{scenario: module} do
+    AuthDb.configure(%{
+      "database" => "d",
+      "username" => "u",
+      "identity_check" => "warn"
+    })
+
+    {:ok, dialog} = MockDialog.start_link(self())
+    pid = spawn_registrar(module, dialog)
+
+    attack =
+      register(
+        to_user: "bob",
+        contact: %SIP.Uri{userpart: @user, domain: "10.0.0.25", port: 5060}
+      )
+
+    auth = authenticate(pid, dialog, attack)
+    send(pid, {:REGISTER, Map.put(attack, :authorization, auth), nil, dialog})
+
+    assert_receive {:replied, 200, "OK", _, _}, 1000
+
+    assert [%{contact: %SIP.Uri{userpart: @user, domain: "10.0.0.25"}}] =
+             Registrar.bindings(@domain, "bob")
+
+    assert Registrar.bindings(@domain, @user) == []
+  end
+
+  test "warn does not allow AOR hopping within a dialog", %{scenario: module} do
+    AuthDb.configure(%{
+      "database" => "d",
+      "username" => "u",
+      "identity_check" => "warn"
+    })
+
+    {:ok, dialog} = MockDialog.start_link(self())
+    pid = spawn_registrar(module, dialog)
+    initial = register()
+    auth = authenticate(pid, dialog, initial)
+    send(pid, {:REGISTER, Map.put(initial, :authorization, auth), nil, dialog})
+    assert_receive {:replied, 200, "OK", _, _}, 1000
+    assert [_binding] = Registrar.bindings(@domain, @user)
+
+    attack =
+      register(
+        to_user: "bob",
+        contact: %SIP.Uri{userpart: @user, domain: "10.0.0.25", port: 5060}
+      )
+
+    auth = authenticate(pid, dialog, attack)
+    send(pid, {:REGISTER, Map.put(attack, :authorization, auth), nil, dialog})
+
+    assert_receive {:replied, 403, "Forbidden", _, _}, 1000
+    assert [_binding] = Registrar.bindings(@domain, @user)
+    assert Registrar.bindings(@domain, "bob") == []
   end
 
   test "a 423 carries the mandatory Min-Expires header", %{scenario: module} do

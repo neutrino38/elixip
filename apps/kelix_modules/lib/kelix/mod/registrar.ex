@@ -54,6 +54,8 @@ defmodule Kelix.Mod.Registrar do
       `:registered` or `:unregistered` and hands back the granted contacts/expires
       (it does **not** compose the SIP response — the script does, via
       SIP.Session.Registrar helpers, §11.1);
+    * `save_authorized/3` — the authenticated scenario form: saves only when the
+      REGISTER's full AOR matches the AOR authorized by the authentication verdict;
     * `lookup/1` — rewrite a request to reach the registered UA(s);
     * `subscribe_register_event/2` / `unsubscribe_register_event/2`;
     * `subscribe_domain_counters/1` / `unsubscribe_domain_counters/1` — the
@@ -142,10 +144,11 @@ defmodule Kelix.Mod.Registrar do
   @impl Kelix.Module
   def describe(),
     do: %{
-      version: "1.0",
+      version: "1.2",
       exports: [
         save: 2,
         save: 4,
+        save_authorized: 3,
         lookup: 1,
         targets: 2,
         targets_aor: 1,
@@ -159,7 +162,8 @@ defmodule Kelix.Mod.Registrar do
         registered?: 3,
         devices: 2,
         devices: 3,
-        remaining_ms: 1
+        remaining_ms: 1,
+        remaining_ms: 2
       ]
     }
 
@@ -182,12 +186,15 @@ defmodule Kelix.Mod.Registrar do
   @doc """
   Register/unregister the contacts of a REGISTER `req`.
 
-  Two calling forms:
+  Three calling forms:
 
-    * `save(sip_ctx, req)` — the scenario form. The served domain and the backing
-      dialog are read off the scenario context (`domain`, injected by
-      `Kelix.Router`; `dialogpid`, set when the instance was spawned), so a script
-      never carries either around: `case save(sip_ctx, req) do …`.
+    * `save_authorized(sip_ctx, req, authorized_aor)` — the authenticated scenario
+      form. The REGISTER's full AOR must match the AOR authorized by AuthDb;
+      production registrar scripts use this form.
+    * `save(sip_ctx, req)` — the legacy scenario form for callers that already
+      performed their own authorization. The served domain and the backing dialog
+      are read off the scenario context (`domain`, injected by `Kelix.Router`;
+      `dialogpid`, set when the instance was spawned).
     * `save(req, domain, dialog_pid, info)` — the programmatic form, for callers
       with no scenario context (tests, seeding the store).
 
@@ -236,6 +243,35 @@ defmodule Kelix.Mod.Registrar do
     SIP.Scenario.Monitor.note_command(:db, "registrar_save")
     Kelix.Module.safe_call(__MODULE__, {:save, req, domain, dialog_pid, info})
   end
+
+  @doc """
+  Authenticated scenario form of `save/2`: save only when the REGISTER's `To`
+  matches `authorized_aor` and both domains match `sip_ctx.domain` (aliases fold
+  to the nominal domain). The authentication verdict supplies that AOR; under the
+  default strict REGISTER policy it is the identity proven by the digest.
+
+  A mismatch answers `{:error, {403, "Forbidden"}}` before any binding is changed.
+  The legacy `save` forms remain available to programmatic callers that already
+  performed their own authorization.
+  """
+  @spec save_authorized(%SIP.Context{}, map, %SIP.Uri{} | nil) ::
+          {:registered, map}
+          | {:unregistered, map}
+          | {:error, {integer, String.t()}}
+          | {:error, :down | :timeout}
+  def save_authorized(sip_ctx = %SIP.Context{}, req, authorized_aor)
+      when is_map(req) and
+             (is_nil(authorized_aor) or is_struct(authorized_aor, SIP.Uri)) do
+    SIP.Scenario.Monitor.note_command(:db, "registrar_save_authorized")
+
+    Kelix.Module.safe_call(
+      __MODULE__,
+      {:save_authorized, req, sip_ctx.domain, sip_ctx.dialogpid, authorized_aor}
+    )
+  end
+
+  def save_authorized(_sip_ctx, _req, _authorized_aor),
+    do: {:error, {403, "Forbidden"}}
 
   @doc "Rewrite `req` to reach the AOR's registered contacts. `{:ok, [req]}` / `:notfound` / `{:error, r}`."
   @spec lookup(map) :: {:ok, [map]} | :notfound | {:error, term}
@@ -434,15 +470,46 @@ defmodule Kelix.Mod.Registrar do
     # `to_username/1`, not `%{to: %SIP.Uri{}}`: a parsed request carries To as the
     # raw header string, and only a hand-built one carries a struct.
     with %{} = req <- SIP.Session.CallUAS.stored_req(sip_ctx),
-         user when is_binary(user) <- SIP.Msg.Ops.to_username(req),
-         contacts when is_list(contacts) <- bindings(sip_ctx.domain, user) do
-      contacts
-      |> Enum.filter(&(&1.dialog_pid == sip_ctx.dialogpid))
-      |> Enum.map(&max(DateTime.diff(&1.expires_at, now(), :millisecond), 0))
-      |> Enum.max(fn -> 0 end)
+         user when is_binary(user) <- SIP.Msg.Ops.to_username(req) do
+      remaining_ms_for_user(sip_ctx, user)
     else
-      {:error, _down} -> :infinity
       _no_register -> 0
+    end
+  end
+
+  @doc """
+  Explicit-AOR form for authenticated scripts: never re-read a later, untrusted
+  `To` when deciding whether the dialog's registration is still running. `nil`,
+  an invalid AOR, or one whose domain does not match the context after alias
+  folding answers `0`.
+  """
+  @spec remaining_ms(%SIP.Context{}, %SIP.Uri{} | nil) :: non_neg_integer | :infinity
+  def remaining_ms(
+        %SIP.Context{domain: context_domain} = sip_ctx,
+        %SIP.Uri{userpart: user, domain: authorized_domain}
+      )
+      when is_binary(user) and user != "" and is_binary(authorized_domain) and
+             authorized_domain != "" and is_binary(context_domain) and context_domain != "" do
+    if same_domain?(authorized_domain, context_domain),
+      do: remaining_ms_for_user(sip_ctx, user),
+      else: 0
+  end
+
+  def remaining_ms(%SIP.Context{}, _no_authorized_aor), do: 0
+
+  defp remaining_ms_for_user(sip_ctx, user) do
+    case bindings(sip_ctx.domain, user) do
+      contacts when is_list(contacts) ->
+        contacts
+        |> Enum.filter(&(&1.dialog_pid == sip_ctx.dialogpid))
+        |> Enum.map(&max(DateTime.diff(&1.expires_at, now(), :millisecond), 0))
+        |> Enum.max(fn -> 0 end)
+
+      {:error, _down} ->
+        :infinity
+
+      _no_register ->
+        0
     end
   end
 
@@ -529,15 +596,15 @@ defmodule Kelix.Mod.Registrar do
   end
 
   @impl true
-  def handle_call({:save, req, domain, dialog_pid, info}, _from, state) do
-    case do_save(state, req, domain, dialog_pid, info) do
-      {verdict, granted, state2} when verdict in [:registered, :unregistered] ->
-        {:reply, {verdict, granted}, state2}
+  def handle_call({:save, req, domain, dialog_pid, info}, _from, state),
+    do: save_reply(state, req, domain, dialog_pid, info, :legacy_save)
 
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-    end
-  end
+  def handle_call({:save_authorized, req, domain, dialog_pid, authorized_aor}, _from, state)
+      when is_nil(authorized_aor) or is_struct(authorized_aor, SIP.Uri),
+      do: save_reply(state, req, domain, dialog_pid, nil, authorized_aor)
+
+  def handle_call({:save_authorized, _req, _domain, _dialog_pid, _authorized_aor}, _from, state),
+    do: {:reply, {:error, {403, "Forbidden"}}, state}
 
   def handle_call({:lookup, req}, _from, state) do
     {:reply, do_lookup(state, req), state}
@@ -650,8 +717,20 @@ defmodule Kelix.Mod.Registrar do
 
   # ── save ─────────────────────────────────────────────────────────────────────
 
-  defp do_save(state, req, domain, dialog_pid, info) do
-    with {:ok, aor} <- aor_of(req),
+  defp save_reply(state, req, domain, dialog_pid, info, authorized_aor) do
+    case do_save(state, req, domain, dialog_pid, info, authorized_aor) do
+      {verdict, granted, state2} when verdict in [:registered, :unregistered] ->
+        {:reply, {verdict, granted}, state2}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp do_save(state, req, domain, dialog_pid, info, authorized_aor) do
+    with {:ok, requested_aor} <- aor_of(req),
+         :ok <- authorize_aor(requested_aor, authorized_aor, domain),
+         aor = downcase(requested_aor.userpart),
          contacts = List.wrap(Map.get(req, :contact)) |> Enum.reject(&is_nil/1),
          header_exp = SIP.Msg.Ops.expires_header(req),
          {:ok, actions} <- plan_contacts(contacts, header_exp, bounds(state, domain)) do
@@ -1343,13 +1422,13 @@ defmodule Kelix.Mod.Registrar do
 
   # ── request field helpers ────────────────────────────────────────────────────
 
-  # The AOR is the To user-part (§6.1, §16 #9). Beware: `SIPMsg` leaves `:to` as
+  # The requested AOR is the full To URI (§6.1, §16 #9). Beware: `SIPMsg` leaves `:to` as
   # the RAW header string (only `:ruri` and `:contact` are parsed into a
   # `%SIP.Uri{}`), so an inbound REGISTER arrives here with a binary — parse it.
   # A struct is accepted too: that is what a scenario/test hands over directly.
   defp aor_of(req) do
     case to_uri(Map.get(req, :to)) do
-      %SIP.Uri{userpart: u} when is_binary(u) and u != "" -> {:ok, downcase(u)}
+      %SIP.Uri{userpart: u} = uri when is_binary(u) and u != "" -> {:ok, uri}
       _ -> {:error, {400, "Missing To user-part (AOR)"}}
     end
   end
@@ -1364,6 +1443,49 @@ defmodule Kelix.Mod.Registrar do
   end
 
   defp to_uri(_), do: nil
+
+  # `:legacy_save` is used only by the legacy, already-authorized programmatic
+  # forms. Authenticated scripts must name the exact AOR authorized by AuthDb;
+  # requested, authorized and context domains must all match after alias folding.
+  defp authorize_aor(_requested, :legacy_save, _domain), do: :ok
+
+  defp authorize_aor(%SIP.Uri{} = requested, %SIP.Uri{} = authorized, domain) do
+    if same_aor?(requested, authorized) and
+         same_domain?(requested.domain, domain) and
+         same_domain?(authorized.domain, domain),
+       do: :ok,
+       else: aor_mismatch(requested, authorized)
+  end
+
+  defp authorize_aor(requested, authorized, _domain), do: aor_mismatch(requested, authorized)
+
+  defp same_aor?(
+         %SIP.Uri{userpart: requested_user, domain: requested_domain},
+         %SIP.Uri{userpart: authorized_user, domain: authorized_domain}
+       )
+       when is_binary(requested_user) and is_binary(authorized_user) do
+    downcase(requested_user) == downcase(authorized_user) and
+      normalize_domain(requested_domain) == normalize_domain(authorized_domain)
+  end
+
+  defp same_aor?(_requested, _authorized), do: false
+
+  defp same_domain?(left, right),
+    do: normalize_domain(left) == normalize_domain(right)
+
+  defp aor_mismatch(requested, authorized) do
+    Logger.warning(
+      module: __MODULE__,
+      message:
+        "REGISTER AOR mismatch: requested #{inspect(requested)}, " <>
+          "authorized #{inspect(authorized)}"
+    )
+
+    {:error, {403, "Forbidden"}}
+  end
+
+  defp normalize_domain(nil), do: nil
+  defp normalize_domain(domain), do: domain |> fold_alias() |> downcase()
 
   defp aor_key(%SIP.Uri{userpart: u, domain: d}), do: "#{downcase(u)}@#{fold_alias(d)}"
 

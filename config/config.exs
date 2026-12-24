@@ -25,6 +25,15 @@ config :elixip2,
   # for UDP only and names TCP as the way out. Keep it an order of magnitude above
   # normal traffic — a WebRTC offer with four m-sections weighs about 13 kB.
   max_message_size: 64_000,
+  # Absolute deadlines for inbound connection handshakes and for connections
+  # that have not presented a valid digest. Traffic does not re-arm pre-auth.
+  # Set a pre-auth timeout to 0 or :infinity only for an intentionally open trunk.
+  # When both are finite, handshake_timeout must not exceed preauth_timeout.
+  tcp_preauth_timeout: 60_000,
+  tls_preauth_timeout: 60_000,
+  wss_preauth_timeout: 60_000,
+  tls_handshake_timeout: 10_000,
+  wss_handshake_timeout: 10_000,
   # When true, an unparseable incoming SIP message is dumped verbatim (inspected,
   # so CRLF/empty frames are visible) at warning level — useful to diagnose a
   # peer sending non-canonical or malformed SIP. Off by default (noisy: e.g.

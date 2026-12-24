@@ -918,6 +918,21 @@ defmodule Kelix.PresenceScriptTest do
       }
     end
 
+    defp publication(flow) do
+      %SIP.Publication{
+        username: @presentity,
+        domain: @domain,
+        event: @package,
+        operation: :initial,
+        content_type: "application/pidf+xml",
+        body: @pidf,
+        doc: SIP.Presence.Doc.new("sip:#{@presentity}@#{@domain}", :open),
+        sender: "sip:#{@presentity}@#{@domain}",
+        flow: flow
+      }
+      |> SIP.Publication.grant(3600)
+    end
+
     # One device: its REGISTER dialog and its registrar-presence instance.
     defp registered_device(module, host, opts \\ []) do
       {:ok, dialog} = MockDialog.start_link(self())
@@ -996,6 +1011,72 @@ defmodule Kelix.PresenceScriptTest do
 
       assert_receive {:notified, body, "application/pidf+xml"}, 4_000
       assert body =~ "<basic>closed</basic>"
+    end
+
+    test "a refused refresh cannot replace the flow withdrawn when the dialog ends",
+         %{registrar: reg} do
+      phone = registered_device(reg, "10.0.0.9")
+      authorized_flow = SIP.Msg.Ops.arrival_flow(register(phone.host))
+      {:ok, authorized_tag, _} = Presence.publish(@domain, publication(authorized_flow))
+
+      refused = %{
+        register(phone.host)
+        | contact: :*,
+          ruri: %{
+            register(phone.host).ruri
+            | destip: {5, 6, 7, 8},
+              destport: 5090
+          }
+      }
+
+      refused_flow = SIP.Msg.Ops.arrival_flow(refused)
+      {:ok, refused_tag, _} = Presence.publish(@domain, publication(refused_flow))
+      refute authorized_tag == refused_tag
+
+      # Authenticated, but malformed: the save is refused and the binding stays.
+      submit(phone.pid, phone.dialog, refused)
+      assert_receive {:replied, 400, _, _, _}, 1000
+      assert [_binding] = Kelix.Mod.Registrar.bindings(@domain, @presentity)
+
+      send(phone.pid, {:dialog_terminated, phone.dialog, :transport_down})
+
+      assert eventually(fn ->
+               case Enum.filter(Presence.presentities(@domain), &(&1.source == "publish")) do
+                 [%{etag: tag}] -> tag == refused_tag
+                 _other -> false
+               end
+             end)
+    end
+
+    test "a successful cross-flow refresh advances the flow withdrawn at dialog end",
+         %{registrar: reg} do
+      phone = registered_device(reg, "10.0.0.9")
+      first_flow = SIP.Msg.Ops.arrival_flow(register(phone.host))
+      {:ok, first_tag, _} = Presence.publish(@domain, publication(first_flow))
+
+      refresh = %{
+        register(phone.host)
+        | ruri: %{
+            register(phone.host).ruri
+            | destip: {5, 6, 7, 8},
+              destport: 5090
+          }
+      }
+
+      second_flow = SIP.Msg.Ops.arrival_flow(refresh)
+      {:ok, second_tag, _} = Presence.publish(@domain, publication(second_flow))
+      refute first_tag == second_tag
+
+      submit(phone.pid, phone.dialog, refresh)
+      assert_receive {:replied, 200, "OK", _, _}, 1000
+      send(phone.pid, {:dialog_terminated, phone.dialog, :transport_down})
+
+      assert eventually(fn ->
+               case Enum.filter(Presence.presentities(@domain), &(&1.source == "publish")) do
+                 [%{etag: tag}] -> tag == first_tag
+                 _other -> false
+               end
+             end)
     end
 
     test "one device leaving keeps the subscriber open while another is registered",

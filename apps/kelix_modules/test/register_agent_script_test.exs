@@ -18,7 +18,7 @@ defmodule Kelix.RegisterAgentScriptTest do
 
   alias Kelix.Mod.Queue
   alias Kelix.Mod.Queue.Agents
-  alias Kelix.Mod.{DialogState, Presence, Registrar}
+  alias Kelix.Mod.{AuthDb, DialogState, Presence, Registrar}
 
   @domain "example.com"
   @acd_domain "acd.example.com"
@@ -50,10 +50,20 @@ defmodule Kelix.RegisterAgentScriptTest do
     Kelix.Test.Fixtures.serve_domains("""
     [[domain]]
     name = "#{@domain}"
+    aliases = ["alias.example"]
 
     [[domain]]
     name = "#{@acd_domain}"
     """)
+
+    previous_auth_cfg = Application.get_env(:kelixip, AuthDb)
+    Application.delete_env(:kelixip, AuthDb)
+
+    on_exit(fn ->
+      if previous_auth_cfg,
+        do: Application.put_env(:kelixip, AuthDb, previous_auth_cfg),
+        else: Application.delete_env(:kelixip, AuthDb)
+    end)
 
     # The "subscriber DB": alice and bob of the users' domain resolve to their HA1
     Application.put_env(:kelixip, :authdb_ha1_lookup, fn
@@ -79,8 +89,9 @@ defmodule Kelix.RegisterAgentScriptTest do
     on_exit(fn -> File.rm_rf!(path) end)
     start_supervised!(Queue.child_spec(:queue, %{"queue_file" => path}))
 
-    # The queue and its two members: alice autologin (register = login), bob
-    # the default (login by SUBSCRIBE).
+    # The queue and its two members: alice autologin (register = login), declared
+    # through her domain's alias to exercise canonicalization; bob the default
+    # (login by SUBSCRIBE).
     {:ok, _} =
       Queue.handle_control("create", %{"domain" => @acd_domain, "slug" => "support"})
 
@@ -88,7 +99,7 @@ defmodule Kelix.RegisterAgentScriptTest do
       Queue.handle_control("member add", %{
         "domain" => @acd_domain,
         "slug" => "support",
-        "aor" => "#{@alice}@#{@domain}",
+        "aor" => "#{@alice}@alias.example",
         "autologin" => "true"
       })
 
@@ -103,12 +114,14 @@ defmodule Kelix.RegisterAgentScriptTest do
   end
 
   defp register(user, opts \\ []) do
+    domain = Keyword.get(opts, :to_domain, @domain)
+
     base = %{
       method: :REGISTER,
-      to: %SIP.Uri{userpart: user, domain: @domain},
+      to: %SIP.Uri{userpart: user, domain: domain},
       ruri: %SIP.Uri{
         userpart: user,
-        domain: @domain,
+        domain: domain,
         destip: {1, 2, 3, 4},
         destport: 5060,
         destproto: "UDP"
@@ -174,7 +187,7 @@ defmodule Kelix.RegisterAgentScriptTest do
 
   defp logged_in?(aor), do: Agents.member(aor) != nil and Agents.member(aor).logged_in
 
-  test "an autologin member is logged in by its REGISTER's 200, and out by the un-REGISTER",
+  test "an autologin member declared on an alias is logged in by REGISTER and out by un-REGISTER",
        %{scenario: module} do
     {:ok, dialog} = MockDialog.start_link(self())
     pid = spawn_agent(module, dialog, @alice)
@@ -214,6 +227,158 @@ defmodule Kelix.RegisterAgentScriptTest do
     # the registrar's :registerexpire fired: the dialog ends :normal, no refresh came
     send(pid, {:dialog_terminated, dialog, :normal})
     assert until!(fn -> Agents.member(aor) != nil and not logged_in?(aor) end)
+  end
+
+  test "alias REGISTER and canonical un-REGISTER operate on the same queue member", %{
+    scenario: module
+  } do
+    {:ok, dialog} = MockDialog.start_link(self())
+    pid = spawn_agent(module, dialog, @alice)
+    aor = "#{@alice}@#{@domain}"
+
+    register_with_auth(pid, dialog, @alice, to_domain: "alias.example")
+    assert until!(fn -> logged_in?(aor) end)
+    register_with_auth(pid, dialog, @alice, expires: 0)
+    assert until!(fn -> Agents.member(aor) != nil and not logged_in?(aor) end)
+  end
+
+  test "canonical REGISTER and alias un-REGISTER operate on the same queue member", %{
+    scenario: module
+  } do
+    {:ok, dialog} = MockDialog.start_link(self())
+    pid = spawn_agent(module, dialog, @alice)
+    aor = "#{@alice}@#{@domain}"
+
+    register_with_auth(pid, dialog, @alice)
+    assert until!(fn -> logged_in?(aor) end)
+    register_with_auth(pid, dialog, @alice, to_domain: "alias.example", expires: 0)
+    assert until!(fn -> Agents.member(aor) != nil and not logged_in?(aor) end)
+  end
+
+  for policy <- ["warn", "off"] do
+    test "#{policy} refuses to register or log in an AOR not proven by the digest", %{
+      scenario: module
+    } do
+      AuthDb.configure(%{
+        "database" => "d",
+        "username" => "u",
+        "identity_check" => unquote(policy)
+      })
+
+      {:ok, dialog} = MockDialog.start_link(self())
+      pid = spawn_agent(module, dialog, @alice)
+      aor = "#{@alice}@#{@domain}"
+      attack = register(@alice)
+
+      send(pid, {:REGISTER, attack, nil, dialog})
+      assert_receive {:replied, 401, _, fields, _}, 1_000
+      auth = digest_auth(@bob, fields[:wwwauthenticate]["nonce"])
+      send(pid, {:REGISTER, Map.put(attack, :authorization, auth), nil, dialog})
+
+      assert_receive {:replied, 403, "Forbidden", _, _}, 1_000
+      assert Registrar.bindings(@domain, @alice) == []
+      assert Agents.member(aor).logged_in == false
+    end
+  end
+
+  for policy <- ["warn", "off"] do
+    test "#{policy} does not allow AOR hopping within an authenticated dialog", %{
+      scenario: module
+    } do
+      AuthDb.configure(%{
+        "database" => "d",
+        "username" => "u",
+        "identity_check" => unquote(policy)
+      })
+
+      {:ok, dialog} = MockDialog.start_link(self())
+      pid = spawn_agent(module, dialog, @alice)
+      alice_aor = "#{@alice}@#{@domain}"
+      bob_aor = "#{@bob}@#{@domain}"
+
+      register_with_auth(pid, dialog, @alice)
+      assert until!(fn -> logged_in?(alice_aor) end)
+
+      attack = register(@bob)
+      send(pid, {:REGISTER, attack, nil, dialog})
+      assert_receive {:replied, 401, _, fields, _}, 1_000
+      auth = digest_auth(@bob, fields[:wwwauthenticate]["nonce"])
+      send(pid, {:REGISTER, Map.put(attack, :authorization, auth), nil, dialog})
+
+      assert_receive {:replied, 403, "Forbidden", _, _}, 1_000
+      assert logged_in?(alice_aor)
+      assert Agents.member(bob_aor).logged_in == false
+      assert [_binding] = Registrar.bindings(@domain, @alice)
+      assert Registrar.bindings(@domain, @bob) == []
+    end
+  end
+
+  for policy <- ["warn", "off"] do
+    test "#{policy} cannot reuse Alice's Queue proof with Bob's digest", %{scenario: module} do
+      policy = unquote(policy)
+
+      AuthDb.configure(%{
+        "database" => "d",
+        "username" => "u",
+        "identity_check" => policy
+      })
+
+      {:ok, dialog} = MockDialog.start_link(self())
+      pid = spawn_agent(module, dialog, @alice)
+      alice_aor = "#{@alice}@#{@domain}"
+
+      register_with_auth(pid, dialog, @alice)
+      assert until!(fn -> logged_in?(alice_aor) end)
+      assert [original] = Registrar.bindings(@domain, @alice)
+
+      attacks = [
+        register(@alice),
+        register(@alice,
+          contact: %SIP.Uri{userpart: @bob, domain: "10.0.0.66", port: 5060}
+        ),
+        register(@alice, expires: 0),
+        register(@alice, expires: 0, contact: :*)
+      ]
+
+      Enum.each(attacks, fn attack ->
+        send(pid, {:REGISTER, attack, nil, dialog})
+        assert_receive {:replied, 401, _, fields, _}, 1_000
+        auth = digest_auth(@bob, fields[:wwwauthenticate]["nonce"])
+        send(pid, {:REGISTER, Map.put(attack, :authorization, auth), nil, dialog})
+
+        assert_receive {:replied, 403, "Forbidden", _, _}, 1_000
+        assert logged_in?(alice_aor)
+        assert [current] = Registrar.bindings(@domain, @alice)
+        assert current.contact == original.contact
+        assert current.expires_at == original.expires_at
+      end)
+
+      # The refused requests did not replace Alice's proof: termination still
+      # logs out Alice, rather than Bob or nobody.
+      send(pid, {:dialog_terminated, dialog, :transport_down})
+      assert until!(fn -> Agents.member(alice_aor) != nil and not logged_in?(alice_aor) end)
+    end
+  end
+
+  test "an unauthenticated dialog cannot log out another AOR", %{scenario: module} do
+    {:ok, dialog} = MockDialog.start_link(self())
+    pid = spawn_agent(module, dialog, @alice)
+    aor = "#{@alice}@#{@domain}"
+
+    register_with_auth(pid, dialog, @alice)
+    assert until!(fn -> logged_in?(aor) end)
+
+    # A different dialog claims Alice's AOR but never authenticates. Terminating
+    # it must not run agent_logout for the AOR written in its untrusted To header.
+    {:ok, attacker_dialog} = MockDialog.start_link(self())
+    attacker = spawn_agent(module, attacker_dialog, @bob)
+    send(attacker, {:REGISTER, register(@alice), nil, attacker_dialog})
+    assert_receive {:replied, 401, _, _, _}, 1_000
+    send(attacker, {:dialog_terminated, attacker_dialog, :transport_down})
+
+    Process.sleep(200)
+    assert logged_in?(aor)
+    assert [_binding] = Registrar.bindings(@domain, @alice)
   end
 
   test "a member without the flag is not logged in by its REGISTER", %{scenario: module} do

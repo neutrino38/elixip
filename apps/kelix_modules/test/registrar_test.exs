@@ -205,6 +205,119 @@ defmodule Kelix.Mod.RegistrarTest do
     end
   end
 
+  describe "save_authorized/3" do
+    defp ctx, do: %SIP.Context{domain: @domain}
+    defp aor(user, domain \\ @domain), do: %SIP.Uri{userpart: user, domain: domain}
+
+    test "a matching full AOR saves the binding" do
+      assert {:registered, granted} =
+               Registrar.save_authorized(
+                 ctx(),
+                 register("alice", "10.0.0.9"),
+                 aor("alice")
+               )
+
+      assert granted.aor == "alice"
+      assert [%Contact{}] = Registrar.bindings(@domain, "alice")
+    end
+
+    test "another user's AOR is refused without changing existing bindings" do
+      assert {:registered, _} = Registrar.save(register("bob", "10.0.0.9"), @domain)
+
+      attack = %{
+        register("bob", "10.0.0.9")
+        | contact: contact_uri("alice", "10.0.0.25", nil)
+      }
+
+      assert {:error, {403, "Forbidden"}} =
+               Registrar.save_authorized(ctx(), attack, aor("alice"))
+
+      assert [%Contact{contact: %SIP.Uri{userpart: "bob"}}] =
+               Registrar.bindings(@domain, "bob")
+
+      assert Registrar.bindings(@domain, "alice") == []
+    end
+
+    test "the domain is checked even when the username matches" do
+      req = %{register("alice", "10.0.0.9") | to: aor("alice", "evil.example")}
+
+      assert {:error, {403, "Forbidden"}} =
+               Registrar.save_authorized(ctx(), req, aor("alice"))
+
+      assert Registrar.bindings(@domain, "alice") == []
+    end
+
+    test "a wildcard cannot remove another AOR's bindings" do
+      assert {:registered, _} = Registrar.save(register("bob", "10.0.0.9"), @domain)
+      attack = %{register("bob", "unused") | contact: :*, expires: 0}
+
+      assert {:error, {403, "Forbidden"}} =
+               Registrar.save_authorized(ctx(), attack, aor("alice"))
+
+      assert [_binding] = Registrar.bindings(@domain, "bob")
+    end
+
+    test "an absent or invalid authorized AOR fails closed" do
+      req = register("alice", "10.0.0.9")
+
+      assert {:error, {403, "Forbidden"}} =
+               Registrar.save_authorized(ctx(), req, nil)
+
+      assert {:error, {403, "Forbidden"}} =
+               Registrar.save_authorized(ctx(), req, :any)
+
+      assert Registrar.bindings(@domain, "alice") == []
+    end
+
+    test "request and authorization must both belong to the context domain" do
+      req = %{register("alice", "10.0.0.9") | to: aor("alice", "evil.example")}
+
+      assert {:error, {403, "Forbidden"}} =
+               Registrar.save_authorized(ctx(), req, aor("alice", "evil.example"))
+
+      assert Registrar.bindings(@domain, "alice") == []
+      assert Registrar.bindings("evil.example", "alice") == []
+    end
+
+    test "the GenServer boundary also rejects the legacy sentinel" do
+      req = register("alice", "10.0.0.9")
+
+      assert {:error, {403, "Forbidden"}} =
+               GenServer.call(Registrar, {:save_authorized, req, @domain, nil, :legacy_save})
+
+      assert Registrar.bindings(@domain, "alice") == []
+    end
+
+    test "remaining_ms/2 reads the explicitly authorized AOR" do
+      dialog = self()
+      assert {:registered, _} = Registrar.save(register("alice", "10.0.0.9"), @domain, dialog)
+      assert {:registered, _} = Registrar.save(register("bob", "10.0.0.42"), @domain)
+      sip_ctx = %SIP.Context{domain: @domain, dialogpid: dialog}
+
+      assert Registrar.remaining_ms(sip_ctx, aor("alice")) > 0
+      assert Registrar.remaining_ms(sip_ctx, aor("bob")) == 0
+      assert Registrar.remaining_ms(sip_ctx, aor("alice", "evil.example")) == 0
+      assert Registrar.remaining_ms(sip_ctx, aor("", @domain)) == 0
+      assert Registrar.remaining_ms(sip_ctx, aor("alice", "")) == 0
+      assert Registrar.remaining_ms(%{sip_ctx | domain: ""}, aor("alice")) == 0
+      assert Registrar.remaining_ms(sip_ctx, nil) == 0
+    end
+
+    test "case and domain aliases fold before the comparison" do
+      Kelix.Test.Fixtures.serve_domains("""
+      [[domain]]
+      name = "#{@domain}"
+      aliases = ["alias.example"]
+      """)
+
+      req = %{register("Alice", "10.0.0.9") | to: aor("Alice", "ALIAS.EXAMPLE")}
+
+      assert {:registered, _} = Registrar.save_authorized(ctx(), req, aor("alice"))
+      assert [_binding] = Registrar.bindings(@domain, "alice")
+      assert Registrar.remaining_ms(ctx(), aor("alice", "ALIAS.EXAMPLE")) > 0
+    end
+  end
+
   # The rebinding REGISTER captured off a real handset on 2026-07-28: one request
   # carrying the old contact with `;expires=0` and the new one (bearing the RFC 5626
   # `+sip.instance` / `reg-id`) whose lifetime is in the `Expires` header. The store

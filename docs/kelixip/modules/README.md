@@ -99,8 +99,8 @@ Import the facade and call it. The facade decides; the **script** composes the
 SIP response (§11.1):
 
 ```elixir
-import Kelix.Mod.Registrar, only: [save: 4, lookup: 1]
-import Kelix.Mod.AuthDb, only: [do_registration_auth: 3]
+import Kelix.Mod.Registrar, only: [save_authorized: 3, lookup: 1]
+import Kelix.Mod.AuthDb, only: [authenticate: 3]
 ```
 
 A script should also **declare** its module dependencies in its `config` block:
