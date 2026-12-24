@@ -27,6 +27,15 @@ a call): `validate_config/1` refuses the block when any of the three modules is
 not loaded. The ACD domain is a domain of its own, next to the domain of the
 users (`acd.example.com` next to `example.com`).
 
+The queue states its own presence on the module's authority
+(`Kelix.Mod.Presence.report/4`, source `:queue`), driven by its agents:
+`open` while one member can take a call, `open` + RPID `busy` while none can
+but at least one is still logged in (pause, wrap-up, ringing included),
+`closed` when no member is logged in at all — reported only when the state
+changes, and withdrawn when the queue is deleted. A watcher of
+`sip:<slug>@<acd-domain>` gets that document (design §5 of
+`docs/design/DESIGN-ACD.md`).
+
 Scripts that drive a queue declare it, so they are refused at load time when
 the module is missing instead of failing on the first call:
 

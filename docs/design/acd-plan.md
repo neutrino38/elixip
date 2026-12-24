@@ -155,7 +155,10 @@ frees its place and its reservation; an agent in two queues is offered one call.
   `presence` package.
 - ONE login function of the ACD module, `Kelix.Mod.Queue.agent_login/3` and
   `agent_logout/3` (opts: `queue:`), called by BOTH login scenarios.
-- The queue states its presence with `Kelix.Mod.Presence.report/5`.
+- The queue states its presence with `Kelix.Mod.Presence.report/5`, driven by
+  its agents: `open` while one member can take a call, `open` + RPID `busy`
+  while none can but one is still logged in, `closed` when none is — only on
+  change, withdrawn on delete (`queue_presence_test.exs`).
 - `subscribe-agent.exs`: authenticates the subscriber on the realm of its
   own domain (`AuthDb.SBB.authenticate(realm: :from_domain, code: 401)`), refuses a subscriber who is not a member, logs
   the proven AOR in with `agent_login(ctx, aor, queue: slug)`, and logs it out

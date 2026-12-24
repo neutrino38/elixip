@@ -362,8 +362,21 @@ answers `:ok` and does nothing — and the SUBSCRIBE vector only to the members
 without the flag. The lifetime of the login is then the lifetime of the
 registration.
 
-The queue states its own presence with `Kelix.Mod.Presence.report/5`, so the
-agent's NOTIFY carries a document: `open` while the queue exists.
+The queue states its own presence with `Kelix.Mod.Presence.report/5`, driven by
+its agents rather than by its existence, so a watcher of `sip:<slug>@<domain>`
+(an agent's login SUBSCRIBE, a BLF key) reads the queue's availability:
+
+| The queue's agents | The state reported |
+|---|---|
+| one can take a call (the server's availability fold) | `open` |
+| none can, but at least one is still logged in (pause, wrap-up, ringing included) | `open` + RPID `busy` |
+| none is logged in at all | `closed` |
+| the queue is deleted | withdrawn (`nil`) — noresource |
+
+Only a change of the mapped state is reported (`mcu_presence`'s pattern), and a
+presence restart wiped every report, so the service says every queue again. The
+availability reading is the server's own fold (`Server.available?/3`), so the
+presence cannot drift from the distribution.
 
 ## 6. Control and observation
 

@@ -418,18 +418,25 @@ defmodule Kelix.Mod.Queue.Server do
     now = now_ms()
 
     for member <- def.members,
-        not member.autopaused,
         row = Agents.member(member.aor),
         row != nil,
-        is_nil(row.invalid),
-        row.logged_in,
-        row.present,
-        not row.paused,
-        row.dialogs == %{},
-        row.reservation == nil,
-        not on_phone?(row),
-        not wrapup_active?(row, now),
+        available?(member, row, now),
         do: %{aor: member.aor, last_call_ended_at: Map.get(state.last_call_ended, member.aor)}
+  end
+
+  @doc """
+  Whether a member can take a call now — the availability fold of
+  `available_agents/1`, public so the queue service states the queue's own
+  presence from the same reading (a queue is `open` while one member answers
+  this): logged in, present, not paused, no live dialog, not reserved, not on
+  the phone (an external member's occupancy is its panel activity), out of
+  wrap-up, not autopaused, and not an `invalid` external member.
+  """
+  @spec available?(Member.t(), map(), integer()) :: boolean()
+  def available?(%Member{} = member, row, now) when is_map(row) and is_integer(now) do
+    not member.autopaused and is_nil(row.invalid) and row.logged_in and row.present and
+      not row.paused and row.dialogs == %{} and row.reservation == nil and
+      not on_phone?(row) and not wrapup_active?(row, now)
   end
 
   # An external member's occupancy is not in its dialogs — always empty for

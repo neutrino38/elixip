@@ -13,8 +13,10 @@ defmodule Kelix.Mod.Queue do
   both login scenarios — `register-agent.exs` on the REGISTER vector,
   `subscribe-agent.exs` on the SUBSCRIBE vector (with `queue:`) — the mode each
   member declares with its `autologin` flag deciding which vector applies —
-  and the queues' own presence, reported with `Kelix.Mod.Presence.report/4`, so
-  the agent's NOTIFY on its login SUBSCRIBE carries a document.
+  and the queues' own presence, reported with `Kelix.Mod.Presence.report/4` from
+  their agents' availability — `open` while one member can take a call, `open`
+  + RPID `busy` while none can but one is still logged in, `closed` when none
+  is — so the agent's NOTIFY on its login SUBSCRIBE carries a document.
 
   ## Configuration
 
@@ -699,6 +701,9 @@ defmodule Kelix.Mod.Queue do
       servers: %{},
       # monitor of the presence module, for the queues' own reports (lot A5)
       presence_mon: nil,
+      # {domain, slug} => the last presence state reported for the queue
+      # (:available | :busy | :absent) — only a change is reported
+      presence_states: %{},
       # the members' presence domains this service is subscribed to (lot A9:
       # an `open` publication with no pausing activity lifts the autopause flag)
       presence_domains: MapSet.new(),
@@ -910,7 +915,7 @@ defmodule Kelix.Mod.Queue do
       # presence restarted: every report AND every panel subscription went with
       # it — say the queues again, and subscribe the members' domains again
       state.presence_mon == ref ->
-        st = %{state | presence_mon: nil, presence_domains: MapSet.new()}
+        st = %{state | presence_mon: nil, presence_domains: MapSet.new(), presence_states: %{}}
         {:noreply, st |> ensure_presence_subscriptions() |> report_presence()}
 
       # sip_servers restarted: every subscription went with it — subscribe
@@ -945,7 +950,9 @@ defmodule Kelix.Mod.Queue do
     |> Enum.filter(fn {_key, queue} -> Enum.any?(queue.members, &(&1.aor == aor)) end)
     |> Enum.each(fn {key, _queue} -> push_upsert(state, key) end)
 
-    {:noreply, state}
+    # the agent's change may move his queues' presence state (login, pause,
+    # dialog, wrap-up): re-evaluate — only a changed state is reported
+    {:noreply, report_presence(state)}
   end
 
   # a queue server's call-lifecycle event (lot Q2 of acd-queuemetric.md):
@@ -1106,12 +1113,35 @@ defmodule Kelix.Mod.Queue do
 
   defp ensure_presence_mon(state), do: state
 
-  # The queues state their presence on the queue module's authority: open
-  # while the queue exists, so the agent's NOTIFY on its login SUBSCRIBE
-  # carries a document, and ends noresource when the queue is deleted.
+  # The queues state their presence on the queue module's authority (lot A5),
+  # driven by their agents rather than by the queue's existence: `open` while
+  # one member can take a call, `open` + RPID `busy` while none can but at
+  # least one is still logged in (pause, wrap-up, ringing included), `closed`
+  # when no member is logged in at all. Only a change of the mapped state is
+  # reported — mcu_presence's pattern — and a presence restart wiped every
+  # report, so its DOWN handler clears `presence_states` and says every queue
+  # again. A deleted queue withdraws its report (nil), in sync.
   defp report_presence(state) do
     state = ensure_presence_mon(state)
-    results = Enum.map(Map.keys(state.queues), &report_queue(&1, :open))
+    now = System.monotonic_time(:millisecond)
+
+    {results, state} =
+      Enum.map_reduce(state.queues, state, fn {key, queue}, acc ->
+        desired = queue_presence(queue, now)
+
+        if Map.get(acc.presence_states, key) == desired do
+          {:ok, acc}
+        else
+          case report_queue(key, presence_doc(key, desired)) do
+            :ok ->
+              {:ok, %{acc | presence_states: Map.put(acc.presence_states, key, desired)}}
+
+            error ->
+              # not reported: the state stays unrecorded, so the retry says it
+              {error, acc}
+          end
+        end
+      end)
 
     if Enum.all?(results, &(&1 == :ok)) do
       state
@@ -1121,10 +1151,33 @@ defmodule Kelix.Mod.Queue do
     end
   end
 
-  defp report_queue({domain, slug}, :open) do
-    doc = SIP.Presence.Doc.new("sip:#{slug}@#{domain}", :open)
-    report_queue({domain, slug}, doc)
+  # The presence state of one queue, read off the agents table: `available`
+  # while one member can take a call (the server's own fold, Server.available?/3),
+  # `busy` while none can but at least one is still logged in, `absent` when no
+  # member is logged in at all. An `invalid` external member counts for neither.
+  defp queue_presence(%Definition{} = queue, now) do
+    rows =
+      for member <- queue.members,
+          row = Agents.member(member.aor),
+          row != nil,
+          is_nil(row.invalid),
+          do: {member, row}
+
+    cond do
+      Enum.any?(rows, fn {member, row} -> Server.available?(member, row, now) end) -> :available
+      Enum.any?(rows, fn {_member, row} -> row.logged_in end) -> :busy
+      true -> :absent
+    end
   end
+
+  defp presence_doc({domain, slug}, :available),
+    do: SIP.Presence.Doc.new("sip:#{slug}@#{domain}", :open)
+
+  defp presence_doc({domain, slug}, :busy),
+    do: SIP.Presence.Doc.new("sip:#{slug}@#{domain}", :open, activity: :busy)
+
+  defp presence_doc({domain, slug}, :absent),
+    do: SIP.Presence.Doc.new("sip:#{slug}@#{domain}", :closed)
 
   defp report_queue({domain, slug}, doc) do
     case Presence.report(domain, slug, :queue, doc) do
@@ -1364,9 +1417,10 @@ defmodule Kelix.Mod.Queue do
     new = Enum.reduce(changed, new, fn key, acc -> start_or_update_server(acc, key) end)
 
     # The queues state their presence (lot A5): the deleted ones withdraw
-    # theirs, the living ones say open — again, so a presence that came up
-    # after this module hears them too.
+    # theirs, the living ones say their agents' state — again, so a presence
+    # that came up after this module hears them too.
     Enum.each(gone, &report_queue(&1, nil))
+    new = %{new | presence_states: Map.drop(new.presence_states, gone)}
     new = ensure_presence_subscriptions(new)
     new = ensure_sip_servers_subscriptions(new)
     new = sync_external(old, new)

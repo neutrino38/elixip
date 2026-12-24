@@ -13,8 +13,10 @@ defmodule Kelix.Mod.Queue.LoginTest do
       declared autologin — for anyone else it is a no-op, since that script
       runs for every user of the domain.
 
-  Plus the queues' own presence: `open` while the queue exists, so the agent's
-  NOTIFY on its login SUBSCRIBE carries a document, withdrawn on delete.
+  Plus the queues' own presence, driven by their agents: `open` while one
+  member can take a call, `open` + RPID `busy` while none can but one is
+  still logged in, `closed` when none is — withdrawn on delete
+  (`queue_presence_test.exs` covers the full state machine).
 
   The queue object is declared through the control surface, as in
   `queue_agents_e2e_test.exs`, so the service's sync into the agents table runs
@@ -135,27 +137,44 @@ defmodule Kelix.Mod.Queue.LoginTest do
   end
 
   describe "the queue's own presence" do
-    test "open while the queue exists, withdrawn when the queue is deleted" do
-      # the composite reading a watcher of the queue's presentity gets
+    test "closed while no member is logged in, busy once one is, withdrawn on delete", %{ctx: ctx} do
+      # the setup's members are not logged in: the queue is absent
       assert until!(fn ->
                case Presence.presentity(@acd_domain, "support") do
-                 %{status: "open"} -> true
-                 _no_row -> false
+                 %{status: "closed"} -> true
+                 _other -> false
                end
              end)
 
+      # bob logs in (SUBSCRIBE vector) — connected but not present here, so
+      # not available: the queue is busy
+      assert :ok = Queue.agent_login(ctx, uri("bob"), queue: "support")
+
+      assert until!(fn ->
+               case Presence.presentity(@acd_domain, "support") do
+                 %{status: "open", activity: "busy"} -> true
+                 _other -> false
+               end
+             end)
+
+      assert :ok = Queue.agent_logout(ctx, uri("bob"), queue: "support")
+
+      assert until!(fn ->
+               case Presence.presentity(@acd_domain, "support") do
+                 %{status: "closed"} -> true
+                 _other -> false
+               end
+             end)
+
+      # deleted: the report is withdrawn, and the presentity with it — it
+      # existed only through the queue's report
       assert {:ok, _} =
                Queue.handle_control("delete", %{
                  "domain" => @acd_domain,
                  "slug" => "support"
                })
 
-      assert until!(fn ->
-               case Presence.presentity(@acd_domain, "support") do
-                 %{status: "open"} -> false
-                 _withdrawn -> true
-               end
-             end)
+      assert until!(fn -> not Presence.exists?(@acd_domain, "support") end)
     end
   end
 end
