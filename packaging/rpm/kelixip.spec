@@ -492,6 +492,21 @@ fi
 %{kelixdir}/modules/Elixir.Kelix.Mod.Queuemetrics.*.beam
 
 %changelog
+* Thu Dec 24 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.3-1
+- queuemetrics: new optional kelixip-mod-queuemetrics package exporting the
+  ACD to QueueMetrics (Loway) — queue_log lines pushed in order over HTTP to
+  jsonQLoaderApi.do, bounded outbox with spill_file, at-least-once delivery,
+  alarms. Requires kelixip-mod-queue at the same version.
+- queue: Queue.SBB.queue/1 accepts media: and profile: options;
+  :webrtc_if_supported walks down on a 488 through AVPF to plain SIP/AVP.
+  queue-with-auth.exs now requires a reachable media server (503 without).
+- queue (breaking): the three caller-departure returns are unified into
+  {:queue, :caller_left, %{cause: ...}}; custom scripts must migrate.
+- queue: a 603 Decline tries the next agent; a ring-out clears the AOR
+  occupancy stamp; subscribe_queues/2 live rows include active calls;
+  presence follows the agents.
+- auth_db: the documentation lists the required PostgreSQL privileges,
+  including USAGE on subscriber_id_seq for user create.
 * Sat Dec 19 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.2-3
 - queue: the served-call estimate (announcements) and the longest_idle
   ranking are fed at the END of the call, with the talk time. Companion to

@@ -1,3 +1,25 @@
+kelixip (1.10.3-1) stable; urgency=medium
+
+  * queuemetrics: new optional package kelixip-mod-queuemetrics exporting
+    the ACD to QueueMetrics (Loway) — queue_log lines pushed in order over
+    HTTP to jsonQLoaderApi.do, bounded outbox with spill_file, at-least-once
+    delivery, alarms; saturation drops with an alarm and a counter, never
+    silently. Requires kelixip-mod-queue at the same version.
+  * queue: Queue.SBB.queue/1 accepts media: and profile: options;
+    :webrtc_if_supported walks down on a 488 through AVPF to plain SIP/AVP.
+    queue-with-auth.exs now requires a reachable media server (503 without).
+  * queue (breaking): the three caller-departure returns are unified into
+    {:queue, :caller_left, %{cause: :cancelled | :hung_up | :gone, ...}};
+    custom scripts matching the old tuples must migrate.
+  * queue: a 603 Decline from an agent tries the next agent; a ring-out
+    clears the attempt's AOR occupancy stamp; subscribe_queues/2 live rows
+    include active calls (caller, agent, wait, talk); queue presence
+    follows its agents.
+  * auth_db: the documentation lists the PostgreSQL privileges required by
+    the module, including USAGE on subscriber_id_seq for user create.
+
+ -- Emmanuel BUU <emmanuel.buu@ives.fr>  Thu, 24 Dec 2026 16:05:00 +0100
+
 kelixip (1.10.2-3) stable; urgency=medium
 
   * queue: the served-call estimate (announcements) and the longest_idle

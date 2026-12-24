@@ -9,8 +9,8 @@
 #   rpmbuild -bb --define "_topdir <dir>" packaging/rpm/elixipp.spec
 
 Name:           elixipp
-Version:        1.10.2
-Release:        2%{?dist}
+Version:        1.10.3
+Release:        1%{?dist}
 Summary:        SIP scenario test tool driven by the Finite State Language
 License:        BUSL-1.1
 URL:            https://github.com/neutrino38/elixip
@@ -46,6 +46,12 @@ install -D -m 0755 bin/elixipp %{buildroot}%{_bindir}/elixipp
 %{_bindir}/elixipp
 
 %changelog
+* Thu Dec 24 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.3-1
+- Released together with kelixip 1.10.3-1. The shared elixip2 stack clamps
+  a provider target's offer ladder from its own webrtc: attempt option,
+  including the first target. Scenario-code change: none.
+- User-Agent is now Elixipp-1.10.3.
+
 * Sat Dec 19 2026 Emmanuel BUU <emmanuel.buu@ives.fr> - 1.10.2-2
 - Rebuilt with kelixip 1.10.2-2: the shared elixip2 stack reports
   {:answered, uri} to a TargetProvider when a target takes the call (the

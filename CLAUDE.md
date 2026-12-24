@@ -61,8 +61,8 @@ packaging/build-in-container.sh --target ubuntu   # deb likewise
 One version number, written in several places, and no place derives another. Change
 them in the same commit:
 
-- **the manifests** — `apps/*/mix.exs`, all four. `apps/kelixip/mix.exs` says it
-  **twice**: the project, and the `releases:` block;
+- **the manifests** — the root `mix.exs` and `apps/*/mix.exs`, all four.
+  `apps/kelixip/mix.exs` says it **twice**: the project, and the `releases:` block;
 - **the User-Agent**, which tracks the version — `config/config.exs`'s `:useragent`
   (`Elixipp-<version>`) and `Kelix.Config`'s `user_agent` default
   (`Kelixip/<version>`), the latter asserted in `apps/kelixip/test/config_test.exs`
@@ -413,7 +413,7 @@ stop_player / stop_recorder / stop_echo
 
 Runtime config lives in `config/config.exs`:
 - Logger writes warnings to console and info+ to `elixip.log`
-- `:useragent` — the User-Agent header value (`"Elixipp-1.9.1"`)
+- `:useragent` — the User-Agent header value (`"Elixipp-1.10.3"`)
 - `:optionkeepaliveperiod` — OPTIONS keep-alive interval in seconds (15)
 - `:session_timer` — RFC 4028 session timers, per dialog
   (`SIP.DialogImpl.SessionTimer`, design in
