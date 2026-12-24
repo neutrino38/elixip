@@ -5,14 +5,14 @@ defmodule Kelix.Mod.Queue.WithAuthScriptTest do
   kelixip node under test, on the model of `queue_acd_script_test.exs` — a real
   INVITE from Alice routed by the kelixip router to `queue-with-auth.exs` on the
   ACD domain, the caller challenged on the digest, the hunt driven by the
-  queue, Bob's handset a mockup peer.
+  queue, Bob's handset a mockup peer, and the media plane the mockup adapter.
 
   The proves of the lot:
 
     * an INVITE without credentials gets a 407 whose realm is the one the
       script's `@realm` chose (nil: the served domain), and no call is placed;
-    * with credentials, the call is placed in the queue (the R-URI's user part)
-      and bridged when the agent answers;
+    * with credentials, the call is placed in the queue (the R-URI's user part),
+      walks the WebRTC offer ladder and is bridged when the agent answers;
     * an unknown queue is a 404 — after the authentication.
   """
   use ExUnit.Case, async: false
@@ -47,6 +47,25 @@ defmodule Kelix.Mod.Queue.WithAuthScriptTest do
   """
 
   setup do
+    # The script now relays media: use the mockup adapter and keep the pool
+    # selector from replacing it with an empty pool, as in queue_webrtc_relay_test.
+    prev_ms = Application.get_env(:elixip2, :mediaserver)
+    prev_sel = Application.get_env(:elixip2, :mediaserver_selector)
+
+    Application.put_env(:elixip2, :mediaserver, %{module: :mockup, url: "http://127.0.0.1:8080"})
+    Application.delete_env(:elixip2, :mediaserver_selector)
+
+    on_exit(fn ->
+      if prev_ms,
+        do: Application.put_env(:elixip2, :mediaserver, prev_ms),
+        else: Application.delete_env(:elixip2, :mediaserver)
+
+      if prev_sel, do: Application.put_env(:elixip2, :mediaserver_selector, prev_sel)
+    end)
+
+    :ok = Supervisor.terminate_child(Kelix.Supervisor, Kelix.MediaPool)
+    on_exit(fn -> Supervisor.restart_child(Kelix.Supervisor, Kelix.MediaPool) end)
+
     Kelix.Test.Fixtures.serve_domains("""
     [[domain]]
     name = "#{@domain}"
@@ -219,6 +238,34 @@ defmodule Kelix.Mod.Queue.WithAuthScriptTest do
     }
   end
 
+  defp ack(ok) do
+    branch = SIP.Msg.Ops.generate_branch_value()
+    [cseq, _] = ok.cseq
+
+    %{
+      "Max-Forwards" => "70",
+      method: :ACK,
+      ruri: ok.contact || ok.to,
+      from: ok.from,
+      to: ok.to,
+      callid: ok.callid,
+      cseq: [cseq, :ACK],
+      transid: branch,
+      via: ["SIP/2.0/UDP 10.0.0.1:5060;branch=#{branch}"],
+      contentlength: 0
+    }
+  end
+
+  # The media transport of the offer an INVITE carries: the m= line's proto.
+  defp offered_protocol(invite) do
+    invite
+    |> SIP.Session.extract_sdp()
+    |> String.split(["\r\n", "\n"])
+    |> Enum.find(&String.starts_with?(&1, "m="))
+    |> String.split(" ")
+    |> Enum.at(2)
+  end
+
   # ── the proves of the lot ────────────────────────────────────────────────────
 
   test "a caller is challenged on the served domain, then queued and bridged" do
@@ -241,9 +288,39 @@ defmodule Kelix.Mod.Queue.WithAuthScriptTest do
     assert_receive {:sip_mockup, {:response_sent, 180, _}}, 5_000
     assert_receive {:sip_mockup, {:request_sent, :INVITE, fwd}}, 5_000
     assert fwd.ruri.userpart == "bob-wa"
+    assert offered_protocol(fwd) == "UDP/TLS/RTP/SAVPF"
+
+    # Both legs terminate on the media server: neither SDP is Alice's offer
+    # relayed unchanged with her address.
+    fwd_sdp = SIP.Session.extract_sdp(fwd)
+    assert is_binary(fwd_sdp)
+    refute fwd_sdp =~ "192.168.1.50"
+
+    # The profile presumes WebRTC on the agent, then walks down on 488 without
+    # exposing those refusals to the caller.
+    Manual.simulate(bob_tp, 488, 0)
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, avpf}}, 5_000
+    assert offered_protocol(avpf) == "RTP/AVPF"
+
+    Manual.simulate(bob_tp, 488, 0)
+    assert_receive {:sip_mockup, {:request_sent, :INVITE, avp}}, 5_000
+    assert offered_protocol(avp) == "RTP/AVP"
+    refute_receive {:sip_mockup, {:response_sent, 488, _}}, 300
 
     Manual.simulate(bob_tp, 200, 0)
-    assert_receive {:sip_mockup, {:response_sent, 200, _}}, 5_000
+    assert_receive {:sip_mockup, {:response_sent, 200, ok}}, 5_000
+    ok_sdp = SIP.Session.extract_sdp(ok)
+    assert is_binary(ok_sdp)
+    refute ok_sdp =~ "192.168.1.50"
+
+    # Complete the ACK and hang up the agent: this exercises the media-aware
+    # connected bridge and its resource cleanup, not only the queue hunt.
+    Mockup.inject(alice_tp, ack(ok))
+    assert_receive {:sip_mockup, {:request_sent, :ACK, _}}, 5_000
+
+    Manual.hangup(bob_tp)
+    assert_receive {:sip_mockup, {:request_sent, :BYE, bye}}, 5_000
+    assert bye.callid == "wa-call-1"
   end
 
   test "an unknown queue is a 404, after the authentication" do

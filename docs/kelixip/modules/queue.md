@@ -102,10 +102,19 @@ end
 The whole hunt as one verb (lot A11): the block forwards to the queue, walks
 the hunt the queue drives, answers the caller itself on the outcomes that end the
 call (404/480/503/500), and returns `{:queue, :connected | :exhausted |
-:unknown_queue | :empty | :unavailable | :cancelled | :caller_hung_up |
-:caller_gone | :failed, …}`. The reference scripts are `acd.exs` (ringback),
-`acd-media.exs` (183 + prompt + `182` announcements) and
-`queue-with-auth.exs` (digest first, `@realm` choosing the challenged domain).
+:unknown_queue | :empty | :unavailable | :caller_left | :failed, …}`.
+`:caller_left` covers the three ways the caller can leave while waiting, without
+losing their distinction:
+
+- `%{cause: :cancelled, code: code}` — the caller sent CANCEL; `code` is the
+  final response the attempt ended on (`nil` when there is no final response);
+- `%{cause: :hung_up}` — the caller sent BYE while waiting;
+- `%{cause: :gone, reason: reason}` — the caller's dialog ended without CANCEL
+  or BYE, and `reason` explains why.
+
+The reference scripts are `acd.exs` (ringback), `acd-media.exs` (183 + prompt +
+`182` announcements) and `queue-with-auth.exs` (digest first, media relay with
+the `:webrtc_if_supported` offer ladder, `@realm` choosing the challenged domain).
 
 Two options take the block past the signalling relay:
 

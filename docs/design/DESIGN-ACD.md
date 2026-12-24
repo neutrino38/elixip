@@ -468,12 +468,15 @@ what is missing.
 `Kelix.Mod.Queue.SBB.Queue` (lot A11) is the states of `acd.exs` from the
 forward to the agent's ACK — the queue lookup and forward, the hunt, the
 cancelling, the ACK — and its return contract (`{:queue, :connected | :exhausted
-| :unknown_queue | :empty | :unavailable | :cancelled | :caller_hung_up |
-:caller_gone | :failed, …}`) is what those states end on; the outcomes that end
-the call are answered by the block itself (404/480/503/500). `acd.exs` is
-rewritten on it; `queue-with-auth.exs` adds `AuthDb.SBB.authenticate(realm:
-@realm)` in front, `@realm` choosing the challenged domain (nil: the served
-domain, `:from_domain`: the caller's own, or an explicit domain).
+| :unknown_queue | :empty | :unavailable | :caller_left | :failed, …}`) is what
+those states end on; the outcomes that end the call are answered by the block
+itself (404/480/503/500). `:caller_left` keeps the three caller-departure causes
+in its data: `%{cause: :cancelled, code: code}` after CANCEL, `%{cause: :hung_up}`
+after BYE, or `%{cause: :gone, reason: reason}` when the dialog ends without
+either. `acd.exs` is rewritten on it; `queue-with-auth.exs` adds
+`AuthDb.SBB.authenticate(realm: @realm)` in front and enables the media relay
+with `:webrtc_if_supported`, `@realm` choosing the challenged domain (nil: the
+served domain, `:from_domain`: the caller's own, or an explicit domain).
 
 **Media relay.** Two options extend the block past the signalling relay:
 

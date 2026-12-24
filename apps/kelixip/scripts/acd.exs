@@ -82,14 +82,17 @@ defmodule Kelix.ACD do
       {:queue, :unavailable, %{reason: reason}} ->
         scenario_failure("queue module unavailable: #{inspect(reason)}")
 
-      {:queue, :cancelled, %{code: code}} ->
-        scenario_aborted("caller cancelled while waiting (#{inspect(code)})")
+      {:queue, :caller_left, data} ->
+        case data do
+          %{cause: :cancelled, code: code} ->
+            scenario_aborted("caller cancelled while waiting (#{inspect(code)})")
 
-      {:queue, :caller_hung_up, _} ->
-        scenario_success("caller hung up while waiting in the queue")
+          %{cause: :hung_up} ->
+            scenario_success("caller hung up while waiting in the queue")
 
-      {:queue, :caller_gone, %{reason: reason}} ->
-        scenario_aborted("caller gone: #{inspect(reason)}")
+          %{cause: :gone, reason: reason} ->
+            scenario_aborted("caller gone: #{inspect(reason)}")
+        end
 
       {:queue, :failed, %{reason: reason, cause: cause}} ->
         scenario_failure("queue failed: #{inspect(reason)} (#{inspect(cause)})")

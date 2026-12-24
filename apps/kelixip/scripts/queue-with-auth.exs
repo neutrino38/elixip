@@ -1,9 +1,11 @@
 # Reference ACD script, authenticated form (lot A11 of docs/design/acd-plan.md):
 # `acd.exs` on the `Queue.SBB.queue()` block, with the `authenticate_caller`
 # state of `direct-call-with-auth.exs` in front of it — the caller proves who
-# it is before the call is placed in the queue. The queue is still the
-# Request-URI's user part on the served (ACD) domain, and an unknown queue is
-# still a 404 (answered by the block), whether or not the caller authenticated.
+# it is before the call is placed in the queue. The queue block then relays the
+# media through a media server; the connected state bridges and releases it.
+# The queue is still the Request-URI's user part on the served (ACD) domain, and
+# an unknown queue is still a 404 (answered by the block), whether or not the
+# caller authenticated.
 #
 # Wiring (domains.toml): same as acd.exs, with script = "queue-with-auth.exs".
 # The script refuses to load without both modules:
@@ -32,6 +34,13 @@ defmodule Kelix.QueueWithAuth do
   # on; `:from_domain`: the caller's own (From) domain, as subscribe-agent.exs
   # does; or an explicit domain string.
   @realm nil
+
+  # Both legs terminate on the media server. The queue block connects the plane
+  # after authentication; once the call is up, this script owns and releases it.
+  @media {:mediaserver,
+          inbound: [webrtc: :if_offered, media: :audio],
+          outbound: [media: :audio],
+          transcode: [audio: :avoid, video: :avoid]}
 
   state initial_state do
     goto(wait_invite)
@@ -79,8 +88,10 @@ defmodule Kelix.QueueWithAuth do
   end
 
   # The queue hunt as one verb — same arms as acd.exs's `placing` state.
+  # WebRTC is presumed on each agent; a 488 walks the offer ladder down to
+  # plain SIP without exposing the refusals to the caller.
   state placing do
-    Queue.SBB.queue()
+    Queue.SBB.queue(media: @media, profile: :webrtc_if_supported)
 
     on_events do
       {:queue, :connected, _} ->
@@ -98,46 +109,58 @@ defmodule Kelix.QueueWithAuth do
       {:queue, :unavailable, %{reason: reason}} ->
         scenario_failure("queue module unavailable: #{inspect(reason)}")
 
-      {:queue, :cancelled, %{code: code}} ->
-        scenario_aborted("caller cancelled while waiting (#{inspect(code)})")
+      {:queue, :caller_left, data} ->
+        case data do
+          %{cause: :cancelled, code: code} ->
+            scenario_aborted("caller cancelled while waiting (#{inspect(code)})")
 
-      {:queue, :caller_hung_up, _} ->
-        scenario_success("caller hung up while waiting in the queue")
+          %{cause: :hung_up} ->
+            scenario_success("caller hung up while waiting in the queue")
 
-      {:queue, :caller_gone, %{reason: reason}} ->
-        scenario_aborted("caller gone: #{inspect(reason)}")
+          %{cause: :gone, reason: reason} ->
+            scenario_aborted("caller gone: #{inspect(reason)}")
+        end
 
       {:queue, :failed, %{reason: reason, cause: cause}} ->
         scenario_failure("queue failed: #{inspect(reason)} (#{inspect(cause)})")
     end
   end
 
-  # The call is up: `bridge/1` is the relay, as in direct-call.exs.
+  # The call is up: the queue block hands the media plane to this state.
   state connected do
-    bridge()
+    bridge(args: %{media: @media})
 
     on_events do
       {:bridge, :caller_hung_up, _} ->
+        media_cleanup_ressources()
         scenario_success("call relayed and ended: caller hung up")
 
       {:bridge, :callee_hung_up, _} ->
+        media_cleanup_ressources()
         scenario_success("call relayed and ended: agent hung up")
 
       {:bridge, :session_expired, %{leg: leg}} ->
+        media_cleanup_ressources()
         scenario_success("session timer expired on the #{leg}'s leg")
 
       {:bridge, :max_duration, _} ->
+        media_cleanup_ressources()
         scenario_success("maximum call duration reached")
 
       {:bridge, :media_lost, %{reason: reason}} ->
-        scenario_failure("media plane gone from a call that has none: #{reason}")
+        b2bua_send_BYE()
+        b2bua_reply(last_uas_req(), 200, "OK")
+        media_cleanup_ressources()
+        scenario_failure("media plane gone from a live call: #{reason}")
 
       {:bridge, :interrupted, %{message: message}} ->
+        media_cleanup_ressources()
         scenario_failure("bridge interrupted with nothing to do: #{inspect(message)}")
     end
   end
 
   on_shutdown do
-    scenario_aborted("B2BUA stopped gracefully")
+    media_cleanup_ressources()
+    scenario_aborted("ACD call stopped gracefully")
   end
 end

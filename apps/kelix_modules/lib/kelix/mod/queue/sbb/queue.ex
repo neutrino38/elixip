@@ -38,11 +38,14 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
     * `{:queue, :unavailable, %{reason: reason}}` — the queue module is down,
       or the media plane this call relays through could not be connected; the
       caller got a 503;
-    * `{:queue, :cancelled, %{code: code}}` — the caller cancelled while
-      waiting; the target being rung was told (when there was one);
-    * `{:queue, :caller_hung_up, %{}}` — the caller sent BYE while waiting;
-    * `{:queue, :caller_gone, %{reason: reason}}` — the caller's dialog ended
-      while waiting;
+    * `{:queue, :caller_left, data}` — the caller left while waiting; `data`
+      distinguishes the cause:
+      * `%{cause: :cancelled, code: code}` — the caller sent CANCEL; the target
+        being rung was told (when there was one), and `code` is the final the
+        attempt ended on;
+      * `%{cause: :hung_up}` — the caller sent BYE while waiting;
+      * `%{cause: :gone, reason: reason}` — the caller's dialog ended while
+        waiting, without CANCEL or BYE;
     * `{:queue, :failed, %{reason: reason, cause: cause}}` — the forward could
       not be placed; the caller got a 503 (no media plane), a 488 (the offer
       could not be terminated) or a 500.
@@ -64,9 +67,10 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
     unavailable:
       "the queue module did not answer, or the media plane this call relays through " <>
         "could not be connected; the caller got a 503 — %{reason}",
-    cancelled: "the caller cancelled while waiting — %{code}, the final the attempt ended on",
-    caller_hung_up: "the caller sent BYE while waiting — %{}",
-    caller_gone: "the caller's dialog ended while waiting — %{reason}",
+    caller_left:
+      "the caller left while waiting — %{cause: :cancelled, code: code} after a CANCEL " <>
+        "(code is the final the attempt ended on), %{cause: :hung_up} after a BYE, " <>
+        "or %{cause: :gone, reason: reason} when the dialog ended without either",
     failed:
       "the forward could not be placed — %{reason, cause}: `:forward_failed`, " <>
         "`:media_unavailable` (no media plane, the caller got a 503), `:media_setup` " <>
@@ -279,19 +283,19 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
           b2bua_forward(req)
           goto(cancelling, "caller cancelled")
         else
-          sbb_return({:queue, :cancelled, %{code: nil}})
+          sbb_return({:queue, :caller_left, %{cause: :cancelled, code: nil}})
         end
 
       {:BYE, req, _trans, _dlg} ->
         b2bua_cancel_forward()
         b2bua_reply(req, 200, "OK")
-        sbb_return({:queue, :caller_hung_up, %{}})
+        sbb_return({:queue, :caller_left, %{cause: :hung_up}})
 
       # The caller's leg is over without the caller having said so. Nobody is
       # left to hunt for, so stop the agent still being rung.
       {:dialog_terminated, _dlg, reason} ->
         b2bua_cancel_forward()
-        sbb_return({:queue, :caller_gone, %{reason: reason}})
+        sbb_return({:queue, :caller_left, %{cause: :gone, reason: reason}})
 
       # The media plane went away while the queue hunts. There is no call to
       # hang up yet — the caller gets a 500 and the hunt stops, as
@@ -316,30 +320,30 @@ defmodule Kelix.Mod.Queue.SBB.Queue do
   state cancelling do
     on_events do
       {:outbound, {487, _resp, _trans, _dlg}} ->
-        sbb_return({:queue, :cancelled, %{code: 487}})
+        sbb_return({:queue, :caller_left, %{cause: :cancelled, code: 487}})
 
       {:outbound, {200, _resp, _trans, _dlg}} ->
         b2bua_send_BYE()
-        sbb_return({:queue, :cancelled, %{code: 200}})
+        sbb_return({:queue, :caller_left, %{cause: :cancelled, code: 200}})
 
       {:outbound, {code, _resp, _trans, _dlg}} when code in 100..199 ->
         stay("provisional #{code} after cancel")
 
       {:outbound, {code, _resp, _trans, _dlg}} when code >= 300 ->
-        sbb_return({:queue, :cancelled, %{code: code}})
+        sbb_return({:queue, :caller_left, %{cause: :cancelled, code: code}})
 
       {:outbound, {:dialog_terminated, _dlg, _reason}} ->
-        sbb_return({:queue, :cancelled, %{code: nil}})
+        sbb_return({:queue, :caller_left, %{cause: :cancelled, code: nil}})
 
       {:dialog_terminated, _dlg, _reason} ->
-        sbb_return({:queue, :cancelled, %{code: nil}})
+        sbb_return({:queue, :caller_left, %{cause: :cancelled, code: nil}})
 
       # The media plane went away while cancelling: the cancellation stands,
       # there is nothing left to release but what cleanup/1 releases.
       {:ms_event, _ref, :server_disconnected} ->
-        sbb_return({:queue, :cancelled, %{code: nil}})
+        sbb_return({:queue, :caller_left, %{cause: :cancelled, code: nil}})
     after
-      32_000 -> sbb_return({:queue, :cancelled, %{code: nil}})
+      32_000 -> sbb_return({:queue, :caller_left, %{cause: :cancelled, code: nil}})
     end
   end
 
