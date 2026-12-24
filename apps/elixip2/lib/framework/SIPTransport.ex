@@ -381,69 +381,136 @@ defmodule SIP.Transport do
     end
 
     @doc false
-    # Whether this leg checks the certificate the peer presents, and against what.
+    # Outbound TLS/WSS authenticates both the chain and the reference identity by
+    # default. `:tls_verify = false` is an explicit, documented opt-out; any other
+    # non-boolean value is an error, never a silent verify_none.
     #
-    # **Off unless asked for.** Verifying a peer is an interconnect agreement, not a
-    # socket setting: it presumes a named authority both sides accepted, and a node
-    # cannot decide on its own that yesterday's working link should stop carrying
-    # calls. `:tls_verify` is therefore opt-in, and turning it on is the same
-    # deliberate act as putting a client certificate on the wire.
-    #
-    # It is nonetheless the half that gives the other one its worth. A listener
-    # demanding a client certificate while its own outbound leg verifies nothing is
-    # theatre: the mutual guarantee is worth exactly what the weaker direction is
-    # worth. Whoever turns on `verify: :required` for inbound turns this on too.
-    #
-    # **The name checked is the SIP domain, never the address.** RFC 5922 §7.2 is
-    # explicit: the identity in the certificate is the domain the URI named, and a
-    # SIP proxy is reached at an address that DNS chose. Passing the domain as SNI
-    # is what makes the check both correct and possible — without it OTP falls back
-    # to the address we dialled, which needs an iPAddress SAN almost no SIP
-    # certificate carries.
+    # For a direct URI the reference is its SIP domain (RFC 5922 §7.2); with an
+    # outbound proxy it is the proxy domain. DNS stays DNS after resolution and is
+    # passed as SNI. An IP literal stays an IP identity and needs an iPAddress SAN.
+    # The typed identity is also part of the flow-reuse key, so a handshake for one
+    # name cannot be reused for another.
     #
     # Two keys:
     #
-    #  * `:tls_verify` — `true` checks the peer's certificate.
-    #  * `:tls_cacertfile` — the authority to trust, which is normally the point of
-    #    an interconnect. Naming one trusts **only** it; absent, the public bundle
-    #    is trusted (socket2's default).
-    def peer_verification_options(state) do
-      case Application.get_env(:elixip2, :tls_verify, false) do
-        true ->
-          [verify: true] ++ authorities_option() ++ server_name_option(state)
+    #  * `:tls_verify` — `true` by default; only literal `false` opts out.
+    #  * `:tls_cacertfile` — a readable authority to trust **only**; absent, the
+    #    public Certifi bundle is trusted (socket2's default).
+    # Only an explicit boolean is valid. In particular, a typo or nil must never
+    # select verify_none: absent means secure by default, false is the opt-out.
+    def tls_verify!() do
+      case Application.get_env(:elixip2, :tls_verify, true) do
+        value when is_boolean(value) ->
+          value
 
-        _ ->
-          [verify: false]
+        other ->
+          raise ArgumentError,
+                ":elixip2/:tls_verify must be true or false, got: #{inspect(other)}"
+      end
+    end
+
+    def peer_verification_options(state) do
+      if tls_verify!() do
+        [verify: true] ++ authorities_option() ++ server_name_option(state)
+      else
+        [verify: false]
       end
     end
 
     defp authorities_option() do
-      case Application.get_env(:elixip2, :tls_cacertfile) do
-        path when is_binary(path) -> [authorities: [path: path]]
-        _ -> []
-      end
-    end
-
-    # No domain — a leg aimed at a bare address — leaves the reference identity to
-    # OTP, which then matches against that address. Said out loud: it is the case
-    # that needs an iPAddress SAN, and the one an operator will otherwise diagnose
-    # as "TLS is broken".
-    defp server_name_option(state) do
-      case Map.get(state, :destdomain) do
-        domain when is_binary(domain) and domain != "" ->
-          [server_name: domain]
-
-        _ ->
-          Logger.debug(
-            module: __MODULE__,
-            message:
-              "outbound TLS with no domain to verify against: the certificate will " <>
-                "have to carry the address in an iPAddress SAN"
-          )
-
+      case Application.fetch_env(:elixip2, :tls_cacertfile) do
+        :error ->
           []
+
+        {:ok, path} when is_binary(path) and path != "" ->
+          if File.regular?(path) do
+            [authorities: [path: path]]
+          else
+            raise ArgumentError, "TLS authority is not a readable file: #{path}"
+          end
+
+        {:ok, other} ->
+          raise ArgumentError, "invalid TLS authority: #{inspect(other)}"
       end
     end
+
+    # Keep the reference identity typed all the way to :ssl. A DNS name remains
+    # a dNSName even after destip became an IP tuple; an IP literal gets no SNI
+    # and is checked against an iPAddress SAN by OTP.
+    defp server_name_option(state) do
+      state
+      |> Map.get(:destdomain)
+      |> legacy_identity(Map.get(state, :destip))
+      |> identity_option(state)
+    end
+
+    defp legacy_identity({:dns, name} = identity, _destip) when is_binary(name) and name != "",
+      do: identity
+
+    defp legacy_identity({:ip, ip} = identity, _destip) when is_tuple(ip), do: identity
+    defp legacy_identity(domain, _destip) when is_tuple(domain), do: {:ip, domain}
+
+    defp legacy_identity(domain, _destip) when is_binary(domain) and domain != "" do
+      case SIP.NetUtils.parse_address(domain) do
+        {:ok, ip} -> {:ip, ip}
+        _ -> {:dns, domain}
+      end
+    end
+
+    defp legacy_identity(nil, destip) when is_tuple(destip), do: {:ip, destip}
+
+    defp legacy_identity(nil, destip) when is_binary(destip) and destip != "" do
+      case SIP.NetUtils.parse_address(destip) do
+        {:ok, ip} -> {:ip, ip}
+        _ -> {:dns, destip}
+      end
+    end
+
+    defp legacy_identity(nil, nil), do: nil
+
+    defp legacy_identity(other, _destip),
+      do: raise(ArgumentError, "invalid TLS identity: #{inspect(other)}")
+
+    defp identity_option({:dns, domain}, _state), do: [server_name: domain]
+
+    defp identity_option({:ip, expected}, state) do
+      validate_ip_destination!(expected, Map.get(state, :destip))
+
+      Logger.debug(
+        module: __MODULE__,
+        message:
+          "outbound TLS targets an IP literal: the certificate must carry " <>
+            "that address in an iPAddress SAN"
+      )
+
+      []
+    end
+
+    defp identity_option(nil, _state) do
+      Logger.debug(
+        module: __MODULE__,
+        message:
+          "outbound TLS has no reference identity; certificate verification will fail closed"
+      )
+
+      []
+    end
+
+    defp validate_ip_destination!(expected, expected), do: :ok
+
+    defp validate_ip_destination!(expected, actual) when is_binary(actual) do
+      case SIP.NetUtils.parse_address(actual) do
+        {:ok, ^expected} -> :ok
+        _ -> raise ArgumentError, "TLS IP identity does not match the destination address"
+      end
+    end
+
+    defp validate_ip_destination!(expected, actual),
+      do:
+        raise(
+          ArgumentError,
+          "TLS IP identity #{inspect(expected)} does not match destination #{inspect(actual)}"
+        )
 
     @doc false
     # What to add to a failed outbound TLS/WSS connection's log line.
@@ -453,9 +520,10 @@ defmodule SIP.Transport do
     # claims only what is true: verification is on, and here are the two keys that
     # decide it. Silent when it is off, where the certificate cannot be the cause.
     def connect_failure_hint() do
-      if Application.get_env(:elixip2, :tls_verify, false) do
-        " (the peer's certificate is checked because :elixip2, :tls_verify is on: " <>
-          "trust its authority with :elixip2, :tls_cacertfile, or turn the check off)"
+      if tls_verify!() do
+        " (the peer's certificate and reference identity are checked by default: " <>
+          "trust a private authority with :elixip2, :tls_cacertfile, or explicitly " <>
+          "set :elixip2, :tls_verify to false to opt out)"
       else
         ""
       end

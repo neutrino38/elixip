@@ -24,15 +24,15 @@ defmodule Kelix.DB.Pool do
   MariaDB/MySQL, `MyXQL`) or `"postgres"` (PostgreSQL, `Postgrex`) — `driver/1`
   reads the block, `driver_module/1` resolves it to the module. Both drivers take
   the same connection options (`hostname`, `port`, `database`, `username`,
-  `password`, `connect_timeout`, and the merged `ssl:` keyword form below), so
-  everything from here down is written once and dispatches on the resolved
-  module rather than branching on the driver directly. Only the default port
-  (`3306` / `5432`) and the SQL placeholder syntax (`?` vs `$1`) differ.
+  `password`, `connect_timeout`, and the merged `ssl:` keyword form below). The
+  pool and its options are shared; only the synchronous probe calls each driver's
+  own handshake so the original TLS error is preserved. The default port
+  (`3306` / `5432`) and SQL placeholder syntax (`?` vs `$1`) also differ.
 
   ## Defaults from `[database]`
 
   An optional `[database]` block in `config.toml` says **where and how** —
-  `driver`, `host`, `port`, `ssl`, `ssl_ca_cert_file`,
+  `driver`, `host`, `port`, `ssl`, `ssl_verify`, `ssl_ca_cert_file`,
   `allow_insecure_db_connection`, `connect_timeout_ms` — and every SQL module's
   block inherits it, key by key, its own keys winning (`with_defaults/1`). It
   never says **who**: `database`, `username` and `password` are each module's,
@@ -42,45 +42,46 @@ defmodule Kelix.DB.Pool do
   ## TLS first, cleartext only when the block says so
 
   TLS is **always tried first**, whether or not the block mentions it: an operator
-  who configured nothing gets an encrypted link. Cleartext happens only with
-  `allow_insecure_db_connection = true`, and only after TLS has actually been
-  refused.
+  who configured nothing gets an encrypted and authenticated link. Cleartext
+  requires `allow_insecure_db_connection = true` **and** an explicit, structural
+  TLS refusal from the driver. Certificate/hostname errors and indeterminate
+  failures never fall back; `ssl = false` with the same flag is the direct,
+  intentional cleartext configuration.
 
-  The choice is made by **probing**, not by hoping, because DBConnection opens its
-  connections asynchronously and retries them for ever: a pool that *started* says
-  nothing about whether the server accepted TLS. So `negotiate/2` opens one
-  throwaway connection and runs `SELECT 1` on it, which distinguishes the three
-  cases that must not be confused:
+  The choice is made by a **synchronous driver handshake**, not by starting a
+  pool whose asynchronous backoff could hide the original error. `negotiate/2`
+  opens one throwaway connection and distinguishes:
 
-    * the server speaks TLS → TLS, and that is the end of it;
-    * the server refuses TLS but answers in clear → the fallback case, taken only
-      when the block allows it, and logged as the downgrade it is;
-    * the server answers on **neither** transport → it is unreachable, not
-      TLS-less. The preferred transport is kept and DBConnection retries in the
-      background. Downgrading here would turn a transient outage into a permanent
-      cleartext link, since the transport is decided once, here.
+    * the server completes TLS → TLS, and that is the end of it;
+    * the server explicitly refuses TLS but answers in clear → the fallback case,
+      taken only when the block allows it, and logged as the downgrade it is;
+    * TLS fails for any other reason, or neither transport answers → the preferred
+      TLS transport is kept and DBConnection retries in the background. Downgrading
+      here could turn an attack or transient outage into a permanent cleartext link.
 
   The transport is therefore decided at **start**, which is also what a
   `systemctl restart kelixip` or a `kelictl module reload <name>` re-does.
 
   ## Certificate verification
 
-  `ssl_ca_cert_file` is what turns the encrypted link into an *authenticated* one
-  (`verify_peer` against that CA, with hostname checking). Without it the link is
-  encrypted but the server is unverified — usable against a self-signed dev
-  server, said out loud in the logs and in `show`, so nobody mistakes it for a
-  secure link.
+  Verification is on by default: `verify_peer`, the public Certifi bundle and a
+  DNS hostname check, or an `iPAddress SAN` check for an IP literal. A readable
+  `ssl_ca_cert_file` replaces the public bundle with that private CA only; the two
+  stores are never unioned. `ssl_verify = false` is the separate, explicit opt-out
+  for a self-signed development server, logged here and reported as `disabled` in
+  `show`. `allow_insecure_db_connection` does not disable certificate verification.
   """
   require Logger
+  import MyXQL.Protocol.Records, only: [err_packet: 0]
 
   @default_pool_size 4
   @default_connect_timeout_ms 5_000
   @default_port_mysql 3306
   @default_port_postgres 5432
 
-  # The probe's own query bound. Deliberately shorter than `call_timeout_ms`: this
-  # is a `SELECT 1` on a fresh connection, and it runs on the boot path.
-  @probe_query_timeout_ms 2_000
+  # Backstop around the driver's own connect/handshake timeouts. The probe runs
+  # synchronously on the boot path; it is not a pool waiting in async backoff.
+  @probe_handshake_grace_ms 4_000
 
   @doc """
   The keys a `[database]` block may carry: where the server is and how to reach
@@ -88,12 +89,15 @@ defmodule Kelix.DB.Pool do
   """
   @spec default_keys() :: [String.t()]
   def default_keys,
-    do: ~w(driver host port ssl ssl_ca_cert_file allow_insecure_db_connection connect_timeout_ms)
+    do:
+      ~w(driver host port ssl ssl_verify ssl_ca_cert_file allow_insecure_db_connection connect_timeout_ms)
 
   @typedoc """
-  What the negotiation settled on. The two `tls_*` verdicts say which transport the
-  pool USES — not that it is currently working: a TLS server that is down leaves
-  `:tls_*` here and `state: :down` in `describe/3`.
+  What the negotiation settled on. The two `tls_*` verdicts say which transport
+  and certificate POLICY the pool uses — not that a handshake is currently
+  working: a TLS server that is down leaves `:tls_*` here and `state: :down` in
+  `describe/3`. `:tls_verified` means verification is required; it is not a claim
+  that a certificate was successfully validated.
   """
   @type verdict :: :tls_verified | :tls_unverified | :cleartext_fallback | :cleartext_configured
 
@@ -151,6 +155,9 @@ defmodule Kelix.DB.Pool do
   false` — which asks for exactly that, directly — goes through it too. Two
   independent ways to end up unencrypted would make the key mean nothing, and a
   `show` could no longer be read as "cleartext ⇒ somebody confirmed it".
+  `ssl_verify = false` is a different exception: it disables certificate and
+  hostname verification but stays encrypted, and never authorizes cleartext.
+  A configured CA must be a readable file; invalid values never select Certifi.
   """
   @spec validate(map, String.t()) :: :ok | {:error, String.t()}
   def validate(config, label) when is_map(config) do
@@ -158,7 +165,9 @@ defmodule Kelix.DB.Pool do
          :ok <- required_string(config, "username"),
          :ok <- driver_ok(config),
          :ok <- bool_ok(config, "ssl"),
+         :ok <- bool_ok(config, "ssl_verify"),
          :ok <- bool_ok(config, "allow_insecure_db_connection"),
+         :ok <- ca_file_ok(config),
          :ok <- cleartext_confirmed(config, label),
          :ok <- pos_int_ok(config, "port"),
          :ok <- pos_int_ok(config, "call_timeout_ms"),
@@ -187,6 +196,30 @@ defmodule Kelix.DB.Pool do
       nil -> :ok
       v when is_boolean(v) -> :ok
       _ -> {:error, "#{key} must be a boolean"}
+    end
+  end
+
+  defp ca_file_ok(config) do
+    case ca_file(config) do
+      {:ok, _path} -> :ok
+      {:error, message} -> {:error, message}
+    end
+  end
+
+  # Missing and empty mean the public bundle. Any other invalid value is an
+  # error: it must never fall through to a wider trust store by accident.
+  defp ca_file(config) do
+    case Map.get(config, "ssl_ca_cert_file") do
+      value when value in [nil, ""] ->
+        {:ok, nil}
+
+      path when is_binary(path) ->
+        if File.regular?(path),
+          do: {:ok, path},
+          else: {:error, "ssl_ca_cert_file is not a readable file: #{path}"}
+
+      _other ->
+        {:error, "ssl_ca_cert_file must be a readable path string"}
     end
   end
 
@@ -295,13 +328,18 @@ defmodule Kelix.DB.Pool do
     end
   end
 
-  # TLS did not work. Whether that means "fall back" takes a second probe, and the
-  # right to run one at all takes the operator's confirmation — probing in clear
-  # sends the DB password over an unencrypted socket, which is the very thing
-  # `allow_insecure_db_connection` consents to.
+  # Cleartext is a separate, explicit availability exception. It requires BOTH
+  # the operator's consent and a structural, driver-specific refusal of TLS.
+  # Certificate/hostname errors and indeterminate failures never even probe in
+  # clear. A forged refusal is still possible on an attackable network: the flag
+  # consents to that downgrade, it is not a MITM defence.
   defp after_tls_failed(config, tls, tls_error, opts, label) do
     cond do
       not insecure_allowed?(config) ->
+        log_no_fallback(label, tls_error)
+        {tls_verdict(config), tls}
+
+      not tls_explicitly_refused?(tls_error) ->
         log_no_fallback(label, tls_error)
         {tls_verdict(config), tls}
 
@@ -315,6 +353,14 @@ defmodule Kelix.DB.Pool do
     end
   end
 
+  defp tls_explicitly_refused?(:server_does_not_support_ssl), do: true
+
+  defp tls_explicitly_refused?(%Postgrex.Error{message: "ssl not available", postgres: pg})
+       when is_nil(pg),
+       do: true
+
+  defp tls_explicitly_refused?(_reason), do: false
+
   defp log_fallback(label, tls_error) do
     Logger.warning(
       module: __MODULE__,
@@ -326,14 +372,12 @@ defmodule Kelix.DB.Pool do
     )
   end
 
-  # Unreachable, not TLS-less: keep the preferred transport and let DBConnection
-  # retry — see the moduledoc on why this must not downgrade.
   defp log_unreachable(label, tls_error) do
     Logger.error(
       module: __MODULE__,
       message:
-        "#{label}: the database answered on neither transport " <>
-          "(#{reason_text(tls_error)}) — keeping TLS and retrying in the background"
+        "#{label}: the database explicitly refused TLS (#{reason_text(tls_error)}) " <>
+          "and did not answer the permitted cleartext probe — keeping TLS and retrying"
     )
   end
 
@@ -341,25 +385,23 @@ defmodule Kelix.DB.Pool do
     Logger.error(
       module: __MODULE__,
       message:
-        "#{label}: TLS to the database failed (#{reason_text(tls_error)}) and no " <>
-          "fallback is allowed — every query fails until it works. If the server " <>
-          "speaks no TLS, set allow_insecure_db_connection = true in " <>
-          "[module.#{label}] or [database] to accept a CLEARTEXT link instead."
+        "#{label}: TLS to the database failed (#{reason_text(tls_error)}); keeping TLS. " <>
+          "Automatic CLEARTEXT fallback requires allow_insecure_db_connection = true " <>
+          "AND an explicit server refusal; certificate/hostname errors and indeterminate " <>
+          "failures never fall back. For intentional cleartext, set ssl = false with " <>
+          "allow_insecure_db_connection = true in [module.#{label}] or [database]."
     )
   end
 
   # ── probing ──────────────────────────────────────────────────────────────────
 
-  # Prove a transport with one throwaway connection and a `SELECT 1`.
+  # Prove a transport with one throwaway, synchronous driver handshake.
   #
-  # It runs in a process of its own so the connection it opens is LINKED to that
-  # process: `DBConnection.ConnectionPool` stops on any linked EXIT and closes its
-  # connections in `terminate/2`, so the prober's death is the teardown — there is
-  # nothing to unlink and nothing that can outlive this function.
+  # It runs in a bounded process of its own. The socket belongs to that process,
+  # so killing a stuck probe closes it; successful probes disconnect explicitly.
   defp probe(config, transport_opts) do
-    # The bound is a backstop, not what normally applies: the driver bounds both
-    # the connect and the query below. Reaching it means the driver hung past its
-    # own timeouts.
+    # The bound is a backstop around the driver's own connect/handshake timeouts.
+    # Reaching it means the driver hung past the time budget allowed at boot.
     case bounded(fn -> do_probe(config, transport_opts) end, probe_bound(config)) do
       {:ok, verdict} -> verdict
       {:exit, reason} -> {:error, {:probe_died, reason}}
@@ -368,36 +410,69 @@ defmodule Kelix.DB.Pool do
   end
 
   defp do_probe(config, transport_opts) do
-    driver = driver(config)
-    mod = driver_module(driver)
+    opts = driver_opts(config, transport_opts)
 
-    case mod.start_link([pool_size: 1] ++ driver_opts(config, transport_opts)) do
-      {:ok, pool} ->
-        case mod.query(pool, "SELECT 1", [], timeout: @probe_query_timeout_ms) do
-          {:ok, _result} ->
-            :ok
-
-          # The server answered with its OWN error, so the TRANSPORT worked: bad
-          # credentials or a missing database is not something another transport
-          # would fix, and probing cleartext for it would downgrade the link over a
-          # password typo. The pool stays as it is; the reason reaches the operator
-          # through `show` and the failing queries.
-          {:error, reason} ->
-            if server_answered?(driver, reason), do: :ok, else: {:error, reason}
-        end
-
-      {:error, reason} ->
-        {:error, reason}
+    case driver(config) do
+      :mysql -> probe_mysql(opts)
+      :postgres -> probe_postgres(opts)
     end
   rescue
     e -> {:error, e}
   end
 
-  defp server_answered?(:mysql, %MyXQL.Error{mysql: mysql}), do: is_map(mysql)
-  defp server_answered?(:postgres, %Postgrex.Error{postgres: pg}), do: is_map(pg)
-  defp server_answered?(_driver, _reason), do: false
+  # Synchronous driver handshakes preserve the original reason. Starting a
+  # DBConnection pool here would return before the handshake and retry in async
+  # backoff, losing the distinction between "TLS refused" and "certificate bad".
+  defp probe_mysql(opts) do
+    case MyXQL.Client.connect(opts) do
+      {:ok, %MyXQL.Client{} = client} ->
+        MyXQL.Client.disconnect(client)
+        :ok
 
-  defp probe_bound(config), do: connect_timeout(config) + @probe_query_timeout_ms + 2_000
+      # The server answered with its OWN error packet (bad credentials, unknown
+      # database…): the transport worked and cleartext would not fix the account.
+      # Depending on the handshake stage MyXQL returns that record in :ok or :error.
+      {:ok, err_packet()} ->
+        :ok
+
+      {:error, err_packet()} ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp probe_postgres(opts) do
+    opts
+    |> Postgrex.Utils.default_opts()
+    |> Postgrex.Protocol.connect()
+    |> case do
+      {:ok, state} ->
+        # The probe issued no query, so there is nothing to cancel. Clearing the
+        # key keeps Protocol.disconnect/2 from opening a SECOND TCP connection
+        # just to send a cancel request; it still terminates and cleans this one.
+        state = %{state | connection_key: nil}
+
+        Postgrex.Protocol.disconnect(
+          %DBConnection.ConnectionError{message: "TLS probe complete"},
+          state
+        )
+
+        :ok
+
+      # A server error during startup proves that the transport worked. In
+      # particular, %Postgrex.Error{message: "ssl not available"} has postgres:
+      # nil and stays an error: it is the explicit refusal allowed to fall back.
+      {:error, %Postgrex.Error{postgres: pg}} when is_map(pg) ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp probe_bound(config), do: connect_timeout(config) + @probe_handshake_grace_ms
 
   # Run `fun` in a process of its own, bounded, with nothing linked back to us:
   # whatever it does — block for ever, exit — cannot take the caller with it.
@@ -524,14 +599,17 @@ defmodule Kelix.DB.Pool do
 
   defp tls?(verdict), do: verdict in [:tls_verified, :tls_unverified]
 
-  defp certificate(:tls_verified), do: "verified"
-  defp certificate(:tls_unverified), do: "not verified"
+  # These describe the configured policy, not a handshake that may have failed;
+  # `describe/3` adds the independent live `state`.
+  defp certificate(:tls_verified), do: "required"
+  defp certificate(:tls_unverified), do: "disabled"
   defp certificate(_cleartext), do: "-"
 
-  defp transport_text(:tls_verified), do: "TLS, server certificate verified"
+  defp transport_text(:tls_verified),
+    do: "TLS, server certificate and hostname verification required"
 
   defp transport_text(:tls_unverified),
-    do: "TLS, server certificate NOT verified (no ssl_ca_cert_file)"
+    do: "TLS, server certificate and hostname verification DISABLED (ssl_verify = false)"
 
   defp transport_text(:cleartext_fallback),
     do: "cleartext — the server refused TLS, allowed by allow_insecure_db_connection"
@@ -557,30 +635,89 @@ defmodule Kelix.DB.Pool do
   # MyXQL 0.8.2 — so the list form is the only one to use. Both drivers merge
   # `verify_peer` + the hostname match under it, and what we pass wins.
   defp tls_opts(config) do
-    case config["ssl_ca_cert_file"] do
-      path when is_binary(path) and path != "" ->
-        [
-          ssl: [
-            verify: :verify_peer,
-            cacertfile: path,
-            server_name_indication: String.to_charlist(host(config)),
-            depth: 3,
+    verify = tls_verify!(config)
+
+    ca =
+      case ca_file(config) do
+        {:ok, path} -> path
+        {:error, message} -> raise ArgumentError, message
+      end
+
+    if verify do
+      [ssl: verified_tls_opts(config, ca)]
+    else
+      Logger.warning(
+        module: __MODULE__,
+        message:
+          "ssl_verify = false disables SQL server certificate and hostname " <>
+            "verification; this is an explicit insecure exception"
+      )
+
+      [ssl: [verify: :verify_none]]
+    end
+  end
+
+  defp tls_verify!(config) do
+    case Map.get(config, "ssl_verify", true) do
+      value when is_boolean(value) ->
+        value
+
+      other ->
+        raise ArgumentError, "ssl_verify must be true or false, got: #{inspect(other)}"
+    end
+  end
+
+  defp verified_tls_opts(config, ca) do
+    # :ssl unions cacertfile and cacerts. Keep them mutually exclusive: naming a
+    # private CA must not silently leave every public root trusted as well.
+    trust = if ca, do: [cacertfile: ca], else: [cacerts: :certifi.cacerts()]
+    common = [verify: :verify_peer, depth: 3] ++ trust
+    host = host(config)
+
+    case :inet.parse_strict_address(String.to_charlist(host)) do
+      {:ok, ip} ->
+        # MyXQL/Postgrex upgrade an already-connected TCP socket. Disabling SNI
+        # there also disables OTP's automatic hostname check, so supply the IP
+        # check ourselves at valid_peer. This avoids sending a non-RFC 6066 IP
+        # literal in SNI without weakening authentication.
+        verify_fun = fn _otp_cert, der_cert, event, state ->
+          verify_ip_event(der_cert, event, state, ip)
+        end
+
+        common ++ [server_name_indication: :disable, verify_fun: {verify_fun, nil}]
+
+      _ ->
+        common ++
+          [
+            server_name_indication: String.to_charlist(host),
             customize_hostname_check: [
               match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
             ]
           ]
-        ]
-
-      _ ->
-        [ssl: [verify: :verify_none]]
     end
   end
 
-  defp tls_verdict(config) do
-    case config["ssl_ca_cert_file"] do
-      path when is_binary(path) and path != "" -> :tls_verified
-      _ -> :tls_unverified
+  # Same fail-closed behaviour as OTP's default verify_fun, plus the explicit
+  # iPAddress SAN check for the SNI-disabled literal-IP case.
+  defp verify_ip_event(_der, {:bad_cert, _reason} = reason, _state, _ip), do: {:fail, reason}
+  defp verify_ip_event(_der, {:extension, _extension}, state, _ip), do: {:unknown, state}
+  defp verify_ip_event(_der, :valid, state, _ip), do: {:valid, state}
+
+  defp verify_ip_event(der, :valid_peer, state, ip) do
+    opts = [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
+
+    if :public_key.pkix_verify_hostname(der, [{:ip, ip}], opts) do
+      {:valid, state}
+    else
+      {:fail, {:bad_cert, :hostname_check_failed}}
     end
+  end
+
+  defp verify_ip_event(_der, event, _state, _ip),
+    do: {:fail, {:bad_cert, {:unexpected_verify_event, event}}}
+
+  defp tls_verdict(config) do
+    if tls_verify!(config), do: :tls_verified, else: :tls_unverified
   end
 
   defp host(config), do: config["host"] || "127.0.0.1"

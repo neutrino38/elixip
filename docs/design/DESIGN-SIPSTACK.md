@@ -301,12 +301,13 @@ first answer wins:
 
 1. **An existing flow.** The URI carries a live `tp_pid` — an inbound connection
    spawned by a listener (a NATed browser's WSS/TCP/TLS) or a socket we already
-   hold. Use it as-is: no DNS, and deliberately **no `Registry.SIPTransport`
-   lookup** either. That lookup is the trap: inbound connections are not
-   registered there, so it would try to open a *new outbound* connection to the
-   peer — impossible toward a NATed client, pointless for a socket we hold. The
-   transport module must be known (`tp_module` or `destproto`); it is never
-   guessed.
+   hold. Listener-accepted inbound flows are not registered and are used as-is:
+   looking them up would try to open a *new outbound* connection to the peer.
+   Outbound TLS/WSS flows are the exception: the selector checks their registered
+   identity, provenance and current trust policy before reuse, and the transaction
+   layer calls the selector again for every new request. Other live flows keep the
+   historical no-DNS path. The transport module must be known (`tp_module` or
+   `destproto`); it is never guessed.
 2. **A resolved destination.** IP and port already known (a stored binding's
    `received`, a configured next hop). Skip DNS. No `destproto` ⇒ UDP.
 3. **Resolve the R-URI** through `SIP.Resolver` (NAPTR/SRV/A), then find or
@@ -318,12 +319,15 @@ level 1.
 
 **Instance naming decides sharing.** At level 3 the instance name is
 `"<PROTO>_<ip>:<port>"` for a **reliable** transport — one process per
-destination, since a connection *is* the destination — and the bare protocol
-(`"UDP"`) for an unreliable one, so a single socket serves every peer. A
-transport module may override the name by exporting `select_instance/1`; the
-test mockup uses that to give a suite one instance per simulated peer. The
-lookup is checked for liveness and the `:already_started` race is treated as a
-hit, because two scenarios starting at once resolve the same destination.
+destination, since a connection *is* the destination — and the protocol and
+address family for an unreliable one, so a single socket serves every peer of
+that family. TLS/WSS reliable names also contain the typed identity, its
+provenance (`:direct`, `:proxy` (global), `:peer_proxy` (per-peer B2BUA), or `{:srv, service_domain}`), and a fingerprint
+of the verification policy and CA contents. A transport module may
+override the name by exporting `select_instance/1`; the test mockup uses that to
+give a suite one instance per simulated peer. The lookup is checked for liveness
+and the `:already_started` race is treated as a hit, because two scenarios
+starting at once resolve the same destination.
 
 Once found, the pid is written into the URI (`tp_pid`) and travels with the
 message — which is what turns it into the cached pid of §3.8 and the level-1
@@ -372,7 +376,7 @@ gone and `notify_transport_down/2` broadcasts it to the dialogs once, from
 | `:tcp_preauth_timeout` / `:tls_preauth_timeout` / `:wss_preauth_timeout` | 60_000 ms | absolute inbound pre-auth deadline; `0` or `:infinity` explicitly disables it for an open trunk |
 | `:tls_handshake_timeout` / `:wss_handshake_timeout` | 10_000 ms | whole inbound TLS handshake, plus every HTTP upgrade read for WSS; must not exceed a finite pre-auth timeout |
 | `:tls_certfile` / `:tls_keyfile` | see `TLS_WSS.md` | listener certificate, overridable per listener |
-| `:tls_verify` / `:tls_cacertfile` | `false` / — | the outbound TLS/WSS leg verifies the certificate it is offered, against that CA (§3.10) |
+| `:tls_verify` / `:tls_cacertfile` | `true` / — | outbound TLS/WSS verifies chain + typed DNS/IP identity; a named readable CA replaces Certifi, literal `false` is the explicit opt-out (§3.10) |
 | `:internal_networks` | `[]` | `{address, prefix_length}` list: the node's internal side, read by `SIP.NetUtils.net_side/1` (§3.10) |
 | `:advertise_map` | `%{}` | bound address → public alias, read by `SIP.Transport.publish_ip/2` (§3.10) |
 | `:sip_timer_T1` | 500 ms | base of timers B, F, H |
@@ -447,10 +451,27 @@ Route and Record-Route need nothing: elixip reads them and never writes its own
 address into them. In kelixip, `advertise` requires an explicit `addr` of the same
 family.
 
-**Outbound TLS verification.** The outbound TLS/WSS leg verifies the peer's
-certificate when `:tls_verify` is set, against `:tls_cacertfile` (kelixip:
-`[tls] verify`, `ca`). It is off by default. Listener-side client certificates
-(mTLS) are not implemented.
+**Outbound TLS verification.** The outbound TLS/WSS leg verifies the peer chain
+and reference identity by default (`:tls_verify = true`; kelixip: `[tls] verify`).
+Without `:tls_cacertfile` (`ca`), socket2 trusts Certifi; a named readable CA is
+exclusive. Only literal `false` opts out, and invalid values fail closed.
+
+`SIP.Uri.tls_identity` keeps `{:dns, name}` distinct from `{:ip, address}` after
+resolution. It names the outbound proxy when configured, otherwise the original
+SIP domain (including when SRV located the address); a literal IP keeps an IP
+identity and needs an `iPAddress` SAN. DNS names are sent as SNI.
+`tls_identity_source` records `:direct`, `:proxy` (global), `:peer_proxy` (per-peer B2BUA), or `{:srv, service_domain}`;
+SRV changes only the dial target, never the service identity. B2BUA destination
+stamping and in-dialog/late-BYE copies preserve both fields, while forwarded URI
+routing reset clears them. The reliable flow registry key includes protocol +
+IP:port + identity + provenance + verification policy and CA-content fingerprint,
+so direct, SRV and proxy flows cannot share a PID merely because their other
+fields match. An already-stamped outbound `tp_pid` is checked against them before
+reuse, including when the transaction layer starts a new request. That transaction
+path uses `reselect_transport/1`: if the original reliable PID dies during the
+check, the request is refused and no replacement flow is launched. Listener-accepted
+inbound flows are not registry entries and remain exempt. WSS refuses an IP tuple
+paired with a DNS identity, because its HTTP `Host` would otherwise disagree with SNI.
 
 No STUN client: `SIP.Stun` only recognises and decodes an inbound message header,
 and the public address is configured (`advertise`), not discovered.

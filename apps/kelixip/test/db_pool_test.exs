@@ -18,11 +18,18 @@ defmodule Kelix.DB.PoolTest do
 
   describe "with_defaults/2 — [database] under a module block" do
     test "each key the block does not set comes from [database]" do
-      defaults = %{"driver" => "postgres", "host" => "db.shared", "ssl_ca_cert_file" => "/ca.pem"}
+      defaults = %{
+        "driver" => "postgres",
+        "host" => "db.shared",
+        "ssl_verify" => false,
+        "ssl_ca_cert_file" => "/ca.pem"
+      }
+
       merged = Pool.with_defaults(Map.delete(@block, "host"), defaults)
 
       assert merged["driver"] == "postgres"
       assert merged["host"] == "db.shared"
+      assert merged["ssl_verify"] == false
       assert merged["ssl_ca_cert_file"] == "/ca.pem"
     end
 
@@ -73,13 +80,15 @@ defmodule Kelix.DB.PoolTest do
 
     test "negotiate/2 is the same decision whatever the module" do
       tls_less = fn _config, opts ->
-        if Keyword.has_key?(opts, :ssl), do: {:error, :no_ssl}, else: :ok
+        if Keyword.has_key?(opts, :ssl),
+          do: {:error, :server_does_not_support_ssl},
+          else: :ok
       end
 
       insecure = Map.put(@block, "allow_insecure_db_connection", true)
 
       assert {:cleartext_fallback, []} = Pool.negotiate(insecure, probe: tls_less, label: "silo")
-      assert {:tls_unverified, _} = Pool.negotiate(@block, probe: tls_less, label: "silo")
+      assert {:tls_verified, _} = Pool.negotiate(@block, probe: tls_less, label: "silo")
     end
   end
 
@@ -124,6 +133,164 @@ defmodule Kelix.DB.PoolTest do
       assert reason =~ "mysql|postgres"
 
       assert {:error, _} = Kelix.Config.parse("[database]\nssl = \"yes\"\n")
+      assert {:error, _} = Kelix.Config.parse("[database]\nssl_verify = \"yes\"\n")
+    end
+  end
+
+  describe "real TLS handshakes with the drivers' SSL options" do
+    @describetag :needs_pki
+
+    @loopback {127, 0, 0, 1}
+    @loopback_v6 {0, 0, 0, 0, 0, 0, 0, 1}
+
+    setup do
+      {:ok, pki: Elixip.Test.PKI.paths()}
+    end
+
+    # MyXQL.Client and Postgrex.Protocol have the same default_ssl_opts/0 in the
+    # locked versions, then Keyword.merge/2 our list over it. Reproduce that merge
+    # exactly and give the result directly to OTP; no SQL server is needed to prove
+    # chain and hostname validation before either driver sends credentials.
+    defp negotiated_ssl(config, verdict \\ :tls_verified) do
+      assert {^verdict, opts} =
+               Pool.negotiate(config, probe: fn _config, _opts -> :ok end)
+
+      defaults = [
+        verify: :verify_peer,
+        customize_hostname_check: [
+          match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+        ]
+      ]
+
+      merged = Keyword.merge(defaults, Keyword.fetch!(opts, :ssl))
+      merged ++ [versions: [:"tlsv1.2"], timeout: 3_000]
+    end
+
+    defp tls_server(cert, key, ip) do
+      {:ok, listener} =
+        :ssl.listen(0, [
+          :binary,
+          {:active, false},
+          {:reuseaddr, true},
+          {:ip, ip},
+          {:certfile, cert},
+          {:keyfile, key},
+          {:versions, [:"tlsv1.2"]}
+        ])
+
+      {:ok, {_ip, port}} = :ssl.sockname(listener)
+      test = self()
+
+      spawn(fn ->
+        result =
+          with {:ok, transport} <- :ssl.transport_accept(listener, 3_000),
+               do: :ssl.handshake(transport, 3_000)
+
+        send(test, {:sql_server_handshake, result})
+        Process.sleep(5_000)
+      end)
+
+      on_exit(fn -> :ssl.close(listener) end)
+      port
+    end
+
+    defp connect(ip, port, ssl_opts) do
+      {timeout, opts} = Keyword.pop(ssl_opts, :timeout, 3_000)
+      :ssl.connect(ip, port, opts, timeout)
+    end
+
+    test "both SQL drivers accept the right private CA and DNS SAN", %{pki: pki} do
+      for driver <- ["mysql", "postgres"] do
+        config =
+          @block
+          |> Map.put("driver", driver)
+          |> Map.put("host", "proxy.example.com")
+          |> Map.put("ssl_ca_cert_file", pki.ca)
+
+        port = tls_server(pki.server_cert, pki.server_key, @loopback)
+        result = connect(@loopback, port, negotiated_ssl(config))
+        assert {:ok, socket} = result
+        assert_receive {:sql_server_handshake, {:ok, _socket}}, 3_000
+        :ssl.close(socket)
+      end
+    end
+
+    test "both SQL drivers refuse a valid chain with the wrong DNS SAN", %{pki: pki} do
+      for driver <- ["mysql", "postgres"] do
+        config =
+          @block
+          |> Map.put("driver", driver)
+          |> Map.put("host", "proxy.example.com")
+          |> Map.put("ssl_ca_cert_file", pki.ca)
+
+        port = tls_server(pki.wrong_name_cert, pki.wrong_name_key, @loopback)
+
+        assert {:error, {:tls_alert, {:bad_certificate, why}}} =
+                 connect(@loopback, port, negotiated_ssl(config))
+
+        assert to_string(why) =~ "hostname_check_failed"
+        assert_receive {:sql_server_handshake, {:error, _reason}}, 3_000
+      end
+    end
+
+    test "the default public bundle refuses a private CA", %{pki: pki} do
+      config = Map.put(@block, "host", "proxy.example.com")
+      port = tls_server(pki.server_cert, pki.server_key, @loopback)
+      opts = negotiated_ssl(config)
+      assert opts[:cacerts] == :certifi.cacerts()
+
+      assert {:error, {:tls_alert, {alert, why}}} =
+               connect(@loopback, port, opts)
+
+      assert alert == :unknown_ca
+      assert to_string(why) =~ "Unknown CA"
+      assert_receive {:sql_server_handshake, {:error, _reason}}, 3_000
+    end
+
+    test "IPv4 and IPv6 use an explicit iPAddress SAN check with SNI disabled", %{pki: pki} do
+      for ip <- [@loopback, @loopback_v6] do
+        host = ip |> Tuple.to_list() |> Enum.join(".")
+        host = if ip == @loopback_v6, do: "::1", else: host
+        config = @block |> Map.put("host", host) |> Map.put("ssl_ca_cert_file", pki.ca)
+        opts = negotiated_ssl(config)
+        assert opts[:server_name_indication] == :disable
+        assert {verify_fun, nil} = opts[:verify_fun]
+        assert is_function(verify_fun, 4)
+
+        port = tls_server(pki.server_cert, pki.server_key, ip)
+        result = connect(ip, port, opts)
+        assert {:ok, socket} = result
+        assert_receive {:sql_server_handshake, {:ok, _socket}}, 3_000
+        :ssl.close(socket)
+      end
+    end
+
+    test "the IP callback refuses a certificate without the requested iPAddress SAN", %{pki: pki} do
+      config =
+        @block
+        |> Map.put("host", "127.0.0.1")
+        |> Map.put("ssl_ca_cert_file", pki.ca)
+
+      port = tls_server(pki.wrong_name_cert, pki.wrong_name_key, @loopback)
+
+      assert {:error, {:tls_alert, {:bad_certificate, why}}} =
+               connect(@loopback, port, negotiated_ssl(config))
+
+      assert to_string(why) =~ "hostname_check_failed"
+      assert_receive {:sql_server_handshake, {:error, _reason}}, 3_000
+    end
+
+    test "ssl_verify = false remains an explicit working opt-out", %{pki: pki} do
+      config =
+        @block
+        |> Map.put("host", "proxy.example.com")
+        |> Map.put("ssl_verify", false)
+
+      port = tls_server(pki.other_cert, pki.other_key, @loopback)
+      result = connect(@loopback, port, negotiated_ssl(config, :tls_unverified))
+      assert {:ok, socket} = result
+      assert_receive {:sql_server_handshake, {:ok, _socket}}, 3_000
+      :ssl.close(socket)
     end
   end
 end

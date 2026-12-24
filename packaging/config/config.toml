@@ -52,12 +52,13 @@ port  = 5060
 #cert  = "/etc/kelixip/tls/fullchain.pem"
 #key   = "/etc/kelixip/tls/privkey.pem"
 
-# TLS/WSS sortant. Par défaut le certificat du pair appelé n'est pas vérifié :
-# le faire suppose une autorité convenue avec lui, donc un accord d'interconnexion.
-# Passez `verify` à true en même temps que vous nommez `ca`, et faites-le en même
-# temps que le côté entrant : un serveur qui exige un certificat client alors que
-# son propre client n'en vérifie aucun ne protège rien.
-# Le nom contrôlé est le domaine SIP de l'URI (RFC 5922), pas l'adresse résolue.
+# TLS/WSS sortant : certificat ET identité du pair vérifiés par défaut. Sans `ca`,
+# le bundle public Certifi est utilisé ; avec `ca`, seule cette autorité privée est
+# approuvée (jamais une union avec le bundle public). `verify = false` est une
+# exception non sécurisée explicite, journalisée au démarrage — pas un défaut à
+# conserver lors d'une migration. Le nom contrôlé est le domaine du next hop
+# (le proxy sortant s'il y en a un, sinon le domaine SIP initial, RFC 5922), pas
+# l'adresse résolue ; une adresse IP littérale exige un SAN iPAddress.
 # Un listener `tag = "internal"` définit le réseau interne : par défaut le
 # sous-réseau de l'interface qui porte son `addr`, ou la liste `networks` quand
 # elle est donnée — elle remplace la détection, elle ne s'y ajoute pas. Toute
@@ -84,8 +85,10 @@ port  = 5060
 #tag       = "internal"
 
 [tls]
-verify = false
-#verify = true
+verify = true
+# Exception non sécurisée réservée à un test explicitement assumé :
+#verify = false
+# CA privée exclusive pour un pair qui n'est pas signé par une autorité publique :
 #ca = "/etc/kelixip/tls/interco-ca.pem"
 # Client certificate for a peer that demands one (mutual TLS, Teams Direct
 # Routing): the certificate followed by its intermediates, and its key.
@@ -138,8 +141,9 @@ port = 9095
 #driver           = "mysql"        # mysql | postgres
 #host             = "db.example.net"
 #port             = 3306
-#ssl_ca_cert_file = "/etc/pki/tls/certs/db-ca.pem"
-#allow_insecure_db_connection = false
+#ssl_verify       = true           # certificate + hostname; false is an insecure opt-out
+#ssl_ca_cert_file = "/etc/pki/tls/certs/db-ca.pem"  # private CA only; absent: Certifi public bundle
+#allow_insecure_db_connection = false               # cleartext only, never disables ssl_verify
 #connect_timeout_ms = 5000
 
 # Loadable modules — one block per module to load, from module_dir. Nothing is
@@ -158,12 +162,17 @@ port = 9095
 #ha1_column    = "ha1"             # ha1 = H(user:realm:pw) | ha1b = H(user@domain:realm:pw)
 #password_hash = "md5"             # md5 | sha256 — authoritative, both ways
 #pool_size     = 4                 # 1 serialises every REGISTER
-# TLS to the base is tried FIRST, with no key to set for it. Add the CA to get the
-# server actually verified; without it the link is encrypted but unauthenticated.
+# TLS to the base is tried FIRST and verified by default (Certifi public roots +
+# hostname). A private CA file replaces that bundle; it is never added to it.
+#ssl_verify = true
 #ssl_ca_cert_file = "/etc/pki/tls/certs/db-ca.pem"
-# A base that speaks NO TLS needs this, or every authentication answers 500. Check
-# with `kelictl auth_db show`, which prints the transport it settled on.
+# Self-signed development base ONLY: this separate option disables certificate
+# and hostname verification but keeps TLS encrypted. It does not allow cleartext.
+#ssl_verify = false
+# A base that EXPLICITLY refuses TLS can use this cleartext fallback. Certificate
+# errors, hostname errors and indeterminate failures never trigger this fallback.
 #allow_insecure_db_connection = true
+# Check the resulting policy and live state with `kelictl auth_db show`.
 
 #[module.presence]                 # dnf install kelixip-mod-presence
 # The presence collection: what is published about each presentity, who watches it,

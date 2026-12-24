@@ -97,12 +97,36 @@ defmodule SIP.Resolver do
         :nosuchname
 
       records when is_list(records) ->
-        targets =
-          for {port, target} <- order_srv(records),
-              do: %SIP.Uri{uri | domain: target, port: port}
-
-        {:ok, targets}
+        srv_targets_from_records(uri, records)
     end
+  end
+
+  @doc false
+  # Pure seam for the identity-preserving SRV rewrite, just as order_srv/1 is
+  # the pure seam for RFC 2782 ordering. Production calls it after srv_lookup/1.
+  def srv_targets_from_records(uri = %SIP.Uri{}, records) when is_list(records) do
+    {tls_identity, tls_identity_source} = srv_identity(uri)
+
+    targets =
+      for {port, target} <- order_srv(records) do
+        # The target is only the address to dial. The reference identity remains
+        # the service domain (or the explicit outbound proxy), and no transport
+        # state from a previous target may leak into this one.
+        %SIP.Uri{
+          uri
+          | domain: target,
+            port: port,
+            destip: nil,
+            destport: 0,
+            tp_module: nil,
+            tp_pid: nil,
+            net_side: nil,
+            tls_identity: tls_identity,
+            tls_identity_source: tls_identity_source
+        }
+      end
+
+    {:ok, targets}
   end
 
   defp srv_lookup(uri = %SIP.Uri{}) do
@@ -208,51 +232,154 @@ defmodule SIP.Resolver do
     end
   end
 
-  def resolve_and_add_dest(uri = %SIP.Uri{}) do
-    {desturi, usesrv} =
-      try do
-        {Application.fetch_env!(:elixip2, :proxyuri),
-         Application.fetch_env!(:elixip2, :proxyusesrv)}
-      rescue
-        ArgumentError ->
-          # No SIP proxy configured. Using R-URI domain
-          Logger.debug(module: __MODULE__, message: "no SIP proxy configured")
-          {uri, false}
+  def resolve_and_add_dest(uri = %SIP.Uri{}), do: resolve_and_add_dest(uri, [])
+
+  def resolve_and_add_dest(uri = %SIP.Uri{}, opts) when is_list(opts) do
+    {desturi, usesrv, proxy?} =
+      if Keyword.get(opts, :ignore_global_proxy, false) do
+        # A B2BUA peer's own outbound proxy wins over the node-wide default.
+        {uri, false, false}
+      else
+        case Application.fetch_env(:elixip2, :proxyuri) do
+          {:ok, proxy} ->
+            # The presence of proxyuri is the security-relevant decision. A missing
+            # companion key must not silently turn the leg into a direct connection.
+            {proxy, Application.get_env(:elixip2, :proxyusesrv, false), true}
+
+          :error ->
+            Logger.debug(module: __MODULE__, message: "no SIP proxy configured")
+            {uri, false, false}
+        end
       end
 
     transport = SIP.Uri.get_transport(desturi)
 
-    if transport in ["WS", "WSS"] do
-      # We NEED to pass the name when using WSS or WS protocol
-      Logger.debug(
-        module: __MODULE__,
-        message: " #{desturi} uses Websocket transport. Resolution will be done by socket layer"
-      )
-
+    with {:ok, {tls_identity, tls_identity_source}} <-
+           tls_identity_and_source(uri, desturi, proxy?),
+         %SIP.Uri{} = resolved <-
+           do_resolve_and_add_dest(uri, desturi, usesrv, transport) do
       %SIP.Uri{
-        uri
-        | destip: desturi.domain,
-          destport: SIP.Uri.target_port(desturi),
-          destproto: transport
+        resolved
+        | tls_identity: tls_identity,
+          tls_identity_source: tls_identity_source
       }
     else
-      # For UDP, TCP, TLS use regular DNS resolution
-      Logger.debug(module: __MODULE__, message: "resolving #{desturi} with trysrv=#{usesrv}")
-
-      case resolve(desturi, usesrv) do
-        {:error, err} ->
-          Logger.debug(module: __MODULE__, message: "resolution error #{err}")
-          :error
-
-        :nxdomain ->
-          Logger.debug(module: __MODULE__, message: "resolution failed")
-          :nxdomain
-
-        {ip, port} ->
-          %SIP.Uri{uri | destip: ip, destport: port, destproto: transport}
-      end
+      :error -> :error
+      other -> other
     end
   end
+
+  defp do_resolve_and_add_dest(uri, desturi, _usesrv, transport)
+       when transport in ["WS", "WSS"] do
+    # We NEED to pass the name when using WSS or WS protocol. In particular, do
+    # not replace it with an A/AAAA tuple: socket2 derives the HTTP Host header
+    # from the dial address, while TLS still authenticates tls_identity.
+    Logger.debug(
+      module: __MODULE__,
+      message: " #{desturi} uses Websocket transport. Resolution will be done by socket layer"
+    )
+
+    %SIP.Uri{
+      uri
+      | destip: desturi.domain,
+        destport: SIP.Uri.target_port(desturi),
+        destproto: transport
+    }
+  end
+
+  defp do_resolve_and_add_dest(uri, desturi, usesrv, transport) do
+    # For UDP, TCP, TLS use regular DNS resolution
+    Logger.debug(module: __MODULE__, message: "resolving #{desturi} with trysrv=#{usesrv}")
+
+    case resolve(desturi, usesrv) do
+      {:error, err} ->
+        Logger.debug(module: __MODULE__, message: "resolution error #{err}")
+        :error
+
+      :nxdomain ->
+        Logger.debug(module: __MODULE__, message: "resolution failed")
+        :nxdomain
+
+      {ip, port} ->
+        %SIP.Uri{uri | destip: ip, destport: port, destproto: transport}
+    end
+  end
+
+  # The reference identity belongs to the destination we chose (the outbound
+  # proxy when there is one), not automatically to the R-URI we are routing.
+  # Keep DNS and IP literals typed: after DNS resolution destip is an IP tuple
+  # too, but a DNS identity must still be sent as SNI and checked as a dNSName.
+  # An SRV target carries {:srv, service_domain}; resolving its A/AAAA record
+  # must not rewrite that identity to the target host.
+  defp tls_identity_and_source(_uri, desturi, true) do
+    identity_result(tls_identity(desturi), :proxy)
+  end
+
+  defp tls_identity_and_source(uri, _desturi, false) do
+    case uri.tls_identity_source do
+      :peer_proxy ->
+        # The peer's explicit next hop is resolved directly by route_via/2;
+        # unlike :proxy, it does not depend on the node-wide proxyuri env.
+        identity_result(uri.tls_identity || tls_identity(uri), :peer_proxy)
+
+      :proxy ->
+        # A URI authenticated as a configured proxy cannot silently become a
+        # direct connection when that proxy disappears from the configuration.
+        :error
+
+      {:srv, service} = source ->
+        expected = domain_identity(service)
+
+        case uri.tls_identity do
+          nil -> identity_result(expected, source)
+          ^expected -> identity_result(expected, source)
+          _ -> :error
+        end
+
+      source when source in [nil, :direct] ->
+        # An explicit direct identity is routing state copied by B2BUA/dialog
+        # code; unlike the R-URI text, it must survive that copy unchanged.
+        identity_result(uri.tls_identity || tls_identity(uri), :direct)
+
+      _ ->
+        :error
+    end
+  end
+
+  defp srv_identity(%SIP.Uri{tls_identity_source: source} = uri)
+       when source in [:proxy, :peer_proxy] do
+    {uri.tls_identity || tls_identity(uri), source}
+  end
+
+  defp srv_identity(%SIP.Uri{tls_identity_source: {:srv, service}}) do
+    {domain_identity(service), {:srv, service}}
+  end
+
+  defp srv_identity(%SIP.Uri{domain: service}) do
+    {domain_identity(service), {:srv, service}}
+  end
+
+  defp identity_result(nil, _source), do: :error
+  defp identity_result(identity, source), do: {:ok, {identity, source}}
+
+  defp domain_identity(domain) when is_tuple(domain), do: {:ip, domain}
+
+  defp domain_identity(domain) when is_binary(domain) and domain != "" do
+    case NetUtils.parse_address(domain) do
+      {:ok, ip} -> {:ip, ip}
+      _ -> {:dns, domain}
+    end
+  end
+
+  defp domain_identity(_domain), do: nil
+
+  defp tls_identity(%SIP.Uri{tls_identity: {:dns, name} = identity})
+       when is_binary(name) and name != "",
+       do: identity
+
+  defp tls_identity(%SIP.Uri{tls_identity: {:ip, ip} = identity}) when is_tuple(ip), do: identity
+  defp tls_identity(%SIP.Uri{domain: domain}), do: domain_identity(domain)
+  defp tls_identity(_uri), do: nil
 
   @doc """
   Read the first nameserver the host is configured with into `:nameserver`, and

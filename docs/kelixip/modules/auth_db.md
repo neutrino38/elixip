@@ -46,15 +46,16 @@ import Kelix.Mod.AuthDb, only: [authenticate: 3, challengeable?: 1]
 | `call_timeout_ms` | integer | `5000` | Upper bound on a DB query / facade call (ms) |
 | `pool_size` | integer | `4` | Connections kept open to the base. `1` serialises every REGISTER behind one socket |
 | `connect_timeout_ms` | integer | `5000` | Upper bound on establishing one connection |
-| `ssl_ca_cert_file` | string | — | CA that must sign the server certificate. Present ⇒ the server is **verified**; absent ⇒ encrypted but unauthenticated |
+| `ssl_verify` | boolean | `true` | Verify the certificate chain and DNS hostname/IP SAN. `false` is an explicit encrypted-but-unverified exception |
+| `ssl_ca_cert_file` | string | — | Readable private CA that **replaces** the Certifi public bundle; absent/empty uses that public bundle |
 | `ssl` | boolean | — | `true` is redundant (TLS is tried anyway); `false` asks for cleartext outright, and needs the key below to confirm it |
-| `allow_insecure_db_connection` | boolean | `false` | Accept a cleartext link when the server refuses TLS. **The only way** to end up unencrypted |
+| `allow_insecure_db_connection` | boolean | `false` | Accept cleartext only after an explicit TLS refusal. **The only way** to end up unencrypted; it does not disable `ssl_verify` |
 
 The realm used for lookup and digest is the **domain's nominal name** (aliases
 fold to it).
 
 The keys that say where the server is and how to reach it — `driver`, `host`,
-`port`, `ssl`, `ssl_ca_cert_file`, `allow_insecure_db_connection`,
+`port`, `ssl`, `ssl_verify`, `ssl_ca_cert_file`, `allow_insecure_db_connection`,
 `connect_timeout_ms` — may instead come from a `[database]` block in
 `config.toml`, shared with every SQL module. A key set in `[module.auth_db]` wins.
 `database`, `username`, `password` and `pool_size` are never inherited.
@@ -85,31 +86,37 @@ answers `500` until it answers.
 ### TLS first, cleartext only when the block says so
 
 TLS is **always tried first**, whether or not the block mentions it: an operator
-who configured nothing gets an encrypted link to the table holding every
-subscriber's HA1. The choice is made by **probing** — one throwaway connection and
-a `SELECT 1` — because DBConnection opens its connections asynchronously and
-retries for ever, so a pool that *started* proves nothing about TLS.
+who configured nothing gets an encrypted **and authenticated** link to the table
+holding every subscriber's HA1. The choice is made by a **synchronous driver
+handshake**, so asynchronous DBConnection backoff cannot hide the original TLS
+error.
 
-| The server… | `allow_insecure_db_connection` | The pool opens |
+| The handshake… | `allow_insecure_db_connection` | The pool opens |
 |---|---|---|
-| speaks TLS | anything | **TLS** |
-| refuses TLS, answers in clear | `true` | **cleartext**, logged as the downgrade it is |
-| refuses TLS, answers in clear | absent | **TLS** — nothing works, every auth answers `500`, and one log line says which key would fix it |
-| answers on neither transport | anything | **TLS** — it is unreachable, not TLS-less |
+| completes TLS with a trusted chain and matching identity | anything | **TLS**, verification required |
+| explicitly refuses TLS, then answers in clear | `true` | **cleartext**, logged as the downgrade it is |
+| explicitly refuses TLS | absent | **TLS** — nothing works, every auth answers `500` |
+| fails CA/hostname validation, or fails for an indeterminate reason | anything | **TLS** — no cleartext probe is even attempted |
+| explicitly refuses TLS and does not answer in clear | anything | **TLS**, retried in the background |
 
-That last row is the one worth stating: a base that answers nowhere must **not**
-be taken for a TLS-less one. The transport is decided once, at start, so
-downgrading on a transient outage would leave a permanent cleartext link behind.
+Only MyXQL's `:server_does_not_support_ssl` and Postgrex's
+`%Postgrex.Error{message: "ssl not available"}` are explicit refusals. A forged
+refusal remains possible on an attackable network: setting the insecure flag
+consents to that availability downgrade; it is not a MITM defence.
 
-`ssl_ca_cert_file` is what turns the encrypted link into an *authenticated* one
-(`verify_peer` against that CA, hostname checked). Without it the server is
-unverified — usable against a self-signed dev server, and said out loud both in the
-logs and in `kelictl auth_db show`, so nobody mistakes it for a secure link.
+Without a private CA, the pool trusts the **Certifi public bundle** shipped with
+the release and checks the DNS hostname. `ssl_ca_cert_file` names a readable
+private CA that **replaces** this bundle, never a store unioned with it. An IP
+literal disables SNI and is checked explicitly against an `iPAddress` SAN.
 
-`ssl = false` asks for cleartext directly and goes through the **same** gate:
+`ssl_verify = false` is the separate exception for a self-signed development
+server: TLS stays encrypted but chain and hostname verification are disabled, with
+a warning in the logs and `disabled` in `show`. `allow_insecure_db_connection`
+does not imply it.
+
+`ssl = false` asks for cleartext directly and goes through the **cleartext** gate:
 without `allow_insecure_db_connection = true` the block is refused at load (and the
-module is not started). One key means one thing — cleartext implies somebody
-confirmed it, which is what makes `show` readable.
+module is not started). Cleartext therefore always implies explicit confirmation.
 
 The transport is negotiated at **start**, which is what a `systemctl restart
 kelixip` or a `kelictl module reload auth_db` re-does (the module has no
@@ -366,8 +373,8 @@ Username:         kamailio
 Table:            subscriber
 Driver:           mysql
 Tls:              true
-Certificate:      not verified
-Transport:        TLS, server certificate NOT verified (no ssl_ca_cert_file)
+Certificate:      required
+Transport:        TLS, server certificate and hostname verification required
 Pool size:        4
 Query timeout ms: 5000
 ```
@@ -378,9 +385,13 @@ Query timeout ms: 5000
 | `error` | only when `down`: why, in one line |
 | `host` `port` `database` `username` `table` `driver` | where it points, as the running pool was opened |
 | `tls` | `true` / `false` — encrypted or not, the machine-readable answer |
-| `certificate` | `verified` (a CA was configured) / `not verified` / `-` on a cleartext link |
-| `transport` | the same thing in one line, **including why** it is what it is (a fallback that was taken names itself) |
+| `certificate` | `required` (verification policy) / `disabled` (`ssl_verify = false`) / `-` on a cleartext link |
+| `transport` | the policy in one line, **including why** it is what it is (a fallback that was taken names itself) |
 | `pool_size` `query_timeout_ms` | the two bounds an operator tunes |
+
+`required` describes the configured policy, not a claim that a handshake just
+succeeded; the independent live `state` answers that question. `disabled` always
+names the explicit `ssl_verify = false` exception.
 
 The **password is never in it** — not in the command's output, not in the map the
 REST route returns.

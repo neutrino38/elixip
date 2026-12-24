@@ -230,7 +230,8 @@ defmodule Kelix.Mod.AuthDbTest do
           "pool_size" => 8,
           "connect_timeout_ms" => 2_000,
           "ssl" => true,
-          "ssl_ca_cert_file" => "/etc/pki/ca.pem"
+          "ssl_verify" => false,
+          "ssl_ca_cert_file" => Path.expand("../../elixip2/certs/certificate.pem", __DIR__)
         })
 
       assert AuthDb.validate_config(config) == :ok
@@ -239,6 +240,7 @@ defmodule Kelix.Mod.AuthDbTest do
     test "rejects a non-integer pool_size and a non-boolean ssl" do
       assert {:error, _} = AuthDb.validate_config(Map.put(@valid, "pool_size", "many"))
       assert {:error, _} = AuthDb.validate_config(Map.put(@valid, "ssl", "yes"))
+      assert {:error, _} = AuthDb.validate_config(Map.put(@valid, "ssl_verify", "yes"))
     end
 
     test "accepts mysql and postgres as the driver, defaults to unset (mysql)" do

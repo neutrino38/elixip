@@ -1894,22 +1894,35 @@ defmodule SIP.Session.B2bua do
 
   defp apply_ruri_policy(_req, _target, other), do: {:error, {:bad_ruri_policy, other}}
 
-  # This peer's own next hop. The global `:proxyuri` application env is still
-  # honoured underneath (SIP.Resolver.resolve_and_add_dest/1 applies it when
-  # nothing here does), but it is process-global: one next hop for the whole
-  # node, which is fine for elixipp and wrong for a server whose peers sit behind
-  # different gateways. Set here, it wins — including over the destination a
-  # `:keep` policy just stamped, since the proxy IS where the request goes.
+  # This peer's own next hop wins over the process-global `:proxyuri`, which
+  # remains the default for targets without their own proxy. It also wins over
+  # the destination a `:keep` policy just stamped, since the proxy IS where the
+  # request goes. Its distinct provenance prevents direct-flow reuse.
   defp route_via(req, nil), do: {:ok, req}
 
   defp route_via(req, proxy) do
-    case resolve(normalize_uri(proxy)) do
+    case proxy |> normalize_uri() |> resolve_outbound_proxy() do
       %SIP.Uri{} = resolved ->
         {:ok, %{req | ruri: stamp_destination(req.ruri, resolved)}}
 
       err ->
         {:error, {:cannot_route_via_proxy, proxy, err}}
     end
+  end
+
+  @doc false
+  # Resolve a peer's own next hop before any direct flow can be reused. The
+  # distinct provenance keeps its TLS handshake separate from direct and global
+  # proxy flows, including when all three dial the same IP:port and name.
+  def resolve_outbound_proxy(%SIP.Uri{} = proxy) do
+    proxy
+    |> mark_peer_proxy()
+    |> resolve(ignore_global_proxy: true)
+  end
+
+  defp mark_peer_proxy(%SIP.Uri{} = proxy) do
+    identity = proxy.tls_identity || SIP.Transport.Selector.tls_identity(proxy)
+    %SIP.Uri{proxy | tls_identity: identity, tls_identity_source: :peer_proxy}
   end
 
   # Copy the routing of `from` onto `uri`, leaving what the URI *says* alone.
@@ -1926,6 +1939,8 @@ defmodule SIP.Session.B2bua do
         destproto: from.destproto,
         tp_module: from.tp_module,
         tp_pid: from.tp_pid,
+        tls_identity: from.tls_identity,
+        tls_identity_source: from.tls_identity_source,
         # The side travels with the routing it belongs to. `:keep` is the trunk
         # case — the R-URI stays what the caller asked for and only the routing is
         # taken from the target — and an interconnect is exactly a trunk, so
@@ -2066,7 +2081,7 @@ defmodule SIP.Session.B2bua do
     rungs = expand_targets(peer)
     resolved = %Peer{peer | resolved: rungs}
 
-    if Enum.any?(List.flatten(rungs), &match?(%SIP.Uri{destip: ip} when is_tuple(ip), &1)) do
+    if Enum.any?(List.flatten(rungs), &resolved_target?/1) do
       sip_ctx
       |> SIP.Context.appdata_set(:resolved_peer, resolved)
       |> SIP.Context.set(:lasterr, :ok)
@@ -2096,13 +2111,7 @@ defmodule SIP.Session.B2bua do
       %Peer{resolved: rungs} when is_list(rungs) ->
         rungs
         |> List.flatten()
-        |> Enum.flat_map(fn
-          %SIP.Uri{destip: ip, net_side: side} when is_tuple(ip) and not is_nil(side) ->
-            [{SIP.NetUtils.address_family(ip), side}]
-
-          _ ->
-            []
-        end)
+        |> Enum.flat_map(&resolved_profile/1)
         |> Enum.uniq()
 
       _ ->
@@ -2133,26 +2142,116 @@ defmodule SIP.Session.B2bua do
   @doc false
   @spec resolve_and_mark(%SIP.Uri{} | term()) :: %SIP.Uri{} | term()
   def resolve_and_mark(%SIP.Uri{} = uri) do
-    case SIP.Resolver.resolve(uri, false) do
-      {destip, destport} when is_tuple(destip) ->
-        %SIP.Uri{
-          uri
-          | destip: destip,
-            destport: if(destport in [nil, 0], do: uri.destport, else: destport),
-            net_side: SIP.NetUtils.net_side(destip)
-        }
+    cond do
+      # A registrar binding or an explicitly configured next hop is already a
+      # routing decision. Complete only its missing port; never send it through
+      # the global proxy or resolve its domain to a different address.
+      is_tuple(uri.destip) ->
+        mark_address(uri, uri.destip)
 
-      _ ->
-        uri
+      is_binary(uri.destip) and is_integer(uri.destport) and uri.destport > 0 ->
+        mark_named_destination(uri)
+
+      true ->
+        # Unlike resolve/2, resolve_and_add_dest/1 is proxy-aware. This is the
+        # path for targets that have not intentionally been pre-resolved.
+        case SIP.Resolver.resolve_and_add_dest(uri) do
+          %SIP.Uri{destip: destip} = resolved when is_tuple(destip) ->
+            mark_address(resolved, destip)
+
+          %SIP.Uri{destip: destip} = resolved when is_binary(destip) ->
+            mark_named_destination(resolved)
+
+          _ ->
+            uri
+        end
     end
   end
 
   def resolve_and_mark(other), do: other
 
-  # A target that already carries its destination (a registrar contact, §3.2) is
-  # taken as is — that is the whole point of storing the registration flow.
-  defp resolve(%SIP.Uri{} = uri) do
-    if SIP.Uri.has_tp_info(uri), do: uri, else: SIP.Transport.Selector.select_transport(uri)
+  defp mark_address(uri, destip) do
+    %SIP.Uri{
+      uri
+      | destip: destip,
+        destport: complete_destport(uri),
+        net_side: SIP.NetUtils.net_side(destip)
+    }
+  end
+
+  defp mark_named_destination(uri) do
+    if not is_nil(uri.net_side) do
+      uri
+    else
+      # WSS must retain its DNS name for socket2's HTTP Host header. Resolve a
+      # copy only to classify the media side; never put that tuple back into
+      # destip, which would make Host and SNI disagree.
+      if is_pid(uri.tp_pid) and Process.alive?(uri.tp_pid) do
+        %SIP.Uri{uri | net_side: SIP.NetUtils.net_side(uri.destip)}
+      else
+        case resolve_host(uri) do
+          {ip, _port} when is_tuple(ip) ->
+            %SIP.Uri{uri | net_side: SIP.NetUtils.net_side(ip)}
+
+          _ ->
+            uri
+        end
+      end
+    end
+  end
+
+  defp complete_destport(uri) do
+    if is_integer(uri.destport) and uri.destport > 0,
+      do: uri.destport,
+      else: SIP.Uri.target_port(uri)
+  end
+
+  defp resolve_host(uri) do
+    host_uri = %SIP.Uri{
+      domain: uri.destip,
+      port: complete_destport(uri),
+      scheme: uri.scheme,
+      proto: uri.proto
+    }
+
+    SIP.Resolver.resolve(host_uri, false)
+  end
+
+  defp resolved_target?(%SIP.Uri{destip: destip}) when is_tuple(destip), do: true
+
+  defp resolved_target?(%SIP.Uri{destip: destip, net_side: side})
+       when is_binary(destip) and not is_nil(side),
+       do: true
+
+  defp resolved_target?(_uri), do: false
+
+  defp resolved_profile(%SIP.Uri{destip: destip, net_side: side})
+       when is_tuple(destip) and not is_nil(side) do
+    [{SIP.NetUtils.address_family(destip), side}]
+  end
+
+  defp resolved_profile(%SIP.Uri{destip: destip, net_side: side} = uri)
+       when is_binary(destip) and not is_nil(side) do
+    case resolve_host(uri) do
+      {ip, _port} when is_tuple(ip) ->
+        [{SIP.NetUtils.address_family(ip), side}]
+
+      _ ->
+        []
+    end
+  end
+
+  defp resolved_profile(_uri), do: []
+
+  # A target that already carries a flow (a registrar contact, §3.2) is kept
+  # as-is until the transaction revalidates it. In particular, neither a dead
+  # PID nor a live WSS hostname may fall through to a launching selection here.
+  defp resolve(%SIP.Uri{} = uri, opts \\ []) do
+    if is_pid(uri.tp_pid) do
+      uri
+    else
+      SIP.Transport.Selector.select_transport(uri, opts)
+    end
   end
 
   # ── Relaying requests ───────────────────────────────────────────────────────

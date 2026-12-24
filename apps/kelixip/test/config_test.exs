@@ -684,12 +684,12 @@ defmodule Kelix.ConfigTest do
   end
 
   describe "[tls] — the outbound leg's policy" do
-    test "absent means no check: verifying a peer is an interconnect decision" do
+    test "absent means certificate and hostname verification are on" do
       assert {:ok, cfg} = Config.parse("")
-      assert cfg.tls == %{verify: false, ca: nil, cert: nil, key: nil}
+      assert cfg.tls == %{verify: true, ca: nil, cert: nil, key: nil}
     end
 
-    test "verify = true is the deliberate act, and it is explicit" do
+    test "verify = true can be stated explicitly" do
       assert {:ok, cfg} = Config.parse(~s([tls]\nverify = true))
       assert cfg.tls.verify == true
     end
@@ -731,7 +731,7 @@ defmodule Kelix.ConfigTest do
       path = Path.expand("../../../packaging/config/config.toml", __DIR__)
       assert {:ok, content} = File.read(path)
       assert {:ok, cfg} = Config.parse(content)
-      assert cfg.tls.verify == false
+      assert cfg.tls.verify == true
     end
 
     test "apply_app_env/1 is what the outbound leg actually reads" do
@@ -762,6 +762,18 @@ defmodule Kelix.ConfigTest do
 
       assert Application.get_env(:elixip2, :tls_certfile) == cert
       assert Application.get_env(:elixip2, :tls_keyfile) == key
+
+      # An upgrade that retains the old insecure value still works only as an
+      # explicit exception, and the operator is told at configuration apply time.
+      {:ok, cfg} = Config.parse(~s([tls]\nverify = false))
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert :ok = Config.apply_app_env(cfg)
+        end)
+
+      assert log =~ "verify = false disables outbound TLS/WSS"
+      assert Application.get_env(:elixip2, :tls_verify) == false
     end
   end
 
@@ -953,13 +965,14 @@ defmodule Kelix.ConfigTest do
       assert {:ok, cfg} =
                Config.parse(
                  "[database]\ndriver = \"postgres\"\nhost = \"db.example.net\"\n" <>
-                   "port = 6432\nssl_ca_cert_file = \"/ca.pem\"\n"
+                   "port = 6432\nssl_verify = false\nssl_ca_cert_file = \"/ca.pem\"\n"
                )
 
       assert cfg.database == %{
                "driver" => "postgres",
                "host" => "db.example.net",
                "port" => 6432,
+               "ssl_verify" => false,
                "ssl_ca_cert_file" => "/ca.pem"
              }
     end
@@ -978,6 +991,7 @@ defmodule Kelix.ConfigTest do
       assert {:error, msg} = Config.parse("[database]\npool_size = 8\n")
       assert msg =~ "pool_size"
       assert {:error, _} = Config.parse("[database]\nssl = \"yes\"\n")
+      assert {:error, _} = Config.parse("[database]\nssl_verify = \"yes\"\n")
     end
   end
 end

@@ -16,6 +16,9 @@ defmodule SIP.Test.B2buaTargetMarking do
 
   setup do
     previous = Application.fetch_env(:elixip2, :internal_networks)
+    SIP.Test.AppEnv.preserve_proxy()
+    Application.delete_env(:elixip2, :proxyuri)
+    Application.delete_env(:elixip2, :proxyusesrv)
 
     on_exit(fn ->
       case previous do
@@ -102,6 +105,62 @@ defmodule SIP.Test.B2buaTargetMarking do
     test "anything that is not a URI passes through" do
       assert B2bua.resolve_and_mark(:not_a_uri) == :not_a_uri
     end
+
+    test "an unresolved target uses the configured proxy and its TLS identity" do
+      Application.put_env(:elixip2, :internal_networks, [{{127, 0, 0, 0}, 8}])
+
+      proxy = %SIP.Uri{domain: "localhost", port: 5071, proto: "TLS"}
+      Application.put_env(:elixip2, :proxyuri, proxy)
+      Application.put_env(:elixip2, :proxyusesrv, false)
+
+      marked = B2bua.resolve_and_mark(uri("sip:bob@recipient.invalid:5060"))
+
+      assert marked.destip == {127, 0, 0, 1}
+      assert marked.destport == 5071
+      assert marked.destproto == "TLS"
+      assert marked.domain == "recipient.invalid"
+      assert marked.tls_identity == {:dns, "localhost"}
+      assert marked.tls_identity_source == :proxy
+      assert marked.net_side == :internal
+    end
+
+    test "a pre-resolved target keeps its address and identity despite a global proxy" do
+      proxy = %SIP.Uri{domain: "localhost", port: 5071, proto: "TLS"}
+      Application.put_env(:elixip2, :proxyuri, proxy)
+      Application.put_env(:elixip2, :proxyusesrv, false)
+
+      stored = %SIP.Uri{
+        uri("sip:bob@recipient.invalid")
+        | destip: {10, 4, 5, 6},
+          destport: 5060,
+          destproto: "TLS",
+          tls_identity: {:dns, "stored.example"},
+          tls_identity_source: :direct
+      }
+
+      marked = B2bua.resolve_and_mark(stored)
+      assert marked.destip == {10, 4, 5, 6}
+      assert marked.destport == 5060
+      assert marked.tls_identity == {:dns, "stored.example"}
+      assert marked.tls_identity_source == :direct
+    end
+
+    test "WSS keeps the proxy hostname for Host while classifying its address" do
+      Application.put_env(:elixip2, :internal_networks, [{{127, 0, 0, 0}, 8}])
+
+      proxy = %SIP.Uri{domain: "localhost", port: 8443, proto: "WSS"}
+      Application.put_env(:elixip2, :proxyuri, proxy)
+      Application.put_env(:elixip2, :proxyusesrv, false)
+
+      target = %SIP.Uri{uri("sip:bob@recipient.invalid") | proto: "WSS"}
+      marked = B2bua.resolve_and_mark(target)
+
+      assert marked.destip == "localhost"
+      assert marked.destport == 8443
+      assert marked.tls_identity == {:dns, "localhost"}
+      assert marked.tls_identity_source == :proxy
+      assert marked.net_side == :internal
+    end
   end
 
   describe "stamp_destination/2 — the side travels with the routing" do
@@ -135,6 +194,25 @@ defmodule SIP.Test.B2buaTargetMarking do
 
       assert stamped.net_side == nil
     end
+
+    test "the TLS identity and its provenance travel with the destination" do
+      target = %SIP.Uri{
+        uri("sip:trunk@proxy.example")
+        | destip: "proxy.example",
+          destport: 8443,
+          destproto: "WSS",
+          tls_identity: {:dns, "proxy.example"},
+          tls_identity_source: :proxy,
+          net_side: :internal
+      }
+
+      stamped = B2bua.stamp_destination(uri("sip:bob@recipient.example"), target)
+      assert stamped.domain == "recipient.example"
+      assert stamped.destip == "proxy.example"
+      assert stamped.destproto == "WSS"
+      assert stamped.tls_identity == {:dns, "proxy.example"}
+      assert stamped.tls_identity_source == :proxy
+    end
   end
 
   describe "b2bua_resolve/1 and what an unresolved peer means" do
@@ -152,6 +230,18 @@ defmodule SIP.Test.B2buaTargetMarking do
       assert %Peer{resolved: [[target]]} = SIP.Context.appdata_get(out, :resolved_peer)
       assert target.destip == {127, 0, 0, 1}
       assert target.net_side == :internal
+    end
+
+    test "a resolved WSS name remains usable for media profiling" do
+      Application.put_env(:elixip2, :internal_networks, [{{127, 0, 0, 0}, 8}])
+
+      peer = %Peer{uris: [%SIP.Uri{uri("sip:bob@localhost:8443") | proto: "WSS"}]}
+      out = B2bua.do_resolve_peer(ctx(), peer)
+
+      assert out.lasterr == :ok
+      assert %Peer{resolved: [[target]]} = SIP.Context.appdata_get(out, :resolved_peer)
+      assert target.destip == "localhost"
+      assert B2bua.resolved_profiles(out) == [{:ipv4, :internal}]
     end
 
     test "the profiles a resolved peer needs, deduplicated" do

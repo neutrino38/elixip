@@ -31,7 +31,9 @@ defmodule SIP.Test.WSSMaxSizeTest do
 
     Application.put_env(:elixip2, :max_message_size, @limit)
     Application.put_env(:elixip2, :wss_keepalive_period, 0)
-    Application.delete_env(:elixip2, :tls_verify)
+    # These framing tests use the repository's self-signed certificate. Keep the
+    # insecure exception local to them; production and the default tests verify.
+    Application.put_env(:elixip2, :tls_verify, false)
 
     on_exit(fn ->
       restore(:max_message_size, previous[:max_message_size])

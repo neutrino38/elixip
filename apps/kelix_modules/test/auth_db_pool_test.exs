@@ -22,9 +22,10 @@ defmodule Kelix.Mod.AuthDbPoolTest do
     "table" => "os_subscriber"
   }
 
+  @ca Path.expand("../../elixip2/certs/certificate.pem", __DIR__)
+
   # probes that answer without touching the network
   defp accepting(), do: [probe: fn _config, _opts -> :ok end]
-  defp refusing(), do: [probe: fn _config, _opts -> {:error, :nope} end]
 
   # a server that speaks no TLS: the TLS attempt is refused, the cleartext one works
   defp tls_less() do
@@ -38,26 +39,54 @@ defmodule Kelix.Mod.AuthDbPoolTest do
   defp allowing_insecure(block \\ @block),
     do: Map.put(block, "allow_insecure_db_connection", true)
 
+  defp allowing_unverified(block \\ @block), do: Map.put(block, "ssl_verify", false)
+
   describe "negotiate/2 — TLS is tried first, always" do
-    test "a block that says nothing about TLS still gets an encrypted link" do
-      assert {:tls_unverified, opts} = Pool.negotiate(@block, accepting())
-      assert Keyword.has_key?(opts, :ssl)
+    test "the default verifies the chain and hostname against the public Certifi bundle" do
+      assert {:tls_verified, opts} = Pool.negotiate(@block, accepting())
+      ssl = Keyword.fetch!(opts, :ssl)
+      assert ssl[:verify] == :verify_peer
+      assert ssl[:cacerts] == :certifi.cacerts()
+      assert ssl[:cacerts] != []
+      refute Keyword.has_key?(ssl, :cacertfile)
+      assert ssl[:server_name_indication] == ~c"db.example.com"
+      assert ssl[:customize_hostname_check][:match_fun]
     end
 
-    test "ssl_ca_cert_file is what makes the server verified, not merely encrypted" do
-      config = Map.put(@block, "ssl_ca_cert_file", "/etc/pki/ca.pem")
+    test "a private CA replaces the public bundle instead of being unioned with it" do
+      config = Map.put(@block, "ssl_ca_cert_file", @ca)
 
       assert {:tls_verified, opts} = Pool.negotiate(config, accepting())
       ssl = Keyword.fetch!(opts, :ssl)
       assert ssl[:verify] == :verify_peer
-      assert ssl[:cacertfile] == "/etc/pki/ca.pem"
-      # the hostname the certificate is checked against is the one we dial
+      assert ssl[:cacertfile] == @ca
+      refute Keyword.has_key?(ssl, :cacerts)
       assert ssl[:server_name_indication] == ~c"db.example.com"
     end
 
-    test "without a CA file the link is encrypted but the server is NOT authenticated" do
-      assert {:tls_unverified, opts} = Pool.negotiate(@block, accepting())
-      assert Keyword.fetch!(opts, :ssl)[:verify] == :verify_none
+    test "ssl_verify = false is the separate, explicit unverified-TLS exception" do
+      assert {:tls_unverified, opts} = Pool.negotiate(allowing_unverified(), accepting())
+      assert Keyword.fetch!(opts, :ssl) == [verify: :verify_none]
+    end
+
+    test "allow_insecure_db_connection alone does not disable certificate verification" do
+      assert {:tls_verified, opts} = Pool.negotiate(allowing_insecure(), accepting())
+      assert Keyword.fetch!(opts, :ssl)[:verify] == :verify_peer
+    end
+
+    test "invalid verification and CA values fail closed" do
+      for invalid <- [nil, "false", :yes, 0] do
+        config = Map.put(@block, "ssl_verify", invalid)
+
+        assert_raise ArgumentError, ~r/ssl_verify must be true or false/, fn ->
+          Pool.negotiate(config, accepting())
+        end
+      end
+
+      for invalid <- ["/no/such/ca.pem", 123] do
+        config = Map.put(@block, "ssl_ca_cert_file", invalid)
+        assert_raise ArgumentError, fn -> Pool.negotiate(config, accepting()) end
+      end
     end
 
     test "the TLS options use MyXQL's current spelling (a list under :ssl)" do
@@ -72,8 +101,8 @@ defmodule Kelix.Mod.AuthDbPoolTest do
   describe "negotiate/2 — the cleartext fallback is gated" do
     test "a server that refuses TLS gets no fallback without the key: TLS is kept" do
       # …and every authentication then answers 500, which is the secure outcome.
-      assert {:tls_unverified, opts} = Pool.negotiate(@block, tls_less())
-      assert Keyword.has_key?(opts, :ssl)
+      assert {:tls_verified, opts} = Pool.negotiate(@block, tls_less())
+      assert Keyword.fetch!(opts, :ssl)[:verify] == :verify_peer
     end
 
     test "allow_insecure_db_connection takes the fallback when the server really refuses TLS" do
@@ -81,11 +110,54 @@ defmodule Kelix.Mod.AuthDbPoolTest do
       refute Keyword.has_key?(opts, :ssl)
     end
 
-    test "a base answering on NEITHER transport keeps TLS — it is unreachable, not TLS-less" do
-      # The transport is decided once, at start: downgrading here would turn a
-      # transient outage into a permanent cleartext link.
-      assert {:tls_unverified, opts} = Pool.negotiate(allowing_insecure(), refusing())
-      assert Keyword.has_key?(opts, :ssl)
+    test "an indeterminate failure keeps TLS and never probes cleartext" do
+      probe = [
+        probe: fn _config, opts ->
+          if Keyword.has_key?(opts, :ssl) do
+            {:error, :timeout}
+          else
+            flunk("an indeterminate TLS failure triggered a cleartext probe")
+          end
+        end
+      ]
+
+      assert {:tls_verified, opts} = Pool.negotiate(allowing_insecure(), probe)
+      assert Keyword.fetch!(opts, :ssl)[:verify] == :verify_peer
+    end
+
+    test "CA and hostname failures never fall back, even with the insecure flag" do
+      reasons = [
+        {:tls_alert, {:unknown_ca, ~c"unknown CA"}},
+        {:tls_alert, {:bad_certificate, ~c"hostname_check_failed"}}
+      ]
+
+      for reason <- reasons do
+        probe = [
+          probe: fn _config, opts ->
+            if Keyword.has_key?(opts, :ssl) do
+              {:error, reason}
+            else
+              flunk("a certificate validation failure triggered a cleartext probe")
+            end
+          end
+        ]
+
+        assert {:tls_verified, opts} = Pool.negotiate(allowing_insecure(), probe)
+        assert Keyword.fetch!(opts, :ssl)[:verify] == :verify_peer
+      end
+    end
+
+    test "Postgrex's explicit ssl-not-available answer can take the consented fallback" do
+      config = allowing_insecure(Map.put(@block, "driver", "postgres"))
+      reason = %Postgrex.Error{message: "ssl not available"}
+
+      probe = [
+        probe: fn _config, opts ->
+          if Keyword.has_key?(opts, :ssl), do: {:error, reason}, else: :ok
+        end
+      ]
+
+      assert {:cleartext_fallback, []} = Pool.negotiate(config, probe)
     end
 
     test "ssl = false is cleartext by configuration, and probes nothing at all" do
@@ -121,17 +193,26 @@ defmodule Kelix.Mod.AuthDbPoolTest do
     end
   end
 
-  describe "validate_config/1 — one gate to a cleartext link" do
-    test "accepts the key" do
+  describe "validate_config/1 — separate gates for cleartext and unverified TLS" do
+    test "accepts each explicit exception" do
       assert AuthDb.validate_config(allowing_insecure()) == :ok
+      assert AuthDb.validate_config(allowing_unverified()) == :ok
       assert AuthDb.validate_config(Map.put(@block, "allow_insecure_db_connection", false)) == :ok
     end
 
-    test "rejects a non-boolean (TOML has no bare `yes`)" do
-      assert {:error, reason} =
-               AuthDb.validate_config(Map.put(@block, "allow_insecure_db_connection", "yes"))
+    test "rejects non-boolean values (TOML has no bare `yes`)" do
+      for key <- ["allow_insecure_db_connection", "ssl_verify"] do
+        assert {:error, reason} = AuthDb.validate_config(Map.put(@block, key, "yes"))
+        assert reason =~ "#{key} must be a boolean"
+      end
+    end
 
-      assert reason =~ "allow_insecure_db_connection must be a boolean"
+    test "a CA must be readable and a readable CA is accepted" do
+      assert {:error, reason} =
+               AuthDb.validate_config(Map.put(@block, "ssl_ca_cert_file", "/no/such/ca.pem"))
+
+      assert reason =~ "not a readable file"
+      assert AuthDb.validate_config(Map.put(@block, "ssl_ca_cert_file", @ca)) == :ok
     end
 
     test "refuses ssl = false unless the insecure key confirms it" do
@@ -183,8 +264,8 @@ defmodule Kelix.Mod.AuthDbPoolTest do
       assert d.table == "os_subscriber"
       assert d.driver == :mysql
       assert d.tls == true
-      assert d.certificate == "verified"
-      assert d.transport == "TLS, server certificate verified"
+      assert d.certificate == "required"
+      assert d.transport == "TLS, server certificate and hostname verification required"
       assert d.pool_size == 4
       assert d.query_timeout_ms == 5_000
     end
@@ -206,8 +287,10 @@ defmodule Kelix.Mod.AuthDbPoolTest do
 
       assert configured =~ "ssl = false"
 
-      assert %{tls: true, certificate: "not verified"} =
-               Pool.descriptor(@block, :tls_unverified)
+      assert %{tls: true, certificate: "disabled", transport: unverified} =
+               Pool.descriptor(allowing_unverified(), :tls_unverified)
+
+      assert unverified =~ "ssl_verify = false"
     end
 
     test "pool_size and call_timeout_ms are reported as configured, not as defaults" do

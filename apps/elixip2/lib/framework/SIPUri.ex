@@ -2,7 +2,11 @@ defmodule SIP.Uri do
   @typedoc """
   A parsed SIP URI. `destip`/`destport`/`destproto`/`tp_module`/`tp_pid` are the
   transport info attached once the URI has been resolved or received (see
-  `has_tp_info/1`); they are nil on a freshly parsed URI.
+  `has_tp_info/1`); they are nil on a freshly parsed URI. `tls_identity` is the
+  typed DNS/IP reference identity used to authenticate an outbound TLS/WSS peer,
+  and `tls_identity_source` records whether it came directly from the URI, from
+  a global or per-peer outbound proxy, or from the service domain of an SRV lookup. Both are
+  internal routing state, never URI parameters.
 
   `params` holds the URI parameters — those *inside* the angle brackets, the
   `uri-parameters` of RFC 3261 §25.1 — and `hparams` the header field parameters
@@ -16,11 +20,14 @@ defmodule SIP.Uri do
           port: non_neg_integer() | nil,
           scheme: String.t(),
           proto: String.t(),
-          destip: tuple() | nil,
+          destip: tuple() | String.t() | nil,
           destport: non_neg_integer(),
           destproto: String.t() | nil,
           tp_module: module() | nil,
           tp_pid: pid() | nil,
+          tls_identity: {:dns, String.t()} | {:ip, tuple()} | nil,
+          tls_identity_source:
+            :direct | :proxy | :peer_proxy | {:srv, String.t() | tuple()} | nil,
           contact_host: String.t() | nil,
           params: %{optional(String.t()) => String.t() | true},
           hparams: %{optional(String.t()) => String.t() | true}
@@ -83,6 +90,15 @@ defmodule SIP.Uri do
             tp_module: nil,
             # transport PID
             tp_pid: nil,
+            # Reference identity for outbound TLS/WSS authentication. DNS stays
+            # DNS after address resolution; an IP literal stays an IP identity.
+            # The selector includes it in the flow key so two names ending at the
+            # same address cannot share a handshake authenticated for another.
+            tls_identity: nil,
+            # Why that identity is the reference: :direct, :proxy (global),
+            # :peer_proxy (B2BUA peer), or {:srv, service_domain}. The SRV
+            # service domain is retained while domain/destip move during failover.
+            tls_identity_source: nil,
             # Which side of this node's network the RESOLVED destination sits on:
             # `:internal` | `:public` | nil when nothing has classified it.
             #

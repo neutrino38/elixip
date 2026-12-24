@@ -1,15 +1,18 @@
 defmodule SIP.Test.TLSOutboundVerify do
   @moduledoc """
-  `docs/design/DESIGN-SIPSTACK.md`, "Addressing": the outbound TLS/WSS leg checks the
-  certificate it is offered.
+  Outbound TLS/WSS verifies the peer chain and its typed reference identity by
+  default. Only an explicit `false` opts out; DNS and IP identities stay distinct
+  after resolution.
 
-  Not `async`: the two keys under test are node-wide application env.
+  Not `async`: the keys under test are node-wide application env.
   """
   use ExUnit.Case, async: false
 
   alias SIP.Transport.ImplHelpers
 
   @certs Path.expand("../certs", __DIR__)
+  @loopback {127, 0, 0, 1}
+  @loopback_v6 {0, 0, 0, 0, 0, 0, 0, 1}
 
   setup do
     previous = [
@@ -29,105 +32,271 @@ defmodule SIP.Test.TLSOutboundVerify do
   defp restore(key, :error), do: Application.delete_env(:elixip2, key)
 
   describe "what the leg asks :ssl for" do
-    test "no check unless asked for: verifying a peer is an interconnect decision" do
+    test "the default checks the chain and the DNS identity, even after DNS resolution" do
       Application.delete_env(:elixip2, :tls_verify)
+      Application.delete_env(:elixip2, :tls_cacertfile)
 
-      opts = ImplHelpers.peer_verification_options(%{destdomain: "proxy.example.com"})
-
-      assert opts == [verify: false]
-    end
-
-    test "turned on, the name matched is the DOMAIN the URI named" do
-      Application.put_env(:elixip2, :tls_verify, true)
-
-      opts = ImplHelpers.peer_verification_options(%{destdomain: "proxy.example.com"})
+      opts =
+        ImplHelpers.peer_verification_options(%{
+          destdomain: {:dns, "proxy.example.com"},
+          destip: @loopback
+        })
 
       assert opts[:verify] == true
-      # RFC 5922 §7.2: the identity in the certificate is the SIP domain, never the
-      # address DNS resolved it to.
+      assert opts[:server_name] == "proxy.example.com"
+      refute Keyword.has_key?(opts, :authorities)
+    end
+
+    test "a legacy binary domain keeps the same DNS semantics for direct callers" do
+      Application.put_env(:elixip2, :tls_verify, true)
+
+      opts =
+        ImplHelpers.peer_verification_options(%{
+          destdomain: "proxy.example.com",
+          destip: @loopback
+        })
+
       assert opts[:server_name] == "proxy.example.com"
     end
 
-    test "a leg aimed at a bare address states no name" do
-      Application.put_env(:elixip2, :tls_verify, true)
+    test "only literal false opts out" do
+      Application.put_env(:elixip2, :tls_verify, false)
 
-      opts = ImplHelpers.peer_verification_options(%{destdomain: nil})
+      assert ImplHelpers.peer_verification_options(%{destdomain: {:dns, "proxy.example.com"}}) ==
+               [verify: false]
+
+      assert ImplHelpers.connect_failure_hint() == ""
+    end
+
+    test "invalid values fail closed instead of becoming verify_none" do
+      for invalid <- [nil, :yes, "false", 0] do
+        Application.put_env(:elixip2, :tls_verify, invalid)
+
+        assert_raise ArgumentError, ~r/tls_verify must be true or false/, fn ->
+          ImplHelpers.peer_verification_options(%{destdomain: {:dns, "proxy.example.com"}})
+        end
+
+        assert_raise ArgumentError, ~r/tls_verify must be true or false/, fn ->
+          ImplHelpers.connect_failure_hint()
+        end
+      end
+    end
+
+    test "an IP identity has no SNI and must match the destination" do
+      Application.delete_env(:elixip2, :tls_verify)
+
+      opts =
+        ImplHelpers.peer_verification_options(%{
+          destdomain: {:ip, @loopback},
+          destip: @loopback
+        })
 
       assert opts[:verify] == true
       refute Keyword.has_key?(opts, :server_name)
+
+      assert_raise ArgumentError, ~r/does not match destination/, fn ->
+        ImplHelpers.peer_verification_options(%{
+          destdomain: {:ip, {127, 0, 0, 2}},
+          destip: @loopback
+        })
+      end
     end
 
-    test "a configured authority is the only one trusted" do
+    test "a configured authority is readable and exclusive" do
       Application.put_env(:elixip2, :tls_verify, true)
-      Application.put_env(:elixip2, :tls_cacertfile, "/etc/pki/proxy-ca.pem")
+      ca = Path.join(@certs, "certificate.pem")
+      Application.put_env(:elixip2, :tls_cacertfile, ca)
 
-      opts = ImplHelpers.peer_verification_options(%{destdomain: "proxy.example.com"})
+      opts =
+        ImplHelpers.peer_verification_options(%{
+          destdomain: {:dns, "proxy.example.com"},
+          destip: @loopback
+        })
 
-      assert opts[:authorities] == [path: "/etc/pki/proxy-ca.pem"]
+      assert opts[:authorities] == [path: ca]
+      refute Keyword.has_key?(opts, :cacerts)
+    end
+
+    test "an invalid authority never falls back to the public bundle" do
+      Application.put_env(:elixip2, :tls_verify, true)
+
+      for invalid <- ["/no/such/ca.pem", "", nil, 123] do
+        Application.put_env(:elixip2, :tls_cacertfile, invalid)
+
+        assert_raise ArgumentError, fn ->
+          ImplHelpers.peer_verification_options(%{
+            destdomain: {:dns, "proxy.example.com"},
+            destip: @loopback
+          })
+        end
+      end
     end
   end
 
-  describe "against a real TLS server" do
-    # The repository's own certificate: self-signed, and carrying neither a CN nor
-    # a subjectAltName. Nothing can verify it, which is exactly what makes it the
-    # right peer for these two tests.
-    defp tls_server() do
-      {:ok, listener} =
-        :ssl.listen(0, [
-          :binary,
-          {:active, false},
-          {:reuseaddr, true},
-          {:ip, {127, 0, 0, 1}},
-          {:certfile, Path.join(@certs, "certificate.pem")},
-          {:keyfile, Path.join(@certs, "private_key.pem")},
-          {:versions, [:"tlsv1.2"]}
-        ])
+  # A real server whose acceptor outlives the handshake and reports the server's
+  # own verdict. This prevents a closed socket from looking like a certificate
+  # rejection for the wrong reason.
+  defp tls_server(
+         cert \\ Path.join(@certs, "certificate.pem"),
+         key \\ Path.join(@certs, "private_key.pem"),
+         ip \\ @loopback
+       ) do
+    {:ok, listener} =
+      :ssl.listen(0, [
+        :binary,
+        {:active, false},
+        {:reuseaddr, true},
+        {:ip, ip},
+        {:certfile, cert},
+        {:keyfile, key},
+        {:versions, [:"tlsv1.2"]}
+      ])
 
-      {:ok, {_ip, port}} = :ssl.sockname(listener)
+    {:ok, {_ip, port}} = :ssl.sockname(listener)
+    test = self()
 
-      # The acceptor has to OUTLIVE the handshake. A task that returns as soon as
-      # it has shaken hands owns the socket, so its exit closes the connection —
-      # and the client then fails with "closed" whatever the certificate said,
-      # which is a passing test for the wrong reason.
-      spawn(fn ->
-        with {:ok, t} <- :ssl.transport_accept(listener, 3_000),
-             do: :ssl.handshake(t, 3_000)
+    spawn(fn ->
+      result =
+        with {:ok, transport} <- :ssl.transport_accept(listener, 3_000),
+             do: :ssl.handshake(transport, 3_000)
 
-        Process.sleep(5_000)
-      end)
+      send(test, {:server_handshake, result})
+      Process.sleep(5_000)
+    end)
 
-      on_exit(fn -> :ssl.close(listener) end)
-      port
-    end
+    on_exit(fn -> :ssl.close(listener) end)
+    port
+  end
 
-    test "an unverifiable certificate is refused, and it is the certificate" do
-      Application.put_env(:elixip2, :tls_verify, true)
+  defp connect(port, identity, ip \\ @loopback) do
+    opts =
+      [versions: [:"tlsv1.2"], timeout: 3_000] ++
+        ImplHelpers.peer_verification_options(%{destdomain: identity, destip: ip})
+
+    Socket.SSL.connect(ip, port, opts)
+  end
+
+  defp close_client({:ok, socket}), do: Socket.close(socket)
+  defp close_client(_error), do: :ok
+
+  describe "against the repository's self-signed certificate" do
+    test "the default refuses it" do
+      Application.delete_env(:elixip2, :tls_verify)
       Application.delete_env(:elixip2, :tls_cacertfile)
       port = tls_server()
 
       assert {:error, :cnxerror} =
-               GenServer.start(SIP.Transport.TLS, {{127, 0, 0, 1}, port, "unit.test"})
-
-      # Named, so the test cannot pass on a closed socket or a refused port: the
-      # handshake got far enough for us to reject what was presented.
-      assert {:error, {:tls_alert, {alert, _}}} =
-               Socket.SSL.connect({127, 0, 0, 1}, tls_server(),
-                 verify: true,
-                 versions: [:"tlsv1.2"],
-                 timeout: 3_000
+               GenServer.start(
+                 SIP.Transport.TLS,
+                 {@loopback, port, {:dns, "unit.test"}}
                )
 
-      assert alert in [:bad_certificate, :unknown_ca, :handshake_failure]
+      assert_receive {:server_handshake, {:error, _reason}}, 3_000
     end
 
-    test "and accepted by default, where nothing asked for the check" do
-      Application.delete_env(:elixip2, :tls_verify)
+    test "the explicit opt-out accepts it" do
+      Application.put_env(:elixip2, :tls_verify, false)
+      Application.delete_env(:elixip2, :tls_cacertfile)
       port = tls_server()
 
       assert {:ok, pid} =
-               GenServer.start(SIP.Transport.TLS, {{127, 0, 0, 1}, port, "unit.test"})
+               GenServer.start(
+                 SIP.Transport.TLS,
+                 {@loopback, port, {:dns, "unit.test"}}
+               )
 
-      on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+      assert_receive {:server_handshake, {:ok, _socket}}, 3_000
+      GenServer.stop(pid)
+    end
+  end
+
+  describe "real certificate and hostname verification" do
+    @describetag :needs_pki
+
+    setup do
+      {:ok, pki: Elixip.Test.PKI.paths()}
+    end
+
+    test "a certificate signed by the configured CA and with the right DNS SAN is accepted", %{
+      pki: pki
+    } do
+      Application.delete_env(:elixip2, :tls_verify)
+      Application.put_env(:elixip2, :tls_cacertfile, pki.ca)
+      port = tls_server(pki.server_cert, pki.server_key)
+
+      result = connect(port, {:dns, "proxy.example.com"})
+      assert {:ok, _socket} = result
+      assert_receive {:server_handshake, {:ok, _socket}}, 3_000
+      close_client(result)
+    end
+
+    test "a valid chain with the wrong DNS SAN is refused for the hostname", %{pki: pki} do
+      Application.delete_env(:elixip2, :tls_verify)
+      Application.put_env(:elixip2, :tls_cacertfile, pki.ca)
+      port = tls_server(pki.wrong_name_cert, pki.wrong_name_key)
+
+      assert {:error, {:tls_alert, {:bad_certificate, why}}} =
+               connect(port, {:dns, "proxy.example.com"})
+
+      assert to_string(why) =~ "hostname_check_failed"
+      assert_receive {:server_handshake, {:error, _reason}}, 3_000
+    end
+
+    test "another CA is refused and no public bundle is unioned with the private CA", %{pki: pki} do
+      Application.delete_env(:elixip2, :tls_verify)
+      Application.put_env(:elixip2, :tls_cacertfile, pki.ca)
+
+      opts =
+        ImplHelpers.peer_verification_options(%{
+          destdomain: {:dns, "proxy.example.com"},
+          destip: @loopback
+        })
+
+      refute Keyword.has_key?(opts, :cacerts)
+      port = tls_server(pki.other_cert, pki.other_key)
+
+      assert {:error, {:tls_alert, {alert, why}}} =
+               connect(port, {:dns, "proxy.example.com"})
+
+      assert alert == :unknown_ca
+      assert to_string(why) =~ "Unknown CA"
+      assert_receive {:server_handshake, {:error, _reason}}, 3_000
+    end
+
+    test "the explicit opt-out accepts the wrong hostname that the default refused", %{pki: pki} do
+      Application.put_env(:elixip2, :tls_verify, false)
+      Application.put_env(:elixip2, :tls_cacertfile, pki.ca)
+      port = tls_server(pki.wrong_name_cert, pki.wrong_name_key)
+
+      result = connect(port, {:dns, "proxy.example.com"})
+      assert {:ok, _socket} = result
+      assert_receive {:server_handshake, {:ok, _socket}}, 3_000
+      close_client(result)
+    end
+
+    test "IPv4 and IPv6 literals verify their iPAddress SANs without SNI", %{pki: pki} do
+      Application.delete_env(:elixip2, :tls_verify)
+      Application.put_env(:elixip2, :tls_cacertfile, pki.ca)
+
+      for ip <- [@loopback, @loopback_v6] do
+        port = tls_server(pki.server_cert, pki.server_key, ip)
+        result = connect(port, {:ip, ip}, ip)
+        assert {:ok, _socket} = result
+        assert_receive {:server_handshake, {:ok, _socket}}, 3_000
+        close_client(result)
+      end
+    end
+
+    test "an IP certificate with no matching iPAddress SAN is refused", %{pki: pki} do
+      Application.delete_env(:elixip2, :tls_verify)
+      Application.put_env(:elixip2, :tls_cacertfile, pki.ca)
+      port = tls_server(pki.wrong_name_cert, pki.wrong_name_key)
+
+      assert {:error, {:tls_alert, {:bad_certificate, why}}} =
+               connect(port, {:ip, @loopback})
+
+      assert to_string(why) =~ "hostname_check_failed"
+      assert_receive {:server_handshake, {:error, _reason}}, 3_000
     end
   end
 
@@ -138,7 +307,11 @@ defmodule SIP.Test.TLSOutboundVerify do
         key: Application.fetch_env(:elixip2, :tls_keyfile)
       ]
 
-      Application.delete_env(:elixip2, :tls_verify)
+      # This describe tests presentation of the CLIENT certificate. The server's
+      # own repository certificate is self-signed, so server verification is an
+      # explicit opt-out here rather than a suite-wide insecure default.
+      Application.put_env(:elixip2, :tls_verify, false)
+      Application.delete_env(:elixip2, :tls_cacertfile)
 
       on_exit(fn ->
         restore(:tls_certfile, previous[:cert])
@@ -148,18 +321,13 @@ defmodule SIP.Test.TLSOutboundVerify do
       :ok
     end
 
-    # Mutual TLS as Teams Direct Routing does it: no certificate, no connection.
-    # The acceptor reports its own handshake, since a client that offers nothing
-    # may still believe it connected. It accepts any certificate presented: the
-    # repository's own cannot be verified, and the question here is whether one
-    # is presented at all.
     defp mtls_server() do
       {:ok, listener} =
         :ssl.listen(0, [
           :binary,
           {:active, false},
           {:reuseaddr, true},
-          {:ip, {127, 0, 0, 1}},
+          {:ip, @loopback},
           {:certfile, Path.join(@certs, "certificate.pem")},
           {:keyfile, Path.join(@certs, "private_key.pem")},
           {:cacertfile, Path.join(@certs, "certificate.pem")},
@@ -173,8 +341,8 @@ defmodule SIP.Test.TLSOutboundVerify do
       test = self()
 
       spawn(fn ->
-        with {:ok, t} <- :ssl.transport_accept(listener, 3_000) do
-          send(test, {:server_handshake, :ssl.handshake(t, 3_000)})
+        with {:ok, transport} <- :ssl.transport_accept(listener, 3_000) do
+          send(test, {:server_handshake, :ssl.handshake(transport, 3_000)})
         end
 
         Process.sleep(5_000)
@@ -189,9 +357,14 @@ defmodule SIP.Test.TLSOutboundVerify do
       Application.put_env(:elixip2, :tls_keyfile, Path.join(@certs, "private_key.pem"))
       port = mtls_server()
 
-      _ = GenServer.start(SIP.Transport.TLS, {{127, 0, 0, 1}, port, "unit.test"})
+      assert {:ok, pid} =
+               GenServer.start(
+                 SIP.Transport.TLS,
+                 {@loopback, port, {:dns, "unit.test"}}
+               )
 
       assert_receive {:server_handshake, {:ok, _socket}}, 5_000
+      GenServer.stop(pid)
     end
 
     test "absent, the server refuses the connection" do
@@ -199,7 +372,11 @@ defmodule SIP.Test.TLSOutboundVerify do
       Application.delete_env(:elixip2, :tls_keyfile)
       port = mtls_server()
 
-      _ = GenServer.start(SIP.Transport.TLS, {{127, 0, 0, 1}, port, "unit.test"})
+      _ =
+        GenServer.start(
+          SIP.Transport.TLS,
+          {@loopback, port, {:dns, "unit.test"}}
+        )
 
       assert_receive {:server_handshake, {:error, {:tls_alert, {:handshake_failure, why}}}},
                      5_000

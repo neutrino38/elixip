@@ -2443,7 +2443,17 @@ defmodule SIP.Msg.Ops do
   # keeping its textual identity — the forwarded request must not short-circuit
   # back over the connection it arrived on.
   defp reset_uri_routing(%SIP.Uri{} = uri) do
-    %SIP.Uri{uri | destip: nil, destport: 0, destproto: nil, tp_module: nil, tp_pid: nil}
+    %SIP.Uri{
+      uri
+      | destip: nil,
+        destport: 0,
+        destproto: nil,
+        tp_module: nil,
+        tp_pid: nil,
+        tls_identity: nil,
+        tls_identity_source: nil,
+        net_side: nil
+    }
   end
 
   defp reset_uri_routing(other), do: other

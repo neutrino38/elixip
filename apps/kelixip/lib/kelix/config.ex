@@ -109,7 +109,7 @@ defmodule Kelix.Config do
             # socket. `[[listen]] cert`/`key` is the inbound side and stays there;
             # `cert`/`key` here are what we present when a peer we dial asks for a
             # client certificate (mutual TLS).
-            tls: %{verify: false, ca: nil, cert: nil, key: nil},
+            tls: %{verify: true, ca: nil, cert: nil, key: nil},
             mediaserver_pool: [],
             # The node's video encoding bitrate (kb/s): what a leg is encoded at and
             # the cap on the `b=AS:` it is answered with. One statement for both
@@ -298,6 +298,16 @@ defmodule Kelix.Config do
     # `[tls]` reaches the outbound leg here: SIP.Transport.ImplHelpers reads these
     # keys when it dials a TLS or WSS peer.
     Application.put_env(:elixip2, :tls_verify, cfg.tls.verify)
+
+    if cfg.tls.verify == false do
+      Logger.warning(
+        module: __MODULE__,
+        message:
+          "[tls] verify = false disables outbound TLS/WSS certificate and hostname " <>
+            "verification; this is an insecure exception (including when retained " <>
+            "from an older config). Set verify = true and configure ca for a private CA."
+      )
+    end
 
     case cfg.tls.ca do
       nil -> Application.delete_env(:elixip2, :tls_cacertfile)
@@ -619,6 +629,7 @@ defmodule Kelix.Config do
          {:ok, _} <- opt_string(d, "host", nil, "[database]"),
          {:ok, _} <- opt_port(d, "port", nil, "[database]"),
          {:ok, _} <- opt_bool(d, "ssl", nil, "[database]"),
+         {:ok, _} <- opt_bool(d, "ssl_verify", nil, "[database]"),
          {:ok, _} <- opt_string(d, "ssl_ca_cert_file", nil, "[database]"),
          {:ok, _} <- opt_bool(d, "allow_insecure_db_connection", nil, "[database]"),
          {:ok, _} <- opt_pos_integer(d, "connect_timeout_ms", "[database]") do
@@ -640,17 +651,14 @@ defmodule Kelix.Config do
     end
   end
 
-  # Absent means no checking. Verifying a peer presumes an authority both sides
-  # agreed on, which is an interconnect decision and not something a node takes on
-  # its own — turning it on is the same deliberate act as putting a client
-  # certificate on the wire. It is nonetheless the half that gives the other its
-  # worth: a listener demanding a client certificate while this side checks nothing
-  # is theatre.
+  # Verification is the secure default. A private CA replaces the public bundle;
+  # verify = false is an explicit insecure exception and is warned about when the
+  # configuration is applied, including when an upgrade retains an old file.
   defp parse_tls(nil), do: {:ok, %__MODULE__{}.tls}
 
   defp parse_tls(%{} = t) do
     with :ok <- reject_keys(t, ~w(verify ca cert key), "[tls]"),
-         {:ok, verify} <- opt_bool(t, "verify", false, "[tls]"),
+         {:ok, verify} <- opt_bool(t, "verify", true, "[tls]"),
          {:ok, ca} <- opt_readable_file(t, "ca", "[tls]"),
          {:ok, cert} <- opt_readable_file(t, "cert", "[tls]"),
          {:ok, key} <- opt_readable_file(t, "key", "[tls]"),

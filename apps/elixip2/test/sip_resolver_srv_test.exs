@@ -104,4 +104,45 @@ defmodule SIP.Test.ResolverSrv do
       assert heavy_first < 1_000
     end
   end
+
+  describe "SRV target identity" do
+    test "the dial target changes but the authenticated service domain does not" do
+      uri = %SIP.Uri{
+        domain: "service.example",
+        proto: "TLS",
+        destip: {192, 0, 2, 10},
+        destport: 5061,
+        tp_module: SIP.Transport.TLS,
+        tp_pid: self()
+      }
+
+      assert {:ok, [target]} =
+               Resolver.srv_targets_from_records(uri, [
+                 {0, 1, 5061, ~c"host.provider.net"}
+               ])
+
+      assert target.domain == "host.provider.net"
+      assert target.port == 5061
+      assert target.tls_identity == {:dns, "service.example"}
+      assert target.tls_identity_source == {:srv, "service.example"}
+      assert target.destip == nil
+      assert target.tp_pid == nil
+      assert target.tp_module == nil
+    end
+
+    test "an explicit outbound proxy identity wins over the SRV service" do
+      uri = %SIP.Uri{
+        domain: "service.example",
+        proto: "TLS",
+        tls_identity: {:dns, "proxy.example"},
+        tls_identity_source: :proxy
+      }
+
+      assert {:ok, [target]} =
+               Resolver.srv_targets_from_records(uri, [{0, 1, 5061, ~c"host.provider.net"}])
+
+      assert target.tls_identity == {:dns, "proxy.example"}
+      assert target.tls_identity_source == :proxy
+    end
+  end
 end

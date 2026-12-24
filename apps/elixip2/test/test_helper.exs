@@ -240,7 +240,9 @@ defmodule SIP.Test.Journal do
   defp diagrams, do: Path.wildcard("*.puml")
 end
 
-ExUnit.start(exclude: [:skip])
+Code.require_file("support/test_pki.exs", __DIR__)
+
+ExUnit.start(exclude: if(Elixip.Test.PKI.available?(), do: [:skip], else: [:skip, :needs_pki]))
 
 SIP.Test.Journal.setup()
 

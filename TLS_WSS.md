@@ -29,9 +29,10 @@ openssl req -x509 -newkey rsa:2048 -nodes \
   -subj   "/C=FR/ST=Isere/L=Grenoble/O=Elixip/CN=localhost"
 ```
 
-> Self-signed certificates are **not trusted by default** by remote peers. They are
-> suitable for local testing and interoperability tests with `verify: :verify_none`,
-> but must be replaced by a CA-signed certificate in production.
+> Self-signed certificates are **not trusted by default** by remote peers. For a
+> local test, each client must explicitly trust that certificate as its CA or set
+> the documented `:tls_verify = false` exception in its own scenario/application
+> env. Production peers must use a CA-signed certificate and keep verification on.
 
 ### Obtaining a CA-signed certificate (production)
 
@@ -62,6 +63,14 @@ config :elixip2,
   # Path to the unencrypted PEM private key.
   tls_keyfile: "/etc/elixip/certs/private_key.pem",
 
+  # Outbound TLS/WSS chain + reference-identity verification (secure default).
+  # Only literal false opts out; any other non-boolean value fails closed.
+  tls_verify: true,
+
+  # Optional private CA for outbound peers. It REPLACES the Certifi public
+  # bundle; never combine it with that bundle. Must be a readable PEM file.
+  # tls_cacertfile: "/etc/elixip/certs/interconnect-ca.pem",
+
   # Maximum simultaneous inbound TLS connections (default: 100).
   tls_max_connections: 200,
 
@@ -75,6 +84,52 @@ config :elixip2,
 
 > The `tls_certfile` and `tls_keyfile` keys are used both by the **TLS listener**
 > (`TLSListener.init/1`) and by the **outbound TLS client** (`ImplHelpers.connect/2`).
+
+### Outbound verification and flow identity
+
+Outbound TLS and WSS verify the certificate chain **and the reference identity** by
+default. Without `tls_cacertfile`, socket2 uses its Certifi public bundle. A
+readable `tls_cacertfile` trusts that private CA **only**; the public bundle is not
+silently unioned with it. Only `tls_verify: false` disables verification, and it is
+an explicit insecure exception, not a compatibility default.
+
+The identity is typed as `{:dns, name}` or `{:ip, address}`. It belongs to the
+outbound proxy when one is configured, otherwise to the original SIP domain (also
+when SRV located the address). DNS remains DNS after resolution and is sent as SNI.
+An IP literal sends no SNI and must match an `iPAddress` SAN.
+
+`SIP.Uri.tls_identity_source` records the provenance (`:direct`, `:proxy`, or
+`{:srv, service_domain}`). The selector stamps this metadata on selected URIs and
+rechecks it when a cached flow is reused; B2BUA and in-dialog request copies keep
+it with the destination. Thus an SRV target cannot replace the service identity,
+and changing the configured global proxy invalidates the old flow. `SIP.Transac`
+revalidates every cached reliable flow before each new transaction; TLS/WSS also
+recheck identity, provenance and trust policy. Only listener-accepted,
+unregistered inbound flows are exempt.
+
+The flow-reuse key contains the destination, typed identity, provenance
+(`:direct`, `:proxy` (global), `:peer_proxy` (per-peer B2BUA), or `{:srv, service_domain}`), and verification policy,
+including a fingerprint of the CA contents (not just its path). A provenance
+change therefore cannot share a PID with an earlier direct/SRV/proxy flow, and
+rotating a private CA at the same path cannot reuse a handshake opened under the
+old trust store. When a transaction revalidates a cached reliable flow,
+`reselect_transport/1` refuses the request if the original PID has died; this
+path never launches a replacement connection. For WSS, a DNS identity requires
+a DNS destination: an IP tuple plus DNS SNI is refused because socket2 derives
+the HTTP `Host` header from the dial address. WSS resolution therefore retains
+the hostname instead of replacing it with an A/AAAA tuple.
+
+A standalone `elixipp` escript does not evaluate `config/runtime.exs`. A test
+scenario that needs a private CA or the insecure exception sets it explicitly
+before dialling:
+
+```elixir
+# Private interconnect CA (preferred):
+Application.put_env(:elixip2, :tls_cacertfile, "/etc/elixip/certs/interconnect-ca.pem")
+
+# OR, only for a self-signed local test, the explicit insecure exception:
+Application.put_env(:elixip2, :tls_verify, false)
+```
 
 ### Per-listener override (tests and programmatic use)
 
@@ -147,8 +202,10 @@ Elixir. Verify the paths and file permissions.
 
 ### Handshake timeout / `tls_alert`
 
-- Self-signed cert rejected by client: use `verify: :verify_none` in the client, or add
-  the cert to the client's CA store.
+- Self-signed cert rejected by client: configure its CA explicitly with
+  `tls_cacertfile`, or set `tls_verify: false` only for the documented local-test
+  exception. Check the DNS SAN (or `iPAddress` SAN for an IP literal); a trusted
+  chain with the wrong name is still rejected and must not trigger a downgrade.
 - Version mismatch: ensure both sides support a common TLS version
   (e.g. both allow `:"tlsv1.2"`).
 - Cipher mismatch: check `tls_ciphers` on both ends.

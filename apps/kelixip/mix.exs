@@ -40,6 +40,9 @@ defmodule Kelixip.MixProject do
       {:myxql, "~> 0.7"},
       # 0.23.1 floor: fixes CVE-2026-139965 (CPU exhaustion in numeric encoding)
       {:postgrex, "~> 0.23.1"},
+      # Same public root bundle as socket2 for verified outbound SQL TLS. A
+      # private ssl_ca_cert_file replaces this store; it is never unioned with it.
+      {:certifi, "~> 2.18"},
       # REST control API (design §10.3): a Plug.Router served by Bandit.
       # 1.21.0 floor: fixes CVE-2026-155471 (local reads of Plug.Upload temp files),
       # and retains the 1.20.4 fix for CVE-2026-120287.

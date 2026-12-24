@@ -140,21 +140,18 @@ defmodule SIP.Transac do
     ruri = sipmsg.ruri
 
     cond do
+      # A cached reliable flow is never re-resolved through the launching path:
+      # even if its PID dies between two liveness checks, reselect_transport/1
+      # refuses it instead of opening a different connection. This branch must
+      # precede has_tp_info/1, which does not recognise WSS DNS hostnames.
+      is_pid(ruri.tp_pid) and reliable_transport?(ruri) ->
+        add_transport_info(sipmsg, true)
+
       not SIP.Uri.has_tp_info(ruri) ->
         add_transport_info(sipmsg)
 
       Process.alive?(ruri.tp_pid) ->
         sipmsg
-
-      apply(ruri.tp_module, :is_reliable, []) ->
-        Logger.warning(
-          module: __MODULE__,
-          message:
-            "Connected transport #{inspect(ruri.tp_module)} toward " <>
-              "#{inspect(ruri.destip)}:#{ruri.destport} is gone; its flow cannot be reopened."
-        )
-
-        :no_transport_available
 
       true ->
         Logger.info(
@@ -167,8 +164,25 @@ defmodule SIP.Transac do
     end
   end
 
-  defp add_transport_info(sipmsg) when is_req(sipmsg) do
-    case SIP.Transport.Selector.select_transport(sipmsg.ruri) do
+  defp reliable_transport?(%SIP.Uri{destproto: proto}) when proto in ["TCP", "TLS", "WS", "WSS"],
+    do: true
+
+  defp reliable_transport?(%SIP.Uri{tp_module: module}) when not is_nil(module) do
+    Code.ensure_loaded?(module) and function_exported?(module, :is_reliable, 0) and
+      apply(module, :is_reliable, [])
+  end
+
+  defp reliable_transport?(_uri), do: false
+
+  defp add_transport_info(sipmsg, reselect? \\ false) when is_req(sipmsg) do
+    selected =
+      if reselect? do
+        SIP.Transport.Selector.reselect_transport(sipmsg.ruri)
+      else
+        SIP.Transport.Selector.select_transport(sipmsg.ruri)
+      end
+
+    case selected do
       # URI resolved -> update ruri in SIP request with transport available
       ruri when is_map(ruri) ->
         Map.put(sipmsg, :ruri, ruri)

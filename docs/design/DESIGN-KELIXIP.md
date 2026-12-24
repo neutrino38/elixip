@@ -117,8 +117,11 @@ rules once, at load, rather than interpreting them per request.
 | `tag = "internal"` | the listener's subnets (auto-detected from its interface, or `networks`, which replaces the detection) join `:internal_networks` |
 | `advertise` | the public face of `addr` behind a 1:1 NAT, into `:advertise_map`. Requires an explicit `addr` of the same family |
 
-`[tls] verify` / `ca` turn on the verification of the certificate offered to the
-outbound TLS/WSS leg.
+`[tls] verify` is `true` by default: the outbound TLS/WSS leg verifies the offered
+chain and the next hop's DNS/IP identity. `ca` names an exclusive private CA;
+without it Certifi is used. `verify = false` is an explicit, logged insecure
+exception. SQL modules similarly default to `ssl_verify = true`, with a separate
+`allow_insecure_db_connection` gate that never disables certificate verification.
 
 ---
 

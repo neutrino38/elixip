@@ -320,8 +320,9 @@ password_hash = "md5"               # md5 | sha256
 
 pool_size          = 4              # DB connections; 1 serialises every REGISTER
 connect_timeout_ms = 5000
-ssl                = false          # TLS to the database
-ssl_ca_cert_file   = ""             # with a CA the server cert is verified; without, it is not
+ssl                = true           # TLS is tried first anyway
+ssl_verify         = true           # certificate + hostname; false is an insecure opt-out
+ssl_ca_cert_file   = ""             # private CA only; empty uses the Certifi public bundle
 ```
 
 > `ha1` vs `ha1b` must match how your UAs authenticate: `ha1` when they send a
@@ -346,10 +347,17 @@ block wins. Optional; absent, each module block says everything itself.
 | `driver` | `mysql` \| `postgres` | SQL engine |
 | `host` | string | Database host |
 | `port` | 1..65535 | Database port |
-| `ssl` | bool | `false` asks for cleartext outright |
-| `ssl_ca_cert_file` | path | CA that must sign the server certificate |
-| `allow_insecure_db_connection` | bool | Accept a cleartext link when the server refuses TLS |
+| `ssl` | bool | `false` asks for cleartext outright and needs the insecure flag below |
+| `ssl_verify` | bool | `true` by default: verify the chain and DNS hostname/IP SAN; `false` is an explicit encrypted-but-unverified exception |
+| `ssl_ca_cert_file` | path | Private CA that replaces the Certifi public bundle; never unioned with it |
+| `allow_insecure_db_connection` | bool | Accept cleartext only after an explicit TLS refusal; never disables `ssl_verify` |
 | `connect_timeout_ms` | integer, > 0 | Upper bound on establishing one connection |
+
+With no private CA, SQL TLS trusts the Certifi bundle shipped with the release and
+checks the database hostname. An IP literal disables SNI and is checked against an
+`iPAddress` SAN explicitly. Automatic cleartext fallback requires both the
+insecure flag and an explicit `server_does_not_support_ssl` / `ssl not available`
+answer; CA, hostname and indeterminate errors never downgrade the connection.
 
 `database`, `username` and `password` are refused here: every module connects
 with an account of its own. `pool_size` is refused too — it sizes one module's
@@ -581,23 +589,32 @@ receives: the inbound side is the `cert` and `key` of a `[[listen]]`.
 
 | Key | Type | Default | |
 |---|---|---|---|
-| `verify` | bool | `false` | Verify the called peer's certificate |
-| `ca` | path | — | Trust this authority only; absent, the public store is used |
+| `verify` | bool | `true` | Verify the called peer's certificate **and reference identity**; `false` is an explicit insecure exception |
+| `ca` | path | — | Trust this private authority only; absent, the Certifi public bundle is used |
 | `cert` | path | — | Client certificate presented when a called peer asks for one (mutual TLS) |
 | `key` | path | — | Private key of `cert` |
 
-Verifying a peer supposes an authority both sides have accepted: that is an
-interconnection agreement, not a socket setting. `verify` is therefore turned on
-knowingly, exactly as a client certificate is installed knowingly.
+Verification is the secure default. A named `ca` replaces the public bundle; the
+two are never unioned. Setting `verify = false` disables both chain and hostname
+verification and is logged as an insecure exception when the configuration is
+applied. In particular, an upgrade that retains the old `false` default must be
+migrated to `true` (and to `ca` for a private interconnect), not silently kept.
 
-**Turn it on at the same time as the inbound side.** A server demanding a client
-certificate while its own outbound client verifies none protects nothing: the
-mutual guarantee is worth what its weakest direction is worth.
+**Keep both directions verified.** A server demanding a client certificate while
+its own outbound client verifies none protects nothing: the mutual guarantee is
+worth what its weakest direction is worth.
 
-The name verified is the **SIP domain** of the called URI (RFC 5922 §7.2), not
-the address DNS returned. A target named by a bare address therefore has no name
-to verify: its certificate must carry that address in an `iPAddress` SAN, which
-almost no SIP certificate does.
+The reference identity is the **next hop**: the outbound proxy domain when one is
+configured, otherwise the original SIP domain (RFC 5922 §7.2), not the address DNS
+returned. DNS remains a DNS identity after resolution. `tls_identity_source`
+keeps the direct/global-proxy/per-peer-proxy/SRV provenance through B2BUA and
+in-dialog copies; an SRV
+target never replaces the service identity. Flow reuse includes this identity,
+the verification policy and a fingerprint of the CA contents, so a handshake for
+another name, policy or rotated trust store cannot be reused. A target named by
+an IP literal has no DNS SNI; its certificate must carry that address in an
+`iPAddress` SAN. WSS keeps a DNS destination for its HTTP `Host` and refuses an
+IP tuple paired with a DNS identity.
 
 `cert` and `key` go together. Without them the node presents no certificate,
 and a peer that demands one closes the connection: Microsoft Teams Direct Routing

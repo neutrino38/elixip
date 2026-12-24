@@ -113,10 +113,15 @@ The connection keys are those of every SQL module; each may come from a
 | `pool_size` | integer | `4` | Connections kept open |
 | `connect_timeout_ms` | integer | `5000` | Upper bound on establishing one connection |
 | `call_timeout_ms` | integer | `5000` | Upper bound on one query (ms) |
-| `ssl_ca_cert_file` | string | — | CA that must sign the server certificate |
+| `ssl_verify` | boolean | `true` | Verify the certificate chain and DNS hostname/IP SAN; `false` is an explicit encrypted-but-unverified exception |
+| `ssl_ca_cert_file` | string | — | Readable private CA replacing the Certifi public bundle, never unioned with it |
 | `ssl` | boolean | — | `false` asks for cleartext, and needs the key below |
-| `allow_insecure_db_connection` | boolean | `false` | Accept a cleartext link |
+| `allow_insecure_db_connection` | boolean | `false` | Accept cleartext only after an explicit TLS refusal; does not disable `ssl_verify` |
 | `lease` | integer | `300` | Seconds a flush holds a recipient's messages; past it, another node may take them |
+
+TLS verification and the two separate insecure exceptions are the same as for
+[`auth_db`](auth_db.md#tls-first-cleartext-only-when-the-block-says-so): CA and
+hostname failures never trigger a cleartext fallback.
 
 `[module.silo.defaults]`:
 

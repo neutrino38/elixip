@@ -213,10 +213,13 @@ elixipp --listen wss:5065 --tls-cert certs/cert.pem --tls-key certs/key.pem uas_
 
 Generating a self-signed pair, mutual TLS, cipher suites and the operational
 guidance: **[TLS_WSS.md](TLS_WSS.md)**. As a **client**, `elixipp` needs no
-certificate of its own (it does not verify the server's either, by default), so
-dialling a TLS or WSS proxy works with nothing but the URI. Connection caps default
-to 100 per protocol (`:tcp_max_connections`, `:tls_max_connections`,
-`:wss_max_connections` in `config/config.exs`).
+certificate of its own, but it **does verify the server's chain and next-hop
+identity by default**, using Certifi. A private CA or a self-signed test exception
+must be configured explicitly by the scenario (`:tls_cacertfile` or
+`:tls_verify = false`; see TLS_WSS.md): the standalone escript does not evaluate
+`config/runtime.exs`. Connection caps default to 100 per protocol
+(`:tcp_max_connections`, `:tls_max_connections`, `:wss_max_connections` in
+`config/config.exs`).
 
 Internals, if you need them: [docs/design/DESIGN-SIPSTACK.md#34-listeners](docs/design/DESIGN-SIPSTACK.md#34-listeners),
 [docs/design/DESIGN-SIPSTACK.md#34-listeners](docs/design/DESIGN-SIPSTACK.md#34-listeners).
@@ -307,7 +310,9 @@ with `loopback.json` pointing the client at the local registrar:
 
 For TCP, TLS or WSS, add the transport to the proxy URI
 (`"sip:127.0.0.1:5060;transport=tcp"`, `;transport=tls`, `;transport=wss`) and give
-the server its certificate.
+the server its certificate. For TLS/WSS the client also trusts that certificate's
+CA explicitly (or uses the documented test-only `:tls_verify = false` exception);
+an IP-literal proxy needs a certificate with a matching `iPAddress` SAN.
 
 ## Command-line options
 
