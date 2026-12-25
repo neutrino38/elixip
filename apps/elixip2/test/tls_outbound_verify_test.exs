@@ -181,6 +181,7 @@ defmodule SIP.Test.TLSOutboundVerify do
 
   describe "against the repository's self-signed certificate" do
     test "the default refuses it" do
+      SIP.Test.SecuritySink.install()
       Application.delete_env(:elixip2, :tls_verify)
       Application.delete_env(:elixip2, :tls_cacertfile)
       port = tls_server()
@@ -192,6 +193,15 @@ defmodule SIP.Test.TLSOutboundVerify do
                )
 
       assert_receive {:server_handshake, {:error, _reason}}, 3_000
+
+      # HIGH-04: the refusal of an unverifiable certificate is what a MITM or
+      # a hijacked destination looks like from here, and it is an incident.
+      assert_receive {:incident, incident}, 1_000
+      assert incident.type == :transport_error
+      assert incident.reason == :tls_verify
+      assert incident.proto == "TLS"
+      assert incident.src == @loopback
+      assert incident.port == port
     end
 
     test "the explicit opt-out accepts it" do
@@ -240,6 +250,30 @@ defmodule SIP.Test.TLSOutboundVerify do
 
       assert to_string(why) =~ "hostname_check_failed"
       assert_receive {:server_handshake, {:error, _reason}}, 3_000
+    end
+
+    test "the transport reports a refused hostname as an incident", %{pki: pki} do
+      SIP.Test.SecuritySink.install()
+      Application.delete_env(:elixip2, :tls_verify)
+      Application.put_env(:elixip2, :tls_cacertfile, pki.ca)
+      port = tls_server(pki.wrong_name_cert, pki.wrong_name_key)
+
+      assert {:error, :cnxerror} =
+               GenServer.start(
+                 SIP.Transport.TLS,
+                 {@loopback, port, {:dns, "proxy.example.com"}}
+               )
+
+      assert_receive {:server_handshake, {:error, _reason}}, 3_000
+
+      # HIGH-04: same refusal one layer up — through the transport's own
+      # connect, the incident is what makes it visible in security.log.
+      assert_receive {:incident, incident}, 1_000
+      assert incident.type == :transport_error
+      assert incident.reason == :tls_verify
+      assert incident.proto == "TLS"
+      assert incident.src == @loopback
+      assert incident.port == port
     end
 
     test "another CA is refused and no public bundle is unioned with the private CA", %{pki: pki} do

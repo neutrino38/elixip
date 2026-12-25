@@ -289,6 +289,8 @@ defmodule SIP.Test.TransportSelector do
     end
 
     test "an outbound tp_pid cannot be reassigned to another TLS identity" do
+      SIP.Test.SecuritySink.install()
+
       assert %SIP.Uri{tp_pid: pid} =
                selected = Selector.select_transport(tls_uri("one.example", 46_004))
 
@@ -296,6 +298,15 @@ defmodule SIP.Test.TransportSelector do
 
       tampered = %{selected | tls_identity: {:dns, "other.example"}}
       assert Selector.select_transport(tampered) == :invalidtransport
+
+      # HIGH-04: the refused reassignment is an identity_mismatch incident —
+      # the refused handshake stays named in security.log, not only refused.
+      assert_receive {:incident, incident}, 1_000
+      assert incident.type == :transport_error
+      assert incident.reason == :identity_mismatch
+      assert incident.proto == "TLS"
+      assert incident.src == {192, 0, 2, 60}
+      assert incident.port == 46_004
     end
 
     test "an unregistered inbound flow remains exempt from the outbound comparison" do

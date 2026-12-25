@@ -29,6 +29,23 @@ defmodule SIP.Test.FileTransferDownloadTest do
     :ok
   end
 
+  setup do
+    # HIGH-05: every refused bound below is a security incident — collect what
+    # the downloader reports. Global sink: this module is async: false.
+    SIP.Test.SecuritySink.install()
+    :ok
+  end
+
+  # Tests share one process: an incident a previous test left in the mailbox
+  # must not be mistaken for this one's. Only tests that assert incidents flush.
+  defp clear_incidents do
+    receive do
+      {:incident, _} -> clear_incidents()
+    after
+      0 -> :ok
+    end
+  end
+
   defp start_server(handler) do
     {:ok, server} = Server.start_link(self(), handler)
 
@@ -64,6 +81,8 @@ defmodule SIP.Test.FileTransferDownloadTest do
   end
 
   test "Content-Length above the limit is refused" do
+    clear_incidents()
+
     server =
       start_server(fn _server, _method, _path, socket ->
         Server.respond(socket, 200, [], "abcdef")
@@ -71,6 +90,13 @@ defmodule SIP.Test.FileTransferDownloadTest do
 
     assert FileTransfer.download(Server.url(server, "/large"), max_bytes: 5) ==
              {:error, :too_large}
+
+    assert_receive {:incident, incident}, 1_000
+    assert incident.type == :transport_error
+    assert incident.reason == :too_large
+    assert incident.src == {127, 0, 0, 1}
+    assert is_integer(incident.port)
+    assert incident.method == "GET"
   end
 
   test "the real chunk count stops a chunked body and closes the connection" do
@@ -142,6 +168,14 @@ defmodule SIP.Test.FileTransferDownloadTest do
              max_bytes: 100,
              redirect: true
            ) == {:error, {:http, 302}}
+
+    # HIGH-05: the blocked redirect is an incident — the server tried to move
+    # us and the policy refused, which is exactly the defense firing.
+    assert_receive {:incident, incident}, 1_000
+    assert incident.type == :transport_error
+    assert incident.reason == :redirect_blocked
+    assert incident.src == {127, 0, 0, 1}
+    assert incident.method == "GET"
 
     assert_receive {:http_request, ^source, "GET", "/redirect"}, 1_000
     refute_receive {:http_request, ^target, _method, _path}, 150

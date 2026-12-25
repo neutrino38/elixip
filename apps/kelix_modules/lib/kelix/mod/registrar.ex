@@ -729,7 +729,7 @@ defmodule Kelix.Mod.Registrar do
 
   defp do_save(state, req, domain, dialog_pid, info, authorized_aor) do
     with {:ok, requested_aor} <- aor_of(req),
-         :ok <- authorize_aor(requested_aor, authorized_aor, domain),
+         :ok <- authorize_aor(requested_aor, authorized_aor, domain, req),
          aor = downcase(requested_aor.userpart),
          contacts = List.wrap(Map.get(req, :contact)) |> Enum.reject(&is_nil/1),
          header_exp = SIP.Msg.Ops.expires_header(req),
@@ -860,6 +860,31 @@ defmodule Kelix.Mod.Registrar do
         {:unregistered, granted(aor, [], 0), state}
 
       length(merged) > state.max_contacts ->
+        # HIGH-01: a binding-table flood past max_contacts is refused after a
+        # successful authentication — the abuser is known, which is exactly what
+        # the log could not say until now (this refusal previously left no line
+        # at all). Deliberately not a fail2ban reason: a misprovisioned phone
+        # with too many contacts is not an address to ban.
+        {proto, ip, port} = SIP.Msg.Ops.source_flow(req) || {nil, nil, nil}
+
+        Elixip.Security.report(%Elixip.Security.Incident{
+          type: :auth_failure,
+          src: ip,
+          port: port,
+          proto: proto,
+          method: :REGISTER,
+          realm: domain,
+          user: aor,
+          reason: :too_many_contacts
+        })
+
+        Logger.warning(
+          module: __MODULE__,
+          message:
+            "REGISTER for #{aor}@#{domain} refused: #{length(merged)} bindings exceed " <>
+              "max_contacts (#{state.max_contacts})"
+        )
+
         {:error, {403, "Too many contacts"}}
 
       true ->
@@ -1447,17 +1472,18 @@ defmodule Kelix.Mod.Registrar do
   # `:legacy_save` is used only by the legacy, already-authorized programmatic
   # forms. Authenticated scripts must name the exact AOR authorized by AuthDb;
   # requested, authorized and context domains must all match after alias folding.
-  defp authorize_aor(_requested, :legacy_save, _domain), do: :ok
+  defp authorize_aor(_requested, :legacy_save, _domain, _req), do: :ok
 
-  defp authorize_aor(%SIP.Uri{} = requested, %SIP.Uri{} = authorized, domain) do
+  defp authorize_aor(%SIP.Uri{} = requested, %SIP.Uri{} = authorized, domain, req) do
     if same_aor?(requested, authorized) and
          same_domain?(requested.domain, domain) and
          same_domain?(authorized.domain, domain),
        do: :ok,
-       else: aor_mismatch(requested, authorized)
+       else: aor_mismatch(requested, authorized, domain, req)
   end
 
-  defp authorize_aor(requested, authorized, _domain), do: aor_mismatch(requested, authorized)
+  defp authorize_aor(requested, authorized, domain, req),
+    do: aor_mismatch(requested, authorized, domain, req)
 
   defp same_aor?(
          %SIP.Uri{userpart: requested_user, domain: requested_domain},
@@ -1473,7 +1499,7 @@ defmodule Kelix.Mod.Registrar do
   defp same_domain?(left, right),
     do: normalize_domain(left) == normalize_domain(right)
 
-  defp aor_mismatch(requested, authorized) do
+  defp aor_mismatch(requested, authorized, domain, req) do
     Logger.warning(
       module: __MODULE__,
       message:
@@ -1481,8 +1507,29 @@ defmodule Kelix.Mod.Registrar do
           "authorized #{inspect(authorized)}"
     )
 
+    # HIGH-01: the registrar's AOR lock refused a save whose requested AOR is
+    # not the one AuthDb authorized for this dialog. The request arrived over
+    # the wire, so the refusal names its source like every auth-failure line.
+    {proto, ip, port} = SIP.Msg.Ops.source_flow(req) || {nil, nil, nil}
+
+    Elixip.Security.report(%Elixip.Security.Incident{
+      type: :auth_failure,
+      src: ip,
+      port: port,
+      proto: proto,
+      method: :REGISTER,
+      realm: domain,
+      user: authorized_userpart(authorized),
+      reason: :aor_mismatch
+    })
+
     {:error, {403, "Forbidden"}}
   end
+
+  # The incident names the account the dialog was actually authorized for; the
+  # mismatch detail is in the log line beside it.
+  defp authorized_userpart(%SIP.Uri{userpart: userpart}) when is_binary(userpart), do: userpart
+  defp authorized_userpart(_), do: nil
 
   defp normalize_domain(nil), do: nil
   defp normalize_domain(domain), do: domain |> fold_alias() |> downcase()

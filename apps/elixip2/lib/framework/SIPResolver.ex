@@ -325,15 +325,24 @@ defmodule SIP.Resolver do
       :proxy ->
         # A URI authenticated as a configured proxy cannot silently become a
         # direct connection when that proxy disappears from the configuration.
+        report_identity_mismatch(uri)
         :error
 
       {:srv, service} = source ->
         expected = domain_identity(service)
 
         case uri.tls_identity do
-          nil -> identity_result(expected, source)
-          ^expected -> identity_result(expected, source)
-          _ -> :error
+          nil ->
+            identity_result(expected, source)
+
+          ^expected ->
+            identity_result(expected, source)
+
+          # A poisoned SRV target rewrote the name the handshake is verified
+          # for; the stored identity wins and the resolution is refused.
+          _ ->
+            report_identity_mismatch(uri)
+            :error
         end
 
       source when source in [nil, :direct] ->
@@ -342,8 +351,23 @@ defmodule SIP.Resolver do
         identity_result(uri.tls_identity || tls_identity(uri), :direct)
 
       _ ->
+        report_identity_mismatch(uri)
         :error
     end
+  end
+
+  # HIGH-04: a TLS leg whose reference identity cannot be re-verified fails
+  # closed here, before any connection is opened. That refusal is a security
+  # event even though no socket ever existed: it is the SRV-poisoning and
+  # proxy-downgrade defense firing.
+  defp report_identity_mismatch(%SIP.Uri{} = uri) do
+    SIP.Transport.ImplHelpers.report_incident(
+      :transport_error,
+      String.upcase(SIP.Uri.get_transport(uri) || ""),
+      uri.destip,
+      uri.destport,
+      :identity_mismatch
+    )
   end
 
   defp srv_identity(%SIP.Uri{tls_identity_source: source} = uri)

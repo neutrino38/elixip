@@ -63,11 +63,21 @@ defmodule SIP.Test.TransportPreAuthTest do
   end
 
   test "an idle inbound TCP connection expires and releases its slot" do
+    SIP.Test.SecuritySink.install()
     {listener, port} = start_listener(preauth_timeout: 100)
     connect(port)
 
     assert until(fn -> count(listener) == 1 end, 1_000)
     assert until(fn -> count(listener) == 0 end, 2_000)
+
+    # HIGH-03: the expiry of an unauthenticated slot is an attack signal, and
+    # the incident names the peer that held it.
+    assert_receive {:incident, incident}, 1_000
+    assert incident.type == :transport_error
+    assert incident.reason == :preauth_timeout
+    assert incident.proto == "TCP"
+    assert incident.src == {127, 0, 0, 1}
+    assert is_integer(incident.port)
   end
 
   test "unauthenticated traffic does not re-arm the absolute deadline" do

@@ -168,19 +168,39 @@ defmodule SIP.Transport.Selector do
   # launching a flow. A direct identity is explicit routing state and survives
   # B2BUA/dialog copies; proxy and SRV identities are anchored to their current
   # service configuration, so changing either cannot silently reuse a flow.
+  #
+  # HIGH-04: :error means the identity could not be re-verified — a leg once
+  # authenticated for a proxy whose configuration no longer matches, an SRV
+  # target rewriting the name a handshake is verified for, a stored identity
+  # that no longer canonicalizes. That refusal is a security event: the flow is
+  # dropped rather than silently reassigned, and security.log carries it.
   defp canonical_tls_uri(%SIP.Uri{} = uri) do
     if tls_transport?(uri) do
       with {:ok, identity, source} <- expected_tls_identity(uri),
            :ok <- validate_canonical_destination(uri, identity) do
         {:ok, %SIP.Uri{uri | tls_identity: identity, tls_identity_source: source}}
       else
-        _ -> :error
+        _ ->
+          report_identity_mismatch(uri)
+          :error
       end
     else
       {:ok, uri}
     end
   rescue
-    ArgumentError -> :error
+    ArgumentError ->
+      report_identity_mismatch(uri)
+      :error
+  end
+
+  defp report_identity_mismatch(%SIP.Uri{} = uri) do
+    SIP.Transport.ImplHelpers.report_incident(
+      :transport_error,
+      String.upcase(uri.destproto || ""),
+      uri.destip,
+      uri.destport,
+      :identity_mismatch
+    )
   end
 
   defp expected_tls_identity(%SIP.Uri{tls_identity_source: source} = uri)
@@ -579,14 +599,33 @@ defmodule SIP.Transport.Selector do
           {:ok, uri}
 
         registered_keys ->
-          with {:ok, canonical} <- canonical_tls_uri(uri),
-               true <- not is_nil(canonical.destip),
-               true <- is_integer(canonical.destport) and canonical.destport > 0,
-               expected <- instance_name(canonical, destip_name(canonical)),
-               true <- expected in registered_keys do
-            {:ok, canonical}
-          else
-            _ -> {:error, :identity_mismatch}
+          # Canonicalisation failure has already been reported inside
+          # canonical_tls_uri; only the registry-key mismatch gets a second,
+          # distinct event below. An incomplete destination (nil destip or a
+          # non-positive port) is broken routing state, not a reassignment
+          # attempt, and stays a plain refusal.
+          case canonical_tls_uri(uri) do
+            {:ok, canonical} when is_nil(canonical.destip) ->
+              {:error, :identity_mismatch}
+
+            {:ok, canonical} when is_integer(canonical.destport) and canonical.destport > 0 ->
+              expected = instance_name(canonical, destip_name(canonical))
+
+              if expected in registered_keys do
+                {:ok, canonical}
+              else
+                # HIGH-04: a live flow whose registered instance key no longer
+                # matches this URI — the handshake was made for another name or
+                # policy. The request is refused, and the refusal is reported.
+                report_identity_mismatch(canonical)
+                {:error, :identity_mismatch}
+              end
+
+            {:ok, _incomplete} ->
+              {:error, :identity_mismatch}
+
+            :error ->
+              {:error, :identity_mismatch}
           end
       end
     else

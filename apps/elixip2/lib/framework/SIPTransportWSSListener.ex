@@ -206,6 +206,17 @@ defmodule SIP.Transport.WSSListener do
           "WSS connection limit (#{state.max_connections}) reached — rejecting inbound connection"
       )
 
+      # HIGH-03: same cap, one TLS+upgrade deadline earlier.
+      {peer_ip, peer_port} = SIP.Transport.ImplHelpers.peer_of(ssl_socket)
+
+      SIP.Transport.ImplHelpers.report_incident(
+        :transport_error,
+        "WSS",
+        peer_ip,
+        peer_port,
+        :max_connections
+      )
+
       {:reply, :rejected, state}
     else
       {peer_ip, peer_port} = SIP.Transport.ImplHelpers.peer_of(ssl_socket)

@@ -50,6 +50,10 @@ defmodule SIP.Transport.WSS do
       {:ok, start_keepalive(state)}
     rescue
       err in Socket.Error ->
+        # HIGH-04: keep the raw address for the incident below — the string
+        # form is only for the log line.
+        raw_dest_ip = dest_ip
+
         dest_ip =
           if is_tuple(dest_ip) do
             NetUtils.ip2string(dest_ip)
@@ -64,6 +68,18 @@ defmodule SIP.Transport.WSS do
             "Failed to connect socket: #{err.message}" <>
               SIP.Transport.ImplHelpers.connect_failure_hint()
         )
+
+        # HIGH-04: same verification family as the TLS transport — a refused
+        # certificate or hostname on an outbound WSS leg is a security event.
+        if tls_verification_failure?(err) do
+          SIP.Transport.ImplHelpers.report_incident(
+            :transport_error,
+            "WSS",
+            raw_dest_ip,
+            dest_port,
+            :tls_verify
+          )
+        end
 
         Logger.debug(Exception.format_stacktrace(__STACKTRACE__))
         {:stop, :cnxerror}
@@ -112,6 +128,15 @@ defmodule SIP.Transport.WSS do
       |> Map.put(:upperlayer, Keyword.get(options, :upperlayer))
 
     {:ok, SIP.Transport.PreAuth.start(state, :wss_preauth_timeout)}
+  end
+
+  # Socket.Error keeps only the formatted message, not the raw reason, so the
+  # certificate family is recognized by it: every TLS alert the verifier emits
+  # (bad/unknown/expired certificate, unknown CA, hostname check) carries one of
+  # these words, and no transport-level refusal (econnrefused, timeout, …) does.
+  defp tls_verification_failure?(%Socket.Error{message: message}) do
+    message = message || ""
+    message =~ ~r/certificate|unknown ca|hostname_check/i
   end
 
   defp inbound_state(socket, localip, localport, peer_ip, peer_port) do
@@ -252,6 +277,16 @@ defmodule SIP.Transport.WSS do
         message: "WSS pre-auth deadline expired for #{peer(state)}"
       )
 
+      # HIGH-03: pongs and CRLF keep-alives deliberately do not re-arm this
+      # deadline; expiring it is a refusal the security log must carry.
+      SIP.Transport.ImplHelpers.report_incident(
+        :transport_error,
+        "WSS",
+        state.destip,
+        state.destport,
+        :preauth_timeout
+      )
+
       {:stop, :normal, state}
     else
       {:noreply, state}
@@ -366,6 +401,19 @@ defmodule SIP.Transport.WSS do
       module: __MODULE__,
       message: "WSS connection from #{peer(state)} closed: #{inspect(reason)}"
     )
+
+    # HIGH-02: the wire layer refuses a frame or fragmented message past
+    # max_size before its payload is assembled — the peer is attacking the
+    # memory budget, not hanging up. Every other close reason stays a log line.
+    if reason == :message_too_big do
+      SIP.Transport.ImplHelpers.report_incident(
+        :invalid_packet,
+        "WSS",
+        state.destip,
+        state.destport,
+        :too_large
+      )
+    end
 
     {:stop, :normal, state}
   end

@@ -94,6 +94,11 @@ defmodule Kelix.Fail2banFilterTest do
     assert host("kelixip-scan", file_line(%Incident{@auth | reason: :bad_realm, user: nil})) ==
              "192.0.2.5"
 
+    # HIGH-01: a valid credential asserting an identity that is not its own.
+    for reason <- [:identity_mismatch, :aor_mismatch] do
+      assert host("kelixip-scan", file_line(%Incident{@auth | reason: reason})) == "192.0.2.5"
+    end
+
     domain = %Incident{
       type: :invalid_domain,
       src: {203, 0, 113, 7},
@@ -109,8 +114,11 @@ defmodule Kelix.Fail2banFilterTest do
              "203.0.113.7"
   end
 
-  test "kelixip-scan does not count a wrong password" do
+  test "kelixip-scan does not count a wrong password nor a too-large phone book" do
     assert host("kelixip-scan", file_line(@auth)) == nil
+
+    # too_many_contacts can be a misprovisioned phone, not an address to ban.
+    assert host("kelixip-scan", file_line(%Incident{@auth | reason: :too_many_contacts})) == nil
   end
 
   test "kelixip-api: the three credential failures, never a path" do
@@ -144,7 +152,27 @@ defmodule Kelix.Fail2banFilterTest do
       assert host("kelixip-packet", journal_line(%Incident{tls | reason: reason})) == "192.0.2.9"
     end
 
+    # HIGH-03: the listener-slot attacks — a connection that never
+    # authenticated, and one refused because the cap was exhausted.
+    for reason <- [:preauth_timeout, :max_connections],
+        proto <- ~w(TCP TLS WSS) do
+      line = file_line(%Incident{tls | reason: reason, proto: proto})
+      assert host("kelixip-packet", line) == "192.0.2.9", line
+    end
+
     assert host("kelixip-packet", file_line(@auth)) == nil
+  end
+
+  test "an outbound TLS verification failure is not a bannable packet line" do
+    # HIGH-04: the remote peer of a refused outbound certificate is often a
+    # legitimate server our own deployment misconfigured, or an outage — never
+    # an address fail2ban should ban on our behalf. The line still reaches
+    # security.log and the journal; the filters simply do not count it.
+    tls = %Incident{type: :transport_error, src: {192, 0, 2, 9}, port: 40001, proto: "TLS"}
+
+    for reason <- [:tls_verify, :identity_mismatch] do
+      assert host("kelixip-packet", file_line(%Incident{tls | reason: reason})) == nil
+    end
   end
 
   test "a line with no source matches no filter" do

@@ -44,6 +44,20 @@ defmodule SIP.Transport.TLS do
               SIP.Transport.ImplHelpers.connect_failure_hint()
         )
 
+        # HIGH-04: a refused certificate or hostname is the peer failing the
+        # verification the connection now requires — what a MITM or a hijacked
+        # destination looks like from here. Refused/timeout connects are the
+        # peer being down, and stay out of the security log.
+        if tls_verification_failure?(err) do
+          SIP.Transport.ImplHelpers.report_incident(
+            :transport_error,
+            "TLS",
+            dest_ip,
+            dest_port,
+            :tls_verify
+          )
+        end
+
         {:stop, :cnxerror}
     end
   end
@@ -138,6 +152,15 @@ defmodule SIP.Transport.TLS do
     end
   end
 
+  # Socket.Error keeps only the formatted message, not the raw reason, so the
+  # certificate family is recognized by it: every TLS alert the verifier emits
+  # (bad/unknown/expired certificate, unknown CA, hostname check) carries one of
+  # these words, and no transport-level refusal (econnrefused, timeout, …) does.
+  defp tls_verification_failure?(%Socket.Error{message: message}) do
+    message = message || ""
+    message =~ ~r/certificate|unknown ca|hostname_check/i
+  end
+
   # Activates the socket once the accept Task has transferred ownership.
   # Only meaningful for inbound connections; outbound sockets are already active.
   @impl true
@@ -199,6 +222,15 @@ defmodule SIP.Transport.TLS do
       Logger.warning(
         module: __MODULE__,
         message: "TLS pre-auth deadline expired for #{inspect(state.destip)}:#{state.destport}"
+      )
+
+      # HIGH-03: same slot-hold as TCP, one TLS handshake later.
+      SIP.Transport.ImplHelpers.report_incident(
+        :transport_error,
+        "TLS",
+        state.destip,
+        state.destport,
+        :preauth_timeout
       )
 
       {:stop, :normal, state}

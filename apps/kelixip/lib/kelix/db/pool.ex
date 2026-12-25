@@ -336,11 +336,11 @@ defmodule Kelix.DB.Pool do
   defp after_tls_failed(config, tls, tls_error, opts, label) do
     cond do
       not insecure_allowed?(config) ->
-        log_no_fallback(label, tls_error)
+        log_no_fallback(config, label, tls_error)
         {tls_verdict(config), tls}
 
       not tls_explicitly_refused?(tls_error) ->
-        log_no_fallback(label, tls_error)
+        log_no_fallback(config, label, tls_error)
         {tls_verdict(config), tls}
 
       run_probe(config, [], opts) == :ok ->
@@ -381,7 +381,7 @@ defmodule Kelix.DB.Pool do
     )
   end
 
-  defp log_no_fallback(label, tls_error) do
+  defp log_no_fallback(config, label, tls_error) do
     Logger.error(
       module: __MODULE__,
       message:
@@ -391,7 +391,34 @@ defmodule Kelix.DB.Pool do
           "failures never fall back. For intentional cleartext, set ssl = false with " <>
           "allow_insecure_db_connection = true in [module.#{label}] or [database]."
     )
+
+    # HIGH-04: TLS failed for a reason that is NOT the server's explicit refusal
+    # — the shape a man in the middle stripping TLS or presenting a forged
+    # certificate has. The link stays TLS and every query fails, which the
+    # operator sees; this line is what the security log and alerting see. The
+    # database host is written only when it is an address literal, like every
+    # `src` on an incident line.
+    Elixip.Security.report(%Elixip.Security.Incident{
+      type: :transport_error,
+      src: ip_literal(host(config)),
+      port: port(config),
+      proto: "SQL",
+      realm: label,
+      reason: :tls_verify
+    })
   end
+
+  # `host` as written in the configuration, or nil when it is a name rather
+  # than an address: an incident line never carries a hostname where the
+  # contract says `src` is an address.
+  defp ip_literal(host) when is_binary(host) do
+    case :inet.parse_address(String.to_charlist(host)) do
+      {:ok, ip} -> ip
+      _ -> nil
+    end
+  end
+
+  defp ip_literal(_), do: nil
 
   # ── probing ──────────────────────────────────────────────────────────────────
 

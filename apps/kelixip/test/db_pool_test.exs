@@ -9,6 +9,11 @@ defmodule Kelix.DB.PoolTest do
 
   alias Kelix.DB.Pool
 
+  # The incident sink for the HIGH-04 SQL test below.
+  defmodule Sink do
+    def take(incident), do: send(:db_pool_security_test, {:incident, incident})
+  end
+
   @block %{
     "host" => "db.example.com",
     "database" => "silo",
@@ -89,6 +94,37 @@ defmodule Kelix.DB.PoolTest do
 
       assert {:cleartext_fallback, []} = Pool.negotiate(insecure, probe: tls_less, label: "silo")
       assert {:tls_verified, _} = Pool.negotiate(@block, probe: tls_less, label: "silo")
+    end
+
+    # HIGH-04: a TLS failure that is not the server's explicit refusal is what
+    # a man in the middle stripping TLS looks like — the link stays TLS and the
+    # refusal is one incident. The configured host is a name here, so the line
+    # carries no src: an incident never writes a hostname where an address goes.
+    test "a TLS failure that is not an explicit server refusal is one incident" do
+      prev = Application.get_env(:elixip2, :security_sink)
+      Process.register(self(), :db_pool_security_test)
+      Application.put_env(:elixip2, :security_sink, {Sink, :take})
+
+      on_exit(fn ->
+        if prev,
+          do: Application.put_env(:elixip2, :security_sink, prev),
+          else: Application.delete_env(:elixip2, :security_sink)
+      end)
+
+      bad_cert = fn _config, _opts -> {:error, {:tls_alert, {:unknown_ca, ~c"Unknown CA"}}} end
+
+      assert {:tls_verified, _} = Pool.negotiate(@block, probe: bad_cert, label: "silo")
+
+      assert_received {:incident,
+                       %Elixip.Security.Incident{
+                         type: :transport_error,
+                         src: nil,
+                         proto: "SQL",
+                         realm: "silo",
+                         reason: :tls_verify
+                       }}
+
+      refute_received {:incident, _}
     end
   end
 

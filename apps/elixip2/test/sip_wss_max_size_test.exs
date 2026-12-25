@@ -41,6 +41,10 @@ defmodule SIP.Test.WSSMaxSizeTest do
       restore(:wss_keepalive_period, previous[:wss_keepalive_period])
     end)
 
+    # Every oversized refusal below is a security incident (HIGH-02); collect
+    # what the transport reports.
+    SIP.Test.SecuritySink.install()
+
     :ok
   end
 
@@ -167,6 +171,16 @@ defmodule SIP.Test.WSSMaxSizeTest do
              Socket.Web.recv(ws, timeout: 2_000)
 
     assert until(fn -> SIP.Transport.WSSListener.connection_count(listener) == 0 end, 2_000)
+
+    # HIGH-02: a frame or fragment sequence past the bound is an attack on the
+    # memory budget, and the close it earns is reported as an incident, not
+    # only logged as one more WSS hang-up.
+    assert_receive {:incident, incident}, 1_000
+    assert incident.type == :invalid_packet
+    assert incident.reason == :too_large
+    assert incident.proto == "WSS"
+    assert incident.src == {127, 0, 0, 1}
+    assert is_integer(incident.port)
   end
 
   test "an inbound frame announcing more than the limit is refused before its payload" do

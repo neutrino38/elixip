@@ -203,6 +203,18 @@ defmodule SIP.Transport.TLSListener do
           "TLS connection limit (#{state.max_connections}) reached — rejecting inbound connection"
       )
 
+      # HIGH-03: pending handshakes count in the cap, so a slowloris pre-handshake
+      # is refused here too. peer_of/1 reads a transport-accept socket.
+      {peer_ip, peer_port} = SIP.Transport.ImplHelpers.peer_of(ssl_socket)
+
+      SIP.Transport.ImplHelpers.report_incident(
+        :transport_error,
+        "TLS",
+        peer_ip,
+        peer_port,
+        :max_connections
+      )
+
       {:reply, :rejected, state}
     else
       {peer_ip, peer_port} = SIP.Transport.ImplHelpers.peer_of(ssl_socket)

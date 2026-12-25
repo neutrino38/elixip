@@ -800,9 +800,28 @@ defmodule Kelix.Mod.AuthDb do
                 "#{inspect(claimed_label(claimed))} (identity_check: #{mode})"
           )
 
-          if mode == :strict,
-            do: {:reject, 403, "Forbidden"},
-            else: allow_identity(req, identity, claimed)
+          if mode == :strict do
+            # HIGH-01: a valid digest asserting another user's AOR is the
+            # account-takeover attack itself, and this is the only place it is
+            # refused — reject/4 never sees it. Same line shape as reject/4, so
+            # one fail2ban filter reads both.
+            {proto, ip, port} = SIP.Msg.Ops.source_flow(req) || {nil, nil, nil}
+
+            Elixip.Security.report(%Elixip.Security.Incident{
+              type: :auth_failure,
+              src: ip,
+              port: port,
+              proto: proto,
+              method: req_method(req),
+              realm: identity.realm,
+              user: identity.user,
+              reason: :identity_mismatch
+            })
+
+            {:reject, 403, "Forbidden"}
+          else
+            allow_identity(req, identity, claimed)
+          end
         end
     end
   end

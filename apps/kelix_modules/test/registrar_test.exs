@@ -1027,4 +1027,80 @@ defmodule Kelix.Mod.RegistrarTest do
       assert Registrar.bindings(@domain, "carol") == []
     end
   end
+
+  # HIGH-01: the AOR lock and the contact cap are the registrar's own defenses,
+  # behind AuthDb's verdict. Their refusals name the request's source, like
+  # every auth-failure line.
+  describe "security incidents" do
+    defmodule Sink do
+      def take(incident), do: send(:registrar_security_test, {:incident, incident})
+    end
+
+    setup do
+      prev = Application.get_env(:elixip2, :security_sink)
+      Process.register(self(), :registrar_security_test)
+      Application.put_env(:elixip2, :security_sink, {Sink, :take})
+
+      on_exit(fn ->
+        if prev,
+          do: Application.put_env(:elixip2, :security_sink, prev),
+          else: Application.delete_env(:elixip2, :security_sink)
+      end)
+
+      :ok
+    end
+
+    test "an AOR mismatch is one aor_mismatch incident naming the authorized user" do
+      assert {:registered, _} = Registrar.save(register("bob", "10.0.0.9"), @domain)
+
+      attack = %{
+        register("bob", "10.0.0.9", tp_module: SIP.Transport.TCP)
+        | contact: contact_uri("alice", "10.0.0.25", nil)
+      }
+
+      assert {:error, {403, "Forbidden"}} =
+               Registrar.save_authorized(ctx(), attack, aor("alice"))
+
+      assert_received {:incident,
+                       %Elixip.Security.Incident{
+                         type: :auth_failure,
+                         src: {1, 2, 3, 4},
+                         port: 5060,
+                         proto: "TCP",
+                         method: :REGISTER,
+                         realm: @domain,
+                         user: "alice",
+                         reason: :aor_mismatch
+                       }}
+
+      refute_received {:incident, _}
+    end
+
+    test "a binding flood past max_contacts is one too_many_contacts incident" do
+      wire = [tp_module: SIP.Transport.TCP]
+
+      assert {:registered, _} = Registrar.save(register("alice", "10.0.0.1", wire), @domain)
+      assert {:registered, _} = Registrar.save(register("alice", "10.0.0.2", wire), @domain)
+      assert {:error, {403, _}} = Registrar.save(register("alice", "10.0.0.3", wire), @domain)
+
+      assert_received {:incident,
+                       %Elixip.Security.Incident{
+                         type: :auth_failure,
+                         src: {1, 2, 3, 4},
+                         port: 5060,
+                         proto: "TCP",
+                         method: :REGISTER,
+                         realm: @domain,
+                         user: "alice",
+                         reason: :too_many_contacts
+                       }}
+
+      refute_received {:incident, _}
+    end
+
+    test "a plain registration below the cap is not an incident" do
+      assert {:registered, _} = Registrar.save(register("dave", "10.0.0.9"), @domain)
+      refute_received {:incident, _}
+    end
+  end
 end

@@ -119,6 +119,8 @@ defmodule SIP.Test.TransportHandshakeTest do
   end
 
   test "a pending handshake counts towards max_connections" do
+    SIP.Test.SecuritySink.install()
+
     {listener, port} =
       start_listener(
         max_connections: 1,
@@ -133,9 +135,20 @@ defmodule SIP.Test.TransportHandshakeTest do
     # handshake would instead let this client time out.
     assert {:error, :closed} = connect_tls(port)
     assert count(listener) == 1
+
+    # HIGH-03: the cap's refusal is an incident naming the peer it refused,
+    # even before any TLS handshake ran on that connection.
+    assert_receive {:incident, incident}, 1_000
+    assert incident.type == :transport_error
+    assert incident.reason == :max_connections
+    assert incident.proto == "TLS"
+    assert incident.src == {127, 0, 0, 1}
+    assert is_integer(incident.port)
   end
 
   test "an established but unauthenticated TLS connection expires" do
+    SIP.Test.SecuritySink.install()
+
     {listener, port} =
       start_listener(handshake_timeout: 500, preauth_timeout: 800)
 
@@ -143,6 +156,12 @@ defmodule SIP.Test.TransportHandshakeTest do
     on_exit(fn -> :ssl.close(socket) end)
     assert until(fn -> count(listener) == 1 end, 1_000)
     assert until(fn -> count(listener) == 0 end, 2_000)
+
+    assert_receive {:incident, incident}, 1_000
+    assert incident.type == :transport_error
+    assert incident.reason == :preauth_timeout
+    assert incident.proto == "TLS"
+    assert incident.src == {127, 0, 0, 1}
   end
 
   test "listener calls do not wait for or route through a pending handshake" do

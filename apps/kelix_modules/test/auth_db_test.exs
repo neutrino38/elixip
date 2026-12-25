@@ -785,5 +785,27 @@ defmodule Kelix.Mod.AuthDbTest do
 
       refute_received {:incident, _}
     end
+
+    # HIGH-01: the strict identity check is the account-takeover defense — a
+    # valid digest for alice binding bob's AOR. Its refusal bypasses reject/4,
+    # so the incident is emitted where the mismatch is detected.
+    test "a valid digest asserting another user's AOR is one identity_mismatch incident" do
+      req = Map.put(reg_from(auth(nonce())), :to, "<sip:victim@#{@domain}>")
+
+      assert {:reject, 403, _} =
+               AuthDb.do_registration_auth(req, @domain, [now: @now] ++ lookup())
+
+      assert_received {:incident,
+                       %Elixip.Security.Incident{
+                         type: :auth_failure,
+                         src: @src,
+                         method: :REGISTER,
+                         realm: @domain,
+                         user: @user,
+                         reason: :identity_mismatch
+                       }}
+
+      refute_received {:incident, _}
+    end
   end
 end

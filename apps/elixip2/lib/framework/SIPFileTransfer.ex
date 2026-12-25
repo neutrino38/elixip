@@ -335,14 +335,67 @@ defmodule SIP.FileTransfer do
   """
   @spec download(String.t(), keyword()) :: {:ok, binary()} | {:error, term()}
   def download(url, opts) when is_binary(url) do
-    with :ok <- validate_download_url(url),
-         {:ok, max_bytes} <- max_download_bytes(opts),
-         {:ok, timeout_ms} <- download_timeout(opts) do
-      run_with_deadline(fn -> do_download(url, opts, max_bytes) end, timeout_ms)
-    end
+    result =
+      with :ok <- validate_download_url(url),
+           {:ok, max_bytes} <- max_download_bytes(opts),
+           {:ok, timeout_ms} <- download_timeout(opts) do
+        run_with_deadline(fn -> do_download(url, opts, max_bytes) end, timeout_ms)
+      end
+
+    report_download_incident(url, result)
   end
 
   def download(_other, _opts), do: {:error, :invalid_download_url}
+
+  # HIGH-05: the bounds this module enforces — a refused URL shape, a quota
+  # exceeded, a Content-Length that lied, a redirect the policy forbids — are
+  # defenses against a malicious or compromised file server, and their firing is
+  # a security event. Network failures and timeouts are the server being down,
+  # not an attack, and stay out of the line. The destination is written only as
+  # an address literal, like every `src` on an incident line.
+  @download_incident_reasons [:too_large, :size_mismatch, :invalid_content_length]
+
+  defp report_download_incident(url, {:error, original} = result) do
+    reason = if redirect?(original), do: :redirect_blocked, else: original
+
+    if reason in @download_incident_reasons or reason == :redirect_blocked do
+      {src, port, proto} = download_destination(url)
+
+      Elixip.Security.report(%Elixip.Security.Incident{
+        type: :transport_error,
+        src: src,
+        port: port,
+        proto: proto,
+        method: "GET",
+        reason: reason
+      })
+    end
+
+    result
+  end
+
+  defp report_download_incident(_url, result), do: result
+
+  defp redirect?({:http, status}) when status in 300..399, do: true
+  defp redirect?(_), do: false
+
+  defp download_destination(url) do
+    case URI.parse(url) do
+      %URI{scheme: scheme, host: host, port: port} when is_binary(host) ->
+        src =
+          case :inet.parse_address(String.to_charlist(host)) do
+            {:ok, ip} -> ip
+            _ -> nil
+          end
+
+        {src, port, if(is_binary(scheme), do: String.upcase(scheme))}
+
+      _ ->
+        {nil, nil, nil}
+    end
+  rescue
+    _ -> {nil, nil, nil}
+  end
 
   defp do_download(url, opts, max_bytes) do
     case Req.get(url, download_req_opts(opts, max_bytes)) do

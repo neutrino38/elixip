@@ -160,6 +160,22 @@ defmodule SIP.Transport.TCPListener do
           "TCP connection limit (#{state.max_connections}) reached — rejecting inbound connection"
       )
 
+      # HIGH-03: cap exhaustion is an attack on the listener itself; name the
+      # peer the cap refused. The socket is still ours to ask here.
+      {peer_ip, peer_port} =
+        case Socket.remote(client_socket) do
+          {:ok, peer} -> peer
+          _ -> {nil, nil}
+        end
+
+      SIP.Transport.ImplHelpers.report_incident(
+        :transport_error,
+        "TCP",
+        peer_ip,
+        peer_port,
+        :max_connections
+      )
+
       Socket.close(client_socket)
       {:reply, :rejected, state}
     else

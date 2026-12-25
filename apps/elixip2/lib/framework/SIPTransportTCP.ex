@@ -136,6 +136,16 @@ defmodule SIP.Transport.TCP do
         message: "TCP pre-auth deadline expired for #{inspect(state.destip)}:#{state.destport}"
       )
 
+      # HIGH-03: a peer that holds a listener slot without ever authenticating
+      # is an attack, and the refusal was invisible in security.log until now.
+      SIP.Transport.ImplHelpers.report_incident(
+        :transport_error,
+        "TCP",
+        state.destip,
+        state.destport,
+        :preauth_timeout
+      )
+
       {:stop, :normal, state}
     else
       {:noreply, state}
