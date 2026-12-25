@@ -11,6 +11,10 @@ defmodule Kelix.Mod.Queue.PresenceTest do
   The availability reading is the queue server's own fold
   (`Kelix.Mod.Queue.Server.available?/3`), so the presence cannot drift from
   the distribution.
+
+  The suite runs on domains of its own: other suites leave stamped dialogs
+  alive, and `Kelix.Mod.DialogState` reads every stamped dialog there is — an
+  agent sharing its AOR with one of them is on a call, never available.
   """
   use ExUnit.Case, async: false
   import SIP.Test.Wait
@@ -18,9 +22,9 @@ defmodule Kelix.Mod.Queue.PresenceTest do
   alias Kelix.Mod.{DialogState, Presence, Queue, Registrar}
   alias Kelix.Mod.Queue.Agents
 
-  @domain "example.com"
-  @acd_domain "acd.example.com"
-  @bob "bob@example.com"
+  @domain "qpres.example"
+  @acd_domain "acd.qpres.example"
+  @bob "bob@qpres.example"
 
   setup do
     Kelix.Test.Fixtures.serve_domains("""
@@ -95,21 +99,12 @@ defmodule Kelix.Mod.Queue.PresenceTest do
     # the queue is available (open, no busy activity)
     register_bob()
 
-    # 5 s rather than the 2 s default: this wait crosses Registrar, Presence
-    # and the queue's own report, and it is the one the suite has been seen to
-    # miss on a heavily loaded host — not because of another test (the suite is
-    # green with this file alone, with either half, and with it run last), but
-    # because the whole propagation chain is timing-sensitive under CPU+IO
-    # contention. CI's 6-case runner has never missed it.
-    assert until!(
-             fn ->
-               case presentity() do
-                 %{status: "open"} = row -> is_nil(Map.get(row, :activity))
-                 _other -> false
-               end
-             end,
-             5_000
-           )
+    assert until!(fn ->
+             case presentity() do
+               %{status: "open"} = row -> is_nil(Map.get(row, :activity))
+               _other -> false
+             end
+           end)
 
     # bob goes into wrap-up: not available, still logged in — busy again
     assert :ok = Agents.set_wrapup(@bob, System.monotonic_time(:millisecond) + 60_000)
