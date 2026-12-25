@@ -16,6 +16,27 @@ Code.require_file("../../kelixip/test/support/fixtures.exs", __DIR__)
 Code.require_file("../../kelixip/test/support/app_boot.exs", __DIR__)
 Kelix.Test.AppBoot.ensure_started!()
 
+# Hermetic script_dir for the whole suite. A script NAME resolves in
+# `script_dir` and nowhere else, and the SipServers suites launch their remote
+# AOR watchers ("watch-remote-aor.exs") there — so what the directory holds
+# decides how those launches fail. The CI runner carries a stale
+# /usr/share/kelixip install: its script exists, is compiled on every launch
+# attempt, and is then refused — this suite registers no [module.presence] — and
+# the seconds each compile takes are spent inside the SipServers GenServer,
+# long enough to time its aor.add control call out. On a host without the
+# directory the launch fails fast on :enoent and the same suite is green. No
+# test here loads a script by name, so an empty directory makes every launch
+# fail fast and identically on every host. Put back at the end of the suite:
+# the umbrella runs the four suites in one VM.
+empty_scripts = Path.join(System.tmp_dir!(), "kelix_modules_hermetic_scripts")
+File.mkdir_p!(empty_scripts)
+prev_scripts = :sys.get_state(Kelix.ScriptRegistry).script_dir
+:sys.replace_state(Kelix.ScriptRegistry, &%{&1 | script_dir: empty_scripts})
+ExUnit.after_suite(fn _result ->
+  :sys.replace_state(Kelix.ScriptRegistry, &%{&1 | script_dir: prev_scripts})
+  File.rm_rf(empty_scripts)
+end)
+
 ExUnit.start(exclude: [:skip])
 
 Code.require_file("../../elixip2/test/support/test_log.exs", __DIR__)
