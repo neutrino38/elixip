@@ -93,8 +93,16 @@ defmodule Kelix.DebugTriggersTest do
 
       assert %{total: 5, remaining: 5, filter: nil, created_by: "ops"} = rule
       assert rule.seconds_left in 7_190..7_200
-      assert {:ok, ^rule} = DebugTriggers.get("example.com", "call.exs", s)
-      assert [^rule] = DebugTriggers.list(s)
+
+      # seconds_left is computed at each read: it may tick between two of them.
+      stored = Map.delete(rule, :seconds_left)
+      assert {:ok, got} = DebugTriggers.get("example.com", "call.exs", s)
+      assert [listed] = DebugTriggers.list(s)
+
+      for read <- [got, listed] do
+        assert Map.delete(read, :seconds_left) == stored
+        assert read.seconds_left in 7_190..7_200
+      end
     end
 
     test "one rule per {domain, script}: a second one replaces the first", %{server: s} do
