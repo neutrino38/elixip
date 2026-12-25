@@ -298,7 +298,7 @@ defmodule SIP.Test.B2bua.Provider do
     assert_receive {:sip_mockup, {:request_sent, :INVITE, _}}, 2_000
     assert_receive {:sip_mockup, {:request_sent, :INVITE, _}}, 2_000
 
-    ctx = B2bua.do_try_next(ctx)
+    B2bua.do_try_next(ctx)
     assert_receive {:sip_mockup, {:request_sent, :INVITE, next}}, 2_000
     assert next.ruri.domain == "rung2c.example.com"
     assert [{:no_answer, uri}] = FakeQueue.outcomes(q)

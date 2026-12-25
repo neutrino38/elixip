@@ -2,6 +2,12 @@
 # and test/support/transport_mockup.ex).
 Application.put_env(:elixip2, :unittest_transport, SIP.Test.Transport.Mockup)
 
+# Several suites load the same operator scenario file (scenarios/*.exs) more
+# than once in one VM — reloading a script is exactly the behaviour under test,
+# and the second load is not a bug. Silence the "redefining module" warnings
+# that this intentional reload produces, without touching the loader itself.
+Code.compiler_options(ignore_module_conflict: true)
+
 defmodule TestRegistrar do
   use SIP.Session.Registrar
   require Logger

@@ -2,6 +2,12 @@
 # across for it the same way registrar_test.exs reaches for the captured
 # SIP-REGISTER-REBIND fixture.
 Code.require_file("../../elixip2/test/support/wait.exs", __DIR__)
+
+# dispatch_test compiles support/scripts/no_shutdown.exs as a route script at
+# test-compile time and the reload suites load it again at runtime — reloading
+# is the behaviour under test, the second definition is not a bug. Silence the
+# "redefining module" warnings this intentional reload produces.
+Code.compiler_options(ignore_module_conflict: true)
 Code.require_file("support/fixtures.exs", __DIR__)
 Code.require_file("support/app_boot.exs", __DIR__)
 Kelix.Test.AppBoot.ensure_started!()
