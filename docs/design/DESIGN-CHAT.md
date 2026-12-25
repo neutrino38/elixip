@@ -136,9 +136,13 @@ modules. Store-and-forward is a SIP function.
 Not the raw message replayed. Via, Call-ID, CSeq, Max-Forwards and Route belong
 to the transaction, and delivery is a new one. What is kept is the identities,
 the Content-Type, the body, the arrival date, and an **allowlist** of headers to
-preserve — Subject, the IMDN headers, Conversation-ID / Contribution-ID for RCS,
-P-Asserted-Identity. The request that goes out is rebuilt through
-`SIP.MsgTemplate`.
+preserve — Subject, the IMDN headers, Conversation-ID / Contribution-ID for RCS.
+`P-Asserted-Identity` is **not** stored, and that is a security rule (HIGH-06,
+RFC 3325 §5): an inbound assertion is a claim by a peer the node did not
+authenticate as that identity, and persisting it would let the Silo replay a
+forged identity days later under this node's signature. The request that goes
+out is rebuilt through `SIP.MsgTemplate`, which asserts only what a caller
+proved.
 
 ### Multi-device: fan out at delivery, not at storage
 

@@ -29,7 +29,8 @@ defmodule Kelix.Mod.Silo.Delivery do
 
   Each message is rebuilt with `SIP.MsgTemplate.page_request/2` — its sender,
   its recipient in `To`, the carried-over headers, the body untouched, and
-  `Date` set to its arrival.
+  `Date` set to its arrival. No `P-Asserted-Identity` ever goes out: the store
+  keeps none (HIGH-06), and delivery asserts nothing it did not verify itself.
 
   ## What it leaves behind
 

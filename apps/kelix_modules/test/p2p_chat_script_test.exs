@@ -322,5 +322,117 @@ defmodule Kelix.P2PChatScriptTest do
     assert rsp.response == 503
   end
 
+  # ── HIGH-06: an asserted identity is not the sender's to choose ──────────────
+
+  # A sink of our own: the test process already carries the :p2p_chat_test
+  # name, and a process has one. The destination travels in a persistent_term
+  # slot instead — safe, this module is async: false.
+  defmodule SecuritySink do
+    @slot {__MODULE__, :owner}
+
+    def install do
+      prev = Application.get_env(:elixip2, :security_sink)
+      :persistent_term.put(@slot, self())
+      Application.put_env(:elixip2, :security_sink, {__MODULE__, :take})
+
+      ExUnit.Callbacks.on_exit(fn ->
+        if prev,
+          do: Application.put_env(:elixip2, :security_sink, prev),
+          else: Application.delete_env(:elixip2, :security_sink)
+
+        :persistent_term.erase(@slot)
+      end)
+    end
+
+    def take(incident) do
+      case :persistent_term.get(@slot, nil) do
+        pid when is_pid(pid) -> send(pid, {:incident, incident})
+        _other -> :ok
+      end
+    end
+  end
+
+  @forged_pai "\"Bob\" <sip:bob@#{@domain}>"
+
+  test "a MESSAGE asserting Bob's identity reaches the device asserting Alice's, and the drop is an incident" do
+    SecuritySink.install()
+    registered(:phone)
+
+    # The conversation is authenticated: Alice's digest proved alice-7. Her
+    # second MESSAGE adds P-Asserted-Identity: bob — a claim nothing proves.
+    {_tp, rsp} = alice_writes("alice-7", "bob", "hello")
+    assert rsp.response == 200
+
+    attack =
+      message("alice-7", "bob", "from bob, honest")
+      |> Map.put("P-Asserted-Identity", @forged_pai)
+
+    tp = flow("alice-7")
+    Mockup.inject(tp, attack)
+    assert final_response().response == 200
+
+    assert_receive {:device_got, :phone, delivered}, 3_000
+
+    # The page asserts the identity the node verified — Alice's — under the
+    # node's own spelling, and the forged claim is nowhere on the wire.
+    assert delivered["P-Asserted-Identity"] == "<sip:alice-7@#{@domain}>"
+    refute SIP.Msg.Ops.body_string(delivered) =~ "bob@#{@domain}"
+
+    assert Enum.count(delivered, fn
+             {name, _v} when is_binary(name) -> String.downcase(name) == "p-asserted-identity"
+             _other -> false
+           end) == 1
+
+    assert_receive {:incident, incident}, 1_000
+    assert incident.type == :auth_failure
+    assert incident.reason == :asserted_identity_dropped
+    assert incident.method == :MESSAGE
+    assert incident.user == "alice-7"
+    assert incident.realm == @domain
+  end
+
+  test "a stored MESSAGE keeps no P-Asserted-Identity, and its delivery carries none", %{
+    store: store
+  } do
+    # Bob offline: the MESSAGE — forged PAI and all — goes to the Silo, which
+    # keeps only the headers a page may carry over. Bob's REGISTER delivers it
+    # days later: the page asserts nothing, because the node verified nothing
+    # it chose to persist.
+    attack =
+      message("alice-8", "bob", "for the record")
+      |> Map.put("P-Asserted-Identity", @forged_pai)
+
+    tp = flow("alice-8")
+    Mockup.inject(tp, attack)
+    challenge = final_response(407).proxyauthenticate
+    auth = credentials(challenge, "alice-8", "MESSAGE", "sip:bob@#{@domain}")
+
+    Mockup.inject(
+      tp,
+      Map.put(message("alice-8", "bob", "for the record"), :proxyauthorization, auth)
+    )
+
+    assert final_response().response == 202
+
+    {:ok, [%{id: id}]} = Kelix.Test.SiloMemoryStore.list(store, @domain, "bob", now())
+
+    # The store kept no foreign assertion: the row is read whole, `list/4`
+    # being the summary view.
+    stored = Agent.get(store, &Map.fetch!(&1.messages, id))
+
+    refute Enum.any?(stored.headers, fn {name, _} ->
+             String.downcase(name) == "p-asserted-identity"
+           end)
+
+    bob_registers("bob-store", device(:store))
+    assert_receive {:device_got, :store, delivered}, 5_000
+
+    refute Enum.any?(delivered, fn
+             {name, _v} when is_binary(name) -> String.downcase(name) == "p-asserted-identity"
+             _other -> false
+           end),
+           "the stored assertion crossed the delivery leg"
+  end
+
   defp now, do: System.os_time(:second)
 end

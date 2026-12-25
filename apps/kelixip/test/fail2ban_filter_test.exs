@@ -95,7 +95,8 @@ defmodule Kelix.Fail2banFilterTest do
              "192.0.2.5"
 
     # HIGH-01: a valid credential asserting an identity that is not its own.
-    for reason <- [:identity_mismatch, :aor_mismatch] do
+    # HIGH-06: ...and a P-Asserted-Identity the node refused to relay.
+    for reason <- [:identity_mismatch, :aor_mismatch, :asserted_identity_dropped] do
       assert host("kelixip-scan", file_line(%Incident{@auth | reason: reason})) == "192.0.2.5"
     end
 

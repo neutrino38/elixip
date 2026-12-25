@@ -39,10 +39,16 @@ defmodule SIP.MsgTemplate do
   end
 
   # The headers a page-mode MESSAGE keeps when it is rebuilt, lower case. Each is
-  # written by the sender's UA and read by the recipient's: the subject line, the
-  # conversation a client files the message under (RFC 4975 / OMA CPM), and the
-  # identity a trusted proxy asserted.
-  @page_headers ["subject", "conversation-id", "contribution-id", "p-asserted-identity"]
+  # written by the sender's UA and read by the recipient's: the subject line and
+  # the conversation a client files the message under (RFC 4975 / OMA CPM).
+  #
+  # P-Asserted-Identity is NOT one of them, and that is a security rule (HIGH-06,
+  # RFC 3325 §5): an inbound assertion is a *claim* by a peer we did not
+  # authenticate as that identity, and carrying it over would launder it into an
+  # assertion signed by this node — on the relay leg and, worse, in a store that
+  # replays it hours later. The only PAI a page carries is the one its caller
+  # proves: `page_request/2`'s `:asserted_identity` option.
+  @page_headers ["subject", "conversation-id", "contribution-id"]
 
   @doc """
   A new out-of-dialog MESSAGE (RFC 3428) carrying the content of `source`.
@@ -60,6 +66,11 @@ defmodule SIP.MsgTemplate do
   `From` URI, and a relay that signs as itself makes every message look as if it
   came from the node.
 
+  A `P-Asserted-Identity` of the source never crosses into the rebuilt page
+  (see `@page_headers`); the only one written is `:asserted_identity` — the
+  identity the caller *proved* (a digest verdict, or an upstream the script
+  explicitly decided to trust), never the header a peer handed us.
+
   Options:
 
     * `:ruri` — where the request goes (a URI string or `%SIP.Uri{}`), when not
@@ -70,7 +81,9 @@ defmodule SIP.MsgTemplate do
       not when it was delivered;
     * `:expires` — the lifetime of the content in seconds, written as an
       `Expires` header (RFC 3261 §20.19): how long a store is asked to keep it
-      (`SIP.Msg.Ops.content_expires/1` reads it back).
+      (`SIP.Msg.Ops.content_expires/1` reads it back);
+    * `:asserted_identity` — the `%SIP.Uri{}` to assert as the sender's
+      identity (RFC 3325 §9.1). `nil` (the default) asserts nothing.
   """
   @spec page_request(map(), keyword()) :: map()
   def page_request(source, opts \\ []) when is_map(source) and is_list(opts) do
@@ -91,6 +104,7 @@ defmodule SIP.MsgTemplate do
     |> Map.merge(page_headers(source))
     |> put_date(Keyword.get(opts, :date))
     |> put_expires(Keyword.get(opts, :expires))
+    |> put_asserted_identity(Keyword.get(opts, :asserted_identity))
     |> put_page_body(page_body(source), Map.get(source, :contenttype))
   end
 
@@ -117,9 +131,12 @@ defmodule SIP.MsgTemplate do
 
   @doc """
   The headers of `source` a page carries over (`@page_headers`: Subject,
-  Conversation-ID, Contribution-ID, P-Asserted-Identity), as `name => value`
-  under the spelling the peer used — what a store keeps beside the body, so the
-  page it rebuilds later carries the same ones.
+  Conversation-ID, Contribution-ID), as `name => value` under the spelling the
+  peer used — what a store keeps beside the body, so the page it rebuilds later
+  carries the same ones.
+
+  `P-Asserted-Identity` is never among them (see `@page_headers`): a store built
+  from these headers keeps no foreign assertion to replay.
 
   Header names are case-insensitive (RFC 3261 §7.3.1) and SIPMsg keeps the
   spelling the peer used, so the allowlist is matched folded and the header goes
@@ -131,6 +148,21 @@ defmodule SIP.MsgTemplate do
         is_binary(name) and String.downcase(name) in @page_headers,
         into: %{},
         do: {name, value}
+  end
+
+  # The identity the caller PROVED, written as this node's own assertion
+  # (RFC 3325 §9.1) — the bracketed name-addr form SIPMsgOps writes too. `nil`
+  # writes nothing: asserting no one is always safe.
+  defp put_asserted_identity(req, nil), do: req
+
+  defp put_asserted_identity(req, %SIP.Uri{} = uri) do
+    {:ok, value} = SIP.Uri.serialize(uri)
+
+    Map.put(
+      req,
+      "P-Asserted-Identity",
+      if(String.contains?(value, "<"), do: value, else: "<" <> value <> ">")
+    )
   end
 
   defp put_expires(req, nil), do: req

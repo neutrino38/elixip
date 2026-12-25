@@ -87,7 +87,9 @@ defmodule SIP.Session.Page do
       `send_page(target, last_uas_req())`. The page then carries that message
       on, rebuilt by `SIP.MsgTemplate.page_request/2`: its sender, its `To`,
       its content and its allowlisted headers, with `to` as the Request-URI.
-      `content_type`, `:from` and `:headers` do not apply.
+      A `P-Asserted-Identity` of the received MESSAGE never crosses: the page
+      asserts what this instance *proved* instead (see `page/5`). `content_type`,
+      `:from` and `:headers` do not apply.
 
       Options:
 
@@ -372,15 +374,73 @@ defmodule SIP.Session.Page do
   # A MESSAGE that arrived is sent on as it came — its sender, its content, its
   # allowlisted headers — to the new target, which stays the Request-URI only:
   # the `To` is still whom the sender wrote to.
-  defp page(_sip_ctx, to, %{method: :MESSAGE} = received, _content_type, opts) do
-    SIP.MsgTemplate.page_request(received, [ruri: to] ++ Keyword.take(opts, [:date, :expires]))
+  #
+  # HIGH-06: the one thing that does NOT cross is the sender's
+  # P-Asserted-Identity. `page_request/2` never copies it, and the page asserts
+  # instead what the context *proved* (`sip_ctx.asserted_identity`: a digest
+  # verdict, or an upstream the script explicitly decided to trust through
+  # `trust_asserted_identity/2`) — the same rule the B2BUA leg applies in
+  # `SIP.Msg.Ops.prepare_forwarded_request/2`. A dropped claim is one security
+  # incident: identity fraud at worst, a misconfigured trunk at best, and
+  # either way invisible until now.
+  defp page(sip_ctx, to, %{method: :MESSAGE} = received, _content_type, opts) do
+    report_dropped_assertion(sip_ctx, received)
+
+    SIP.MsgTemplate.page_request(
+      received,
+      [ruri: to, asserted_identity: Map.get(sip_ctx, :asserted_identity)] ++
+        Keyword.take(opts, [:date, :expires])
+    )
   end
+
+  @pai_header_lc "p-asserted-identity"
 
   defp page(sip_ctx, to, body, content_type, opts) do
     %{from: sender!(sip_ctx, opts), to: to, contenttype: content_type, body: body}
     |> Map.merge(Map.new(Keyword.get(opts, :headers, [])))
     |> SIP.MsgTemplate.page_request(Keyword.take(opts, [:date, :expires]))
   end
+
+  defp report_dropped_assertion(sip_ctx, received) do
+    carries_pai? =
+      Enum.any?(received, fn
+        {name, _value} when is_binary(name) -> String.downcase(name) == @pai_header_lc
+        _other -> false
+      end)
+
+    if carries_pai? and not same_assertion?(received, sip_ctx) do
+      {proto, ip, port} = SIP.Msg.Ops.source_flow(received) || {nil, nil, nil}
+
+      Elixip.Security.report(%Elixip.Security.Incident{
+        type: :auth_failure,
+        src: ip,
+        port: port,
+        proto: proto,
+        method: :MESSAGE,
+        realm: sip_ctx.domain,
+        user: verified_userpart(sip_ctx),
+        reason: :asserted_identity_dropped
+      })
+    end
+  end
+
+  # The page re-asserts exactly what the context holds: when a script decided to
+  # trust the peer, the claimed and the asserted identity are the same URI and
+  # nothing was dropped — that is the trust path, not the attack path.
+  defp same_assertion?(received, sip_ctx) do
+    claimed = SIP.Msg.Ops.asserted_identity(received)
+    asserted = Map.get(sip_ctx, :asserted_identity)
+
+    match?(%SIP.Uri{}, claimed) and match?(%SIP.Uri{}, asserted) and
+      String.downcase(claimed.userpart || "") == String.downcase(asserted.userpart || "") and
+      String.downcase(claimed.domain || "") == String.downcase(asserted.domain || "")
+  end
+
+  defp verified_userpart(%{asserted_identity: %SIP.Uri{userpart: userpart}})
+       when is_binary(userpart),
+       do: userpart
+
+  defp verified_userpart(_sip_ctx), do: nil
 
   defp sender!(sip_ctx, opts) do
     cond do

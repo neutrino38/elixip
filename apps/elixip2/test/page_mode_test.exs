@@ -166,6 +166,76 @@ defmodule SIP.Test.PageMode do
     end
   end
 
+  # The HIGH-06 relay: the instance knows who it proved (assert_identity, the
+  # digest verdict's stand-in here) and carries the MESSAGE on. What the peer
+  # asserted about itself must not survive the leg.
+  defmodule PaiForwarder do
+    @moduledoc false
+    use SIP.Scenario
+    uas(:message)
+    config(domain: "unit.test")
+
+    state initial_state do
+      goto(wait_message)
+    end
+
+    state wait_message do
+      on_events do
+        {:MESSAGE, _req, _trans, _dlg} ->
+          assert_identity(%{user: "alice", realm: "unit.test"})
+          reply_message(202)
+          send_page("sip:carol@unit.test;unittest=carol", last_uas_req())
+          goto(wait_delivery)
+      after
+        5_000 -> scenario_failure("no MESSAGE")
+      end
+    end
+
+    state wait_delivery do
+      on_events do
+        {:page, :answered, %{code: _code}} -> scenario_success("forwarded")
+        {:page, :failed, %{reason: _reason}} -> scenario_failure("not forwarded")
+      after
+        5_000 -> scenario_failure("no answer from carol")
+      end
+    end
+  end
+
+  # The trust path: the script decided the peer is trusted, so its assertion
+  # becomes what the node re-asserts — with no incident, because nothing was
+  # dropped.
+  defmodule TrustedPaiForwarder do
+    @moduledoc false
+    use SIP.Scenario
+    uas(:message)
+    config(domain: "unit.test")
+
+    state initial_state do
+      goto(wait_message)
+    end
+
+    state wait_message do
+      on_events do
+        {:MESSAGE, _req, _trans, _dlg} ->
+          trust_asserted_identity(last_uas_req())
+          reply_message(202)
+          send_page("sip:carol@unit.test;unittest=carol", last_uas_req())
+          goto(wait_delivery)
+      after
+        5_000 -> scenario_failure("no MESSAGE")
+      end
+    end
+
+    state wait_delivery do
+      on_events do
+        {:page, :answered, %{code: _code}} -> scenario_success("forwarded")
+        {:page, :failed, %{reason: _reason}} -> scenario_failure("not forwarded")
+      after
+        5_000 -> scenario_failure("no answer from carol")
+      end
+    end
+  end
+
   defmodule ConversationUAS do
     @moduledoc """
     What kelixip's `Kelix.InstancePool` does for a conversation, reduced to one:
@@ -295,6 +365,46 @@ defmodule SIP.Test.PageMode do
       assert req.contentlength == 2
       refute Map.has_key?(req, "Date")
     end
+
+    # HIGH-06: a P-Asserted-Identity of the source is a claim by a peer we did
+    # not authenticate as that identity; carrying it over would launder it into
+    # an assertion signed by this node. Only the proven one goes out.
+    test "a P-Asserted-Identity of the source never crosses; :asserted_identity writes the proven one" do
+      {:ok, received} = SIPMsg.parse(inbound_wire(), fn _, _, _, _ -> :ok end)
+      forged = Map.put(received, "P-Asserted-Identity", "\"Bob\" <sip:bob@evil.example>")
+
+      bare = SIP.MsgTemplate.page_request(forged, ruri: "sip:bob@10.0.0.9:5070")
+
+      refute Enum.any?(bare, fn
+               {name, _value} when is_binary(name) ->
+                 String.downcase(name) == "p-asserted-identity"
+
+               _other ->
+                 false
+             end),
+             "the forged assertion crossed into the rebuilt page"
+
+      {:ok, proven} = SIP.Uri.parse("sip:alice@unit.test")
+
+      asserted =
+        SIP.MsgTemplate.page_request(forged,
+          ruri: "sip:bob@10.0.0.9:5070",
+          asserted_identity: proven
+        )
+
+      assert asserted["P-Asserted-Identity"] == "<sip:alice@unit.test>"
+
+      # Without a proven identity, the page asserts no one at all.
+      plain = SIP.MsgTemplate.page_request(received, ruri: "sip:bob@unit.test")
+
+      refute Enum.any?(plain, fn
+               {name, _value} when is_binary(name) ->
+                 String.downcase(name) == "p-asserted-identity"
+
+               _other ->
+                 false
+             end)
+    end
   end
 
   # ── The verbs, end to end ───────────────────────────────────────────────────
@@ -392,6 +502,62 @@ defmodule SIP.Test.PageMode do
     end
   end
 
+  # ── HIGH-06: an asserted identity across the relay leg ──────────────────────
+
+  defp pai_keys(req) do
+    for {name, _value} when is_binary(name) <- req,
+        String.downcase(name) == "p-asserted-identity",
+        do: name
+  end
+
+  test "a forged P-Asserted-Identity never crosses the relay leg, and its drop is one incident" do
+    SIP.Test.SecuritySink.install()
+    carol = Mockup.instance!("sip:mockup@unit.test;unittest=carol")
+    :ok = Mockup.set_peer(carol, Recipient)
+    :ok = Mockup.attach_probe(carol)
+    ChatUAS.serve(PaiForwarder)
+
+    callid = inject_message("fwd", "\"Bob\" <sip:bob@evil.example>")
+    assert await_response(callid).response == 202
+
+    assert_receive {:sip_mockup, {:request_sent, :MESSAGE, out}}, 2_000
+
+    # HIGH-06, source → flow → sink: alice authenticated (From: alice, the
+    # instance's proven identity), bob asserted by the peer alone. The page
+    # that leaves carries alice's proven identity and not bob's claim —
+    # exactly one P-Asserted-Identity, this node's, never the peer's spelling.
+    assert length(pai_keys(out)) == 1
+    assert out["P-Asserted-Identity"] == "<sip:alice@unit.test>"
+    refute out["P-Asserted-Identity"] =~ "bob"
+
+    assert_receive {:incident, incident}, 1_000
+    assert incident.type == :auth_failure
+    assert incident.reason == :asserted_identity_dropped
+    assert incident.method == :MESSAGE
+    assert incident.user == "alice"
+    assert incident.realm == "unit.test"
+  end
+
+  test "a peer the script trusts keeps its assertion, and no incident is reported" do
+    SIP.Test.SecuritySink.install()
+    carol = Mockup.instance!("sip:mockup@unit.test;unittest=carol")
+    :ok = Mockup.set_peer(carol, Recipient)
+    :ok = Mockup.attach_probe(carol)
+    ChatUAS.serve(TrustedPaiForwarder)
+
+    callid = inject_message("fwd", "\"Bob\" <sip:bob@unit.test>")
+    assert await_response(callid).response == 202
+
+    assert_receive {:sip_mockup, {:request_sent, :MESSAGE, out}}, 2_000
+
+    # The trusted peer's assertion became the node's own, by the script's
+    # decision — the same identity, so nothing was dropped and nothing is
+    # reported.
+    assert out["P-Asserted-Identity"] == "\"Bob\" <sip:bob@unit.test>"
+
+    refute_receive {:incident, _}, 300
+  end
+
   # ── Conversations (C3b) ─────────────────────────────────────────────────────
 
   test "one instance serves a conversation: each MESSAGE answered on its own dialog" do
@@ -467,8 +633,9 @@ defmodule SIP.Test.PageMode do
 
   # ── Helpers ─────────────────────────────────────────────────────────────────
 
-  defp inbound_wire(user \\ "bob") do
+  defp inbound_wire(user \\ "bob", pai \\ nil) do
     body = "Rendez-vous jeudi"
+    pai_line = if pai, do: "P-Asserted-Identity: #{pai}\r\n", else: ""
 
     "MESSAGE sip:#{user}@unit.test SIP/2.0\r\n" <>
       "Via: SIP/2.0/UDP 82.184.8.2:53936;branch=z9hG4bKinjected1\r\n" <>
@@ -479,6 +646,7 @@ defmodule SIP.Test.PageMode do
       "Call-ID: old-call-id\r\n" <>
       "CSeq: 77 MESSAGE\r\n" <>
       "Contact: <sip:alice@82.184.8.2:53936>\r\n" <>
+      pai_line <>
       "Subject: jeudi\r\n" <>
       "Conversation-ID: conv-42\r\n" <>
       "X-Private: do-not-forward\r\n" <>
@@ -487,8 +655,8 @@ defmodule SIP.Test.PageMode do
   end
 
   # Inject an out-of-dialog MESSAGE for `user`, on a mockup instance of its own.
-  defp inject_message(user) do
-    {:ok, req} = SIPMsg.parse(inbound_wire(user), fn _, _, _, _ -> :ok end)
+  defp inject_message(user, pai \\ nil) do
+    {:ok, req} = SIPMsg.parse(inbound_wire(user, pai), fn _, _, _, _ -> :ok end)
     callid = SIP.Msg.Ops.generate_from_or_to_tag()
     branch = "z9hG4bKinjected" <> SIP.Msg.Ops.generate_from_or_to_tag()
 
