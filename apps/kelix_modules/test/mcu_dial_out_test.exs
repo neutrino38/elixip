@@ -35,13 +35,13 @@ defmodule Kelix.Mod.McuDialOutTest do
   defp start_receiving([_conf, _part, 0 | _]),
     do: {:ok, [@rec_port, @media_ip, %{"8" => "", "0" => "", "101" => "0-16"}]}
 
-  # A server that accepts every codec it is proposed: what is left to see is our order.
-  defp accept_everything([_conf, _part, 0, rtp_map | _]),
-    do: {:ok, [@rec_port, @media_ip, Map.new(rtp_map, fn {pt, _code} -> {pt, ""} end)]}
-
   defp start_receiving([_conf, _part, 1 | _]),
     do:
       {:ok, [@rec_port + 2, @media_ip, %{"99" => "profile-level-id=42e01f;packetization-mode=1"}]}
+
+  # A server that accepts every codec it is proposed: what is left to see is our order.
+  defp accept_everything([_conf, _part, 0, rtp_map | _]),
+    do: {:ok, [@rec_port, @media_ip, Map.new(rtp_map, fn {pt, _code} -> {pt, ""} end)]}
 
   # What a server carrying addressing profiles answers `GetNetworkProfiles` (§6.7):
   # the case where a profile asked late re-binds the sockets.

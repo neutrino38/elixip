@@ -148,7 +148,7 @@ defmodule Kelix.Mod.Queue.WebrtcRelayTest do
     {:ok, _, _} = Presence.publish(@domain, pub)
   end
 
-  defp member(user, fields \\ %{}) do
+  defp member(user, fields) do
     aor = "#{user}@#{@domain}"
 
     {:ok, _} =

@@ -401,7 +401,7 @@ defmodule Kelix.Mod.QueueTest do
   end
 
   describe "persistence" do
-    test "a restart brings the queues and their members back", %{path: path} do
+    test "a restart brings the queues and their members back", %{path: _path} do
       {:ok, _} = support(%{"ring_timeout" => "20"})
 
       {:ok, _} =

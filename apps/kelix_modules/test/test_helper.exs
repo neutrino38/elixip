@@ -4,6 +4,12 @@
 # it for itself.
 Application.put_env(:elixip2, :unittest_transport, SIP.Test.Transport.Mockup)
 
+# Same as the other apps' test_helpers: the suites deliberately recompile the
+# same operator scripts (registrar-presence.exs, mcu.exs, direct-call.exs)
+# within one VM — the reload is the behaviour under test — so silence the
+# "redefining module" noise without touching the loaders.
+Code.compiler_options(ignore_module_conflict: true)
+
 Code.require_file("support/mcu_stub.exs", __DIR__)
 Code.require_file("support/sql_engines.exs", __DIR__)
 Code.require_file("support/silo_memory_store.exs", __DIR__)
