@@ -261,7 +261,9 @@ defmodule Kelix.DB.PoolTest do
 
         port = tls_server(pki.wrong_name_cert, pki.wrong_name_key, @loopback)
 
-        assert {:error, {:tls_alert, {:bad_certificate, why}}} =
+        # Same cross-release alert variance as the IP test below: only the
+        # refusal and the hostname_check_failed reason are pinned.
+        assert {:error, {:tls_alert, {_alert, why}}} =
                  connect(@loopback, port, negotiated_ssl(config))
 
         assert to_string(why) =~ "hostname_check_failed"
@@ -309,7 +311,10 @@ defmodule Kelix.DB.PoolTest do
 
       port = tls_server(pki.wrong_name_cert, pki.wrong_name_key, @loopback)
 
-      assert {:error, {:tls_alert, {:bad_certificate, why}}} =
+      # The fatal alert wrapping a hostname mismatch varies across OTP releases
+      # (:handshake_failure on 26, :bad_certificate on 27); what must hold on
+      # every release is the refusal and the hostname_check_failed reason.
+      assert {:error, {:tls_alert, {_alert, why}}} =
                connect(@loopback, port, negotiated_ssl(config))
 
       assert to_string(why) =~ "hostname_check_failed"
