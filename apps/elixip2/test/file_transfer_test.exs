@@ -271,6 +271,6 @@ defmodule SIP.Test.FileTransfer do
 
     assert {:ok, info} = FileTransfer.upload(url, file, creds)
     assert info.size == 2048
-    assert FileTransfer.download(info, []) == {:ok, data}
+    assert FileTransfer.download(info.url, []) == {:ok, data}
   end
 end

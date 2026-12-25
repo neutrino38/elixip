@@ -25,6 +25,10 @@ config :elixip2,
   # for UDP only and names TCP as the way out. Keep it an order of magnitude above
   # normal traffic — a WebRTC offer with four m-sections weighs about 13 kB.
   max_message_size: 64_000,
+  # Bound for an EXPLICIT download_file call in an elixipp test scenario.
+  # kelixip only relays file metadata and never downloads the named content.
+  file_transfer_download_max_bytes: 10_485_760,
+  file_transfer_download_timeout_ms: 60_000,
   # Absolute deadlines for inbound connection handshakes and for connections
   # that have not presented a valid digest. Traffic does not re-arm pre-auth.
   # Set a pre-auth timeout to 0 or :infinity only for an intentionally open trunk.

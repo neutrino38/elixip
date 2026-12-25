@@ -16,8 +16,9 @@ defmodule SIP.FileTransfer do
     * `serialize/1` — the XML a client sends, as Linphone rebuilds it after
       the upload: CRLF line ends, the server's `url`, `until` and size, the
       local name and type;
-    * `upload/4` and `download/2` — the HTTP side, with a digest answered from
-      the SIP credentials.
+    * `upload/4` — the HTTP upload, with a digest answered from the SIP
+      credentials; `download/2` — an explicit, bounded HTTP(S) GET for trusted
+      scenario code, never an automatic consequence of a received MESSAGE.
 
   ## The upload, against the server that exists
 
@@ -313,19 +314,231 @@ defmodule SIP.FileTransfer do
   defp part({name, type, data}),
     do: {data, filename: name, content_type: type}
 
-  @doc """
-  Download the file a MESSAGE names. The store serves it statically on the
-  reference server (the URL is the capability); a 401 is reported, not
-  answered.
-  """
-  @spec download(String.t() | Info.t(), keyword()) :: {:ok, binary()} | {:error, term()}
-  def download(%Info{url: url}, opts), do: download(url, opts)
+  @default_max_download_bytes 10 * 1024 * 1024
+  @default_download_timeout_ms 60_000
+  @download_state_key :sip_file_transfer_download_state
+  @download_error_key :sip_file_transfer_download_error
 
+  @doc """
+  Download an **explicitly selected** HTTP(S) URL, for scenario tests and other
+  trusted callers. This function must not be called automatically with a URL
+  extracted from an untrusted MESSAGE: kelixip relays such messages and never
+  downloads their content.
+
+  Redirects are disabled and HTTP/1 is required so cancelling a response applies
+  back-pressure and closes the connection. At most `max_bytes` are accumulated;
+  the default is 10 MiB, overridable with `:max_bytes` or the application env
+  `:file_transfer_download_max_bytes`. The actual chunk count is authoritative:
+  `Content-Length` is only an additional early check. `:timeout_ms` bounds the
+  whole operation, including DNS, connection and slow drips, and defaults to
+  60 seconds (`:file_transfer_download_timeout_ms`).
+  """
+  @spec download(String.t(), keyword()) :: {:ok, binary()} | {:error, term()}
   def download(url, opts) when is_binary(url) do
-    case Req.get(url, [decode_body: false, retry: false] ++ opts) do
-      {:ok, %Req.Response{status: 200, body: data}} -> {:ok, data}
-      {:ok, %Req.Response{status: status}} -> {:error, {:http, status}}
+    with :ok <- validate_download_url(url),
+         {:ok, max_bytes} <- max_download_bytes(opts),
+         {:ok, timeout_ms} <- download_timeout(opts) do
+      run_with_deadline(fn -> do_download(url, opts, max_bytes) end, timeout_ms)
+    end
+  end
+
+  def download(_other, _opts), do: {:error, :invalid_download_url}
+
+  defp do_download(url, opts, max_bytes) do
+    case Req.get(url, download_req_opts(opts, max_bytes)) do
+      {:ok, %Req.Response{} = response} -> download_response(response, max_bytes)
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp run_with_deadline(fun, timeout_ms) do
+    caller = self()
+    tag = make_ref()
+
+    {coordinator, monitor_ref} =
+      spawn_monitor(fn -> download_coordinator(caller, tag, fun, timeout_ms) end)
+
+    receive do
+      {^tag, result} ->
+        Process.demonitor(monitor_ref, [:flush])
+        result
+
+      {:DOWN, ^monitor_ref, :process, ^coordinator, reason} ->
+        {:error, {:download_exit, reason}}
+    end
+  end
+
+  # Isolate client crashes from the caller and send exactly one result. The
+  # worker owns the HTTP socket, so killing it on the absolute deadline also
+  # closes that socket. This mirrors FSL.Valet's coordinator/worker discipline.
+  defp download_coordinator(caller, tag, fun, timeout_ms) do
+    coordinator = self()
+
+    {worker, monitor_ref} =
+      spawn_monitor(fn -> send(coordinator, {:download_worker, self(), fun.()}) end)
+
+    receive do
+      {:download_worker, ^worker, result} ->
+        Process.demonitor(monitor_ref, [:flush])
+        send(caller, {tag, result})
+
+      {:DOWN, ^monitor_ref, :process, ^worker, reason} ->
+        send(caller, {tag, {:error, {:download_exit, reason}}})
+    after
+      timeout_ms ->
+        Process.exit(worker, :kill)
+        Process.demonitor(monitor_ref, [:flush])
+        send(caller, {tag, {:error, :timeout}})
+    end
+  end
+
+  defp validate_download_url(url) do
+    case URI.parse(url) do
+      %URI{scheme: scheme, host: host, userinfo: nil, fragment: nil}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        if String.contains?(host, [" ", "\t", "\r", "\n", "/", "\\", "@"]),
+          do: {:error, :invalid_download_url},
+          else: :ok
+
+      _ ->
+        {:error, :invalid_download_url}
+    end
+  rescue
+    _ -> {:error, :invalid_download_url}
+  end
+
+  defp max_download_bytes(opts) do
+    max_bytes =
+      Keyword.get(
+        opts,
+        :max_bytes,
+        Application.get_env(
+          :elixip2,
+          :file_transfer_download_max_bytes,
+          @default_max_download_bytes
+        )
+      )
+
+    if is_integer(max_bytes) and max_bytes > 0,
+      do: {:ok, max_bytes},
+      else: {:error, :invalid_max_bytes}
+  end
+
+  defp download_timeout(opts) do
+    timeout_ms =
+      Keyword.get(
+        opts,
+        :timeout_ms,
+        Application.get_env(
+          :elixip2,
+          :file_transfer_download_timeout_ms,
+          @default_download_timeout_ms
+        )
+      )
+
+    if is_integer(timeout_ms) and timeout_ms > 0,
+      do: {:ok, timeout_ms},
+      else: {:error, :invalid_timeout}
+  end
+
+  defp download_req_opts(opts, max_bytes) do
+    connect_options =
+      opts
+      |> Keyword.get(:connect_options, [])
+      |> Keyword.put(:protocols, [:http1])
+
+    opts
+    |> Keyword.delete(:max_bytes)
+    |> Keyword.delete(:timeout_ms)
+    |> Keyword.put(:decode_body, false)
+    |> Keyword.put(:retry, false)
+    |> Keyword.put(:redirect, false)
+    |> Keyword.put(:connect_options, connect_options)
+    |> Keyword.put(:into, download_into(max_bytes))
+  end
+
+  defp download_into(max_bytes) do
+    fn {:data, chunk}, {request, response} ->
+      cond do
+        response.status != 200 ->
+          {:halt, {request, put_download_error(response, {:http, response.status})}}
+
+        true ->
+          case content_length(response) do
+            {:ok, length} when is_integer(length) and length > max_bytes ->
+              {:halt, {request, put_download_error(response, :too_large)}}
+
+            {:error, reason} ->
+              {:halt, {request, put_download_error(response, reason)}}
+
+            _ ->
+              {total, chunks} = download_state(response)
+              total = total + byte_size(chunk)
+
+              response =
+                Req.Response.put_private(
+                  response,
+                  @download_state_key,
+                  {total, [chunk | chunks]}
+                )
+
+              if total > max_bytes do
+                {:halt, {request, put_download_error(response, :too_large)}}
+              else
+                {:cont, {request, response}}
+              end
+          end
+      end
+    end
+  end
+
+  defp download_state(response),
+    do: Req.Response.get_private(response, @download_state_key, {0, []})
+
+  defp put_download_error(response, reason),
+    do: Req.Response.put_private(response, @download_error_key, reason)
+
+  defp download_response(response, max_bytes) do
+    case Req.Response.get_private(response, @download_error_key) do
+      nil ->
+        if response.status != 200 do
+          {:error, {:http, response.status}}
+        else
+          {total, chunks} = download_state(response)
+
+          with :ok <- check_content_length(response, max_bytes, total) do
+            {:ok, chunks |> Enum.reverse() |> IO.iodata_to_binary()}
+          end
+        end
+
+      reason ->
+        {:error, reason}
+    end
+  end
+
+  defp check_content_length(response, max_bytes, total) do
+    case content_length(response) do
+      {:ok, nil} -> :ok
+      {:ok, length} when length > max_bytes -> {:error, :too_large}
+      {:ok, length} when length != total -> {:error, :size_mismatch}
+      {:ok, _length} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp content_length(response) do
+    case Req.Response.get_header(response, "content-length") do
+      [] ->
+        {:ok, nil}
+
+      [value] ->
+        case value |> String.trim() |> Integer.parse() do
+          {length, ""} when length >= 0 -> {:ok, length}
+          _ -> {:error, :invalid_content_length}
+        end
+
+      _ ->
+        {:error, :invalid_content_length}
     end
   end
 

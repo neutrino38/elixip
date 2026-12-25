@@ -280,6 +280,13 @@ Auto-download: `[app] auto_download_incoming_files_max_size` (desktop rc:
 are always downloaded (`auto_download_incoming_voice_recordings`, default
 true, `linphonecore.c:2065-2067`).
 
+This auto-download is a **client** decision. A SIP relay such as kelixip must
+not dereference the URL from a received MESSAGE: it relays the metadata and
+never downloads the content. An explicit download in an elixipp test scenario
+is a separate, trusted-client operation; it disables redirects and enforces a
+hard byte limit while streaming. The XML's announced size is not a security
+boundary.
+
 ### 2.8 The reference file server
 
 `flexisip-http-file-transfer-server`, PHP behind Apache, AGPL-3.0, read in a

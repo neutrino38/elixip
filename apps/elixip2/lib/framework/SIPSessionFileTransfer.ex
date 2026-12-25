@@ -65,12 +65,18 @@ defmodule SIP.Session.FileTransfer do
   end
 
   @doc """
-  Download what `info_or_url` names; the outcome is `{tag, {:ok, binary}}`.
-  Options: `:timeout` in ms (60 s), `:req`.
+  Download an explicit HTTP(S) `url` chosen by trusted scenario code; the outcome
+  is `{tag, {:ok, binary}}`. A `%SIP.FileTransfer.Info{}` extracted from a
+  MESSAGE is deliberately refused: receiving metadata must never trigger a
+  download implicitly.
+
+  Options: `:timeout` in ms (60 s total), `:max_bytes` (10 MiB by default), and
+  `:req` for additional client options. Redirects, response streaming and the
+  HTTP/1 back-pressure setting cannot be overridden.
   """
-  defmacro download_file(info_or_url, tag, opts \\ []) do
+  defmacro download_file(url, tag, opts \\ []) do
     quote do
-      SIP.Session.FileTransfer.do_download(unquote(info_or_url), unquote(tag), unquote(opts))
+      SIP.Session.FileTransfer.do_download(unquote(url), unquote(tag), unquote(opts))
     end
   end
 
@@ -112,17 +118,33 @@ defmodule SIP.Session.FileTransfer do
   end
 
   @doc false
-  def do_download(info_or_url, tag, opts) do
+  def do_download(url, tag, opts) when is_binary(url) do
     SIP.Scenario.Monitor.note_command(:http, "download_file")
+    timeout = Keyword.get(opts, :timeout, @default_timeout)
+
+    req_opts =
+      case Keyword.fetch(opts, :max_bytes) do
+        {:ok, max_bytes} ->
+          opts |> Keyword.get(:req, []) |> Keyword.put(:max_bytes, max_bytes)
+
+        :error ->
+          Keyword.get(opts, :req, [])
+      end
+      |> Keyword.put(:timeout_ms, timeout)
 
     FSL.Valet.ask(
       tag,
       &SIP.FileTransfer.download/2,
-      [info_or_url, Keyword.get(opts, :req, [])],
-      Keyword.get(opts, :timeout, @default_timeout)
+      [url, req_opts],
+      timeout
     )
 
     :ok
+  end
+
+  def do_download(_metadata, _tag, _opts) do
+    raise ArgumentError,
+          "download_file expects an explicit HTTP(S) URL; refusing to download a MESSAGE's metadata implicitly"
   end
 
   @doc """

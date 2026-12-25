@@ -4,7 +4,10 @@ Photos, voice messages and other files sent in chat travel the way Linphone
 sends them: the file goes to an HTTP **file store**, and the SIP MESSAGE
 carries an RCS XML naming it (`application/vnd.gsma.rcs-ft-http+xml`, GSMA
 RCC.07 §3.5.4.8). kelixip relays and stores that MESSAGE like any other: the
-file itself never crosses the SIP node.
+file itself never crosses the SIP node. **kelixip never downloads the named
+content**: it does not dereference the URL from a received MESSAGE, and no
+external file store is configured on the SIP node. The client fetches the file
+directly from its provisioned store.
 
 > **Draft.** The keys and values below are read in the Linphone and reference
 > server code (design §2, §8.2). They are confirmed on a real exchange by

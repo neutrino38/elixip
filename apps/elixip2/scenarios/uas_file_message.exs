@@ -1,6 +1,7 @@
 # Receive a file in chat the way Linphone does (docs/design/DESIGN-CHAT-MEDIA.md
 # §2.7): read the RCS XML of the MESSAGE — bare, in CPIM, or beside a caption —
-# answer it, download the file and check its size against the XML's.
+# and answer it WITHOUT downloading the named content. The SIP node relays the
+# metadata; the client fetches the file directly from its provisioned store.
 # (chat-media-plan, S1). Pair it with uac_file_message.exs:
 #
 #     elixipp --listen udp:5070 apps/elixip2/scenarios/uas_file_message.exs
@@ -23,9 +24,10 @@ defmodule UAS.FileMessageExample do
         case file_info(req) do
           {:ok, info} ->
             reply_message(200)
-            appdata_set(:file, info)
-            download_file(info, :download)
-            goto(downloading, "#{info.name}, #{info.size} octets announced")
+
+            scenario_success(
+              "file metadata accepted without download: #{info.name}, #{info.size} octets announced"
+            )
 
           {:error, reason} ->
             reply_message(415)
@@ -33,19 +35,6 @@ defmodule UAS.FileMessageExample do
         end
     after
       5_000 -> scenario_failure("no MESSAGE received")
-    end
-  end
-
-  state downloading do
-    on_events do
-      {:download, {:ok, data}} ->
-        if byte_size(data) == appdata_get(:file).size,
-          do: scenario_success("#{appdata_get(:file).name}: #{byte_size(data)} octets"),
-          else:
-            scenario_failure("#{byte_size(data)} octets, #{appdata_get(:file).size} announced")
-
-      {:download, {:error, reason}} ->
-        scenario_failure("download failed: #{inspect(reason)}")
     end
   end
 end
