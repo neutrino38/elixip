@@ -245,7 +245,9 @@ defmodule SIP.Test.TLSOutboundVerify do
       Application.put_env(:elixip2, :tls_cacertfile, pki.ca)
       port = tls_server(pki.wrong_name_cert, pki.wrong_name_key)
 
-      assert {:error, {:tls_alert, {:bad_certificate, why}}} =
+      # Same cross-release alert variance as the IP case below: the refusal and
+      # its hostname_check_failed reason are what the test pins down.
+      assert {:error, {:tls_alert, {_alert, why}}} =
                connect(port, {:dns, "proxy.example.com"})
 
       assert to_string(why) =~ "hostname_check_failed"
@@ -326,8 +328,10 @@ defmodule SIP.Test.TLSOutboundVerify do
       Application.put_env(:elixip2, :tls_cacertfile, pki.ca)
       port = tls_server(pki.wrong_name_cert, pki.wrong_name_key)
 
-      assert {:error, {:tls_alert, {:bad_certificate, why}}} =
-               connect(port, {:ip, @loopback})
+      # The fatal alert wrapping a hostname mismatch varies across OTP releases
+      # (:handshake_failure on 26, :bad_certificate on 27); what must hold on
+      # every release is the refusal and the hostname_check_failed reason.
+      assert {:error, {:tls_alert, {_alert, why}}} = connect(port, {:ip, @loopback})
 
       assert to_string(why) =~ "hostname_check_failed"
       assert_receive {:server_handshake, {:error, _reason}}, 3_000
